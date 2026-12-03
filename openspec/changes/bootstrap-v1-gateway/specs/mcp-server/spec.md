@@ -1,0 +1,74 @@
+# MCP Server Specification
+
+## Purpose
+
+Exposes the curated 12-tool universal Agent Plane MCP interface (`@modelcontextprotocol/sdk@1.32.2`) using per-request `McpServer` instances over stateless Streamable HTTP with pre-SDK `Host`/`Origin` middleware, 6 MiB custom body parsing, broker token introspection on every method, and a thin `stdio` bridge.
+
+## ADDED Requirements
+
+### Requirement: Curated 12-tool strict-schema allowlist
+The MCP server MUST register exactly 12 `z.strictObject` pure-schema tools (`wa_accounts_list`, `wa_aliases_list`, `wa_messages_list`, `wa_messages_wait`, `wa_send_text`, `wa_send_media`, `wa_menu_reply`, `wa_outbox_status`, `wa_outbox_cancel`, `wa_mandates_list`, `wa_media_download`, `wa_media_stage`), expose zero owner commands, and reject unknown tools or extra arguments (`additionalProperties: false`) with `ERR_VALIDATION` rather than stripping unknown keys.
+
+#### Scenario: Extra argument such as rawJid returns validation error
+- **WHEN** an authenticated MCP client calls `wa_send_text` with an extra `rawJid` property
+- **THEN** `z.strictObject` validation fails closed with `ERR_VALIDATION` instead of silently stripping `rawJid`
+
+### Requirement: Per-request McpServer isolation and introspection on every method
+`mcp-server` MUST hold no broker super-credential, MUST import neither `durable-store` nor `transport-baileys`, MUST instantiate a fresh `McpServer` and stateless Streamable HTTP transport (`sessionIdGenerator: undefined`) per HTTP request bound to that request's token, and MUST verify the caller's bearer token via broker `POST /v1/token/introspect` on EVERY JSON-RPC method including `initialize` and `tools/list`.
+
+#### Scenario: Unauthenticated initialize or tools/list is rejected
+- **WHEN** a client sends MCP `initialize` or `tools/list` without a valid `Authorization: Bearer <token>` header
+- **THEN** broker introspection rejects the request with HTTP `401` / `ERR_UNAUTHORIZED` before creating or executing MCP handlers
+
+#### Scenario: Concurrent requests with distinct tokens never bleed state
+- **WHEN** Client A (Token A) and Client B (Token B) issue concurrent tool calls against `mcp-server`
+- **THEN** each request runs in an isolated per-request `McpServer` instance and receives only data within its own token's scope
+
+### Requirement: Custom pre-SDK Host and Origin middleware
+Ahead of `@modelcontextprotocol/sdk` (in addition to `enableDnsRebindingProtection: true`), `mcp-server` MUST run explicit HTTP middleware rejecting any request carrying ANY `Origin` header with HTTP `403` (even when `allowedOrigins` is empty) and rejecting any `Host` header outside `[127.0.0.1:<port>, localhost:<port>]` with HTTP `403`.
+
+#### Scenario: Any Origin header returns HTTP 403 even with empty allowedOrigins
+- **WHEN** an HTTP request includes `Origin: http://localhost:3000` against a server configured with `allowedOrigins: []`
+- **THEN** the pre-SDK middleware rejects the request with HTTP `403` before the SDK handles it
+
+#### Scenario: Non-allowlisted Host header returns HTTP 403
+- **WHEN** an HTTP request arrives with `Host: attacker.example:8787`
+- **THEN** the pre-SDK middleware rejects the request with HTTP `403`
+
+### Requirement: Custom 6 MiB body parsing for 4 MiB decoded media staging
+`mcp-server` MUST parse incoming JSON request bodies itself with a `6 MiB` raw body limit and pass `parsedBody` to the SDK transport (matched by the `stdio` bridge), so `wa_media_stage` accepts a 4 MiB decoded base64 payload (~5.6 MB JSON), returns structured `ERR_MEDIA_TOO_LARGE` (HTTP `422`, NOT HTTP `413`) for 4 MiB + 1 byte decoded, and returns `ERR_PAYLOAD_TOO_LARGE` (HTTP `413`) only when raw body size exceeds 6 MiB.
+
+#### Scenario: 4 MiB decoded payload succeeds while 4 MiB + 1 byte returns ERR_MEDIA_TOO_LARGE
+- **WHEN** a caller invokes `wa_media_stage` with a valid 4,194,304-byte decoded PDF encoded in base64
+- **THEN** staging succeeds and returns an opaque `mediaRef`
+- **AND** submitting a 4,194,305-byte decoded PDF returns structured `ERR_MEDIA_TOO_LARGE` (HTTP `422`, not HTTP `413`)
+
+### Requirement: Cursor-based reactive wait and untrusted framing
+`wa_messages_list` and `wa_messages_wait` MUST wrap all inbound fields in the `core-contracts` Unicode-sanitized untrusted envelope (`untrusted: true`); `wa_messages_wait` MUST accept and return an opaque monotonic `cursor`, cap `timeoutSeconds` at `45` seconds (with broker↔MCP HTTP timeout > 45 s), cap `messages[]` at 100 items per wake, NOT taint on an empty timeout result, and release its broker waiter immediately on client HTTP abort.
+
+#### Scenario: Empty wait timeout returns cursor without adding taint
+- **WHEN** `wa_messages_wait` times out with zero new messages after 5 seconds
+- **THEN** it returns `messages: []` with the unchanged `cursor` and does not mutate token taint
+
+#### Scenario: Wait timeout over 45s fails validation and abort releases waiter
+- **WHEN** a caller passes `timeoutSeconds: 60`
+- **THEN** `z.strictObject` validation returns `ERR_VALIDATION`
+- **AND** aborting an active `wa_messages_wait` HTTP connection immediately releases the broker waiter slot
+
+### Requirement: Policy-gated wa_media_download and idempotent send tools
+`wa_media_download` MUST require `media:download` token scope and explicit account/mandate download permission, validate downloaded inbound bytes by magic bytes against the safe MIME allowlist, enforce a 4 MiB decoded cap (`ERR_MEDIA_TOO_LARGE`), return base64 content plus `{ mimeType, sha256, sizeBytes, fileName }`, and durably taint the token; `wa_send_text`, `wa_send_media`, and `wa_menu_reply` MUST require `idempotencyKey`.
+
+#### Scenario: Authorized inbound media download validates MIME and taints token
+- **WHEN** a token with `media:download` scope and policy permission calls `wa_media_download` for a valid ≤ 4 MiB inbound PDF
+- **THEN** the broker validates magic bytes, returns base64 data with verified metadata, and records durable taint on the token
+
+#### Scenario: Unauthorized or oversized inbound media download is rejected
+- **WHEN** `wa_media_download` is called without `media:download` permission or targets a file exceeding 4 MiB
+- **THEN** the call fails with `ERR_POLICY_DENIED` or `ERR_MEDIA_TOO_LARGE`
+
+### Requirement: Thin stdio bridge and shared-OS-user token boundary documentation
+The thin `stdio` bridge MUST proxy MCP JSON-RPC over stdin/stdout with a 6 MiB message cap to the loopback Streamable HTTP endpoint using the configured capability token without adding owner privileges or DB access, and operator documentation MUST warn that per-agent tokens stored in config files under a single shared OS user are mutually readable, requiring a distinct OS user per agent profile for cross-agent isolation.
+
+#### Scenario: Stdio bridge enforces token scope and 6 MiB framing
+- **WHEN** a local MCP client runs the `stdio` bridge with a scoped token
+- **THEN** authorized tool calls succeed via loopback Streamable HTTP while oversized (> 6 MiB) messages fail with `ERR_PAYLOAD_TOO_LARGE`
