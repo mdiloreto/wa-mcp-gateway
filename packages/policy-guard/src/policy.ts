@@ -1,0 +1,642 @@
+import {
+  GatewayError,
+  type AliasType,
+  type ErrorCode,
+  type Mandate,
+  type MandateAction,
+  type MandateApprovalMode,
+  type McpToolName,
+  type OutboxAction,
+  type OutboxApprovalReason,
+  type PolicyProfile,
+} from '@wa-mcp-gateway/core-contracts';
+import { assertNotSelfChat, isSelfChatTarget } from './self-chat.js';
+import { isTokenEffectivelyTainted } from './taint.js';
+import {
+  assertTokenActive,
+  assertTokenScopeForTool,
+  isToolAuthorizedByScopes,
+  type PolicyTokenRecord,
+} from './tokens.js';
+
+export interface PolicyAccountRecord {
+  readonly id: string;
+  readonly policyProfiles: readonly PolicyProfile[];
+  readonly pnJid: string | null;
+  readonly lidJid: string | null;
+}
+
+export interface PolicyAliasRecord {
+  readonly id: string;
+  readonly accountId: string;
+  readonly alias: string;
+  readonly type: AliasType;
+  readonly jid: string;
+  readonly allowlisted: boolean;
+}
+
+export interface AccountPolicyConfig {
+  readonly profiles: readonly PolicyProfile[];
+  readonly approvalDefault?: MandateApprovalMode;
+  readonly allowMediaDownload?: boolean;
+}
+
+export interface AuthorizeAgentToolInput {
+  readonly token: PolicyTokenRecord | null;
+  readonly toolName: McpToolName;
+  readonly accountId?: string;
+  readonly account?: PolicyAccountRecord | null;
+  readonly now?: Date | string;
+}
+
+export interface EvaluateSendPolicyInput {
+  readonly token: PolicyTokenRecord | null;
+  readonly accountId: string;
+  readonly account: PolicyAccountRecord | null;
+  readonly alias: PolicyAliasRecord | null;
+  readonly action: OutboxAction;
+  readonly policy?: AccountPolicyConfig | null;
+  readonly mandates: readonly Mandate[];
+  readonly requestedMandateId?: string;
+  readonly senderAlias?: PolicyAliasRecord | null;
+  readonly authorizedSenderAliasIds?: readonly string[];
+  readonly now?: Date | string;
+}
+
+export interface SendPolicyDecision {
+  readonly allowed: true;
+  readonly initialStatus: 'pending_approval' | 'queued';
+  readonly approvalReason?: OutboxApprovalReason;
+  readonly mandateId: string | null;
+  readonly tainted: boolean;
+}
+
+export interface EvaluateMediaStagePolicyInput {
+  readonly token: PolicyTokenRecord | null;
+  readonly accountId: string;
+  readonly account: PolicyAccountRecord | null;
+  readonly policy?: AccountPolicyConfig | null;
+  readonly mandates?: readonly Mandate[];
+  readonly now?: Date | string;
+}
+
+export interface MediaStagePolicyDecision {
+  readonly allowed: true;
+}
+
+export interface EvaluateMediaDownloadPolicyInput {
+  readonly token: PolicyTokenRecord | null;
+  readonly accountId: string;
+  readonly account: PolicyAccountRecord | null;
+  readonly alias?: PolicyAliasRecord | null;
+  readonly remoteJid?: string | null;
+  readonly policy?: AccountPolicyConfig | null;
+  readonly mandates?: readonly Mandate[];
+  readonly requestedMandateId?: string;
+  readonly now?: Date | string;
+}
+
+export interface MediaDownloadPolicyDecision {
+  readonly allowed: true;
+  readonly mustTaintToken: true;
+  readonly mandateId: string | null;
+}
+
+export interface OutboxReevaluationItem {
+  readonly id: string;
+  readonly accountId: string;
+  readonly aliasId: string;
+  readonly tokenId: string;
+  readonly mandateId: string | null;
+  readonly action: OutboxAction;
+  readonly budgetDebited?: boolean;
+}
+
+export interface ReevaluateOutboxAuthorizationInput {
+  readonly phase: 'approve' | 'claim';
+  readonly outbox: OutboxReevaluationItem;
+  readonly token: PolicyTokenRecord | null;
+  readonly account: PolicyAccountRecord | null;
+  readonly alias: PolicyAliasRecord | null;
+  readonly policy?: AccountPolicyConfig | null;
+  readonly mandate?: Mandate | null;
+  readonly now?: Date | string;
+}
+
+export type OutboxReevaluationResult =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false;
+      readonly cancelReason: 'policy_reeval';
+      readonly errorCode: ErrorCode;
+      readonly reason: string;
+    };
+
+const OUTBOX_ACTION_TO_TOOL: Readonly<Record<OutboxAction, McpToolName>> = Object.freeze({
+  'send:text': 'wa_send_text',
+  'send:media': 'wa_send_media',
+  'send:menu': 'wa_menu_reply',
+});
+
+function resolveNowMs(now?: Date | string): number {
+  if (now === undefined) {
+    return Date.now();
+  }
+  const ms = now instanceof Date ? now.getTime() : Date.parse(now);
+  if (!Number.isFinite(ms)) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid evaluation timestamp');
+  }
+  return ms;
+}
+
+function createOracleFreeNotFoundError(): GatewayError {
+  return new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+}
+
+/**
+ * Oracle-free account scope check: returns the EXACT same `ERR_NOT_FOUND` error
+ * (identical message, no details) whether the account does not exist OR exists
+ * outside the token's `accountIds[]` scope.
+ */
+export function assertAccountInTokenScope(
+  token: Pick<PolicyTokenRecord, 'accountIds'>,
+  accountId: string,
+  account: PolicyAccountRecord | null | undefined,
+): asserts account is PolicyAccountRecord {
+  if (!token.accountIds.includes(accountId)) {
+    throw createOracleFreeNotFoundError();
+  }
+  if (account?.id !== accountId) {
+    throw createOracleFreeNotFoundError();
+  }
+}
+
+/**
+ * Authorizes an Agent API tool call against token validity, `TokenScope` -> tool
+ * permission (`TOKEN_SCOPE_TOOL_MAP`), and oracle-free account scope.
+ */
+export function authorizeAgentToolCall(input: AuthorizeAgentToolInput): void {
+  assertTokenActive(input.token, input.now);
+  assertTokenScopeForTool(input.token, input.toolName);
+  if (input.accountId !== undefined) {
+    assertAccountInTokenScope(input.token, input.accountId, input.account);
+  }
+}
+
+function resolveEffectiveProfiles(
+  account: PolicyAccountRecord,
+  policy?: AccountPolicyConfig | null,
+): readonly PolicyProfile[] {
+  const profiles = policy?.profiles ?? account.policyProfiles;
+  if (profiles.length === 0) {
+    return ['read-only'];
+  }
+  return profiles;
+}
+
+function assertProfilesValidAndWritable(profiles: readonly PolicyProfile[]): void {
+  if (profiles.length === 0 || profiles.includes('read-only')) {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Account policy is read-only and denies all outbound sends and media staging',
+    );
+  }
+  for (const profile of profiles) {
+    if (profile !== 'mandate-scoped' && profile !== 'group-allowlist') {
+      throw new GatewayError('ERR_POLICY_DENIED', `Unsupported policy profile '${profile}'`);
+    }
+  }
+}
+
+function isMandateExpired(mandate: Mandate, nowMs: number): boolean {
+  const expiresMs = Date.parse(mandate.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
+function selectActiveMandate(params: {
+  readonly mandates: readonly Mandate[];
+  readonly accountId: string;
+  readonly tokenId: string;
+  readonly aliasId?: string;
+  readonly action: MandateAction;
+  readonly requestedMandateId?: string;
+  readonly nowMs: number;
+}): Mandate {
+  const { mandates, accountId, tokenId, aliasId, action, requestedMandateId, nowMs } = params;
+
+  if (requestedMandateId !== undefined) {
+    const candidate = mandates.find((m) => m.id === requestedMandateId);
+    if (candidate?.accountId !== accountId) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Requested mandate not found for account');
+    }
+    if (!candidate.tokenIds.includes(tokenId)) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Token is not bound to requested mandate');
+    }
+    if (aliasId !== undefined && !candidate.aliasIds.includes(aliasId)) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Target alias is not covered by mandate');
+    }
+    if (!candidate.actions.includes(action)) {
+      throw new GatewayError('ERR_POLICY_DENIED', `Action '${action}' is not permitted by mandate`);
+    }
+    if (candidate.revokedAt !== null) {
+      throw new GatewayError('ERR_MANDATE_REVOKED');
+    }
+    if (isMandateExpired(candidate, nowMs)) {
+      throw new GatewayError('ERR_MANDATE_EXPIRED');
+    }
+    if (candidate.budgetRemaining <= 0) {
+      throw new GatewayError('ERR_MANDATE_BUDGET_EXCEEDED');
+    }
+    return candidate;
+  }
+
+  const matching = mandates.filter(
+    (m) =>
+      m.accountId === accountId &&
+      m.tokenIds.includes(tokenId) &&
+      (aliasId === undefined || m.aliasIds.includes(aliasId)) &&
+      m.actions.includes(action),
+  );
+
+  if (matching.length === 0) {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'No matching token-bound mandate authorizes this operation',
+    );
+  }
+
+  // Deterministic ordering: newest version first, then most recently created.
+  const ordered = [...matching].sort((a, b) => {
+    if (b.version !== a.version) {
+      return b.version - a.version;
+    }
+    return b.createdAt.localeCompare(a.createdAt);
+  });
+
+  const active = ordered.find(
+    (m) => m.revokedAt === null && !isMandateExpired(m, nowMs) && m.budgetRemaining > 0,
+  );
+  if (active !== undefined) {
+    return active;
+  }
+
+  if (ordered.some((m) => m.revokedAt === null && !isMandateExpired(m, nowMs) && m.budgetRemaining <= 0)) {
+    throw new GatewayError('ERR_MANDATE_BUDGET_EXCEEDED');
+  }
+  if (ordered.some((m) => m.revokedAt === null && isMandateExpired(m, nowMs))) {
+    throw new GatewayError('ERR_MANDATE_EXPIRED');
+  }
+  if (ordered.some((m) => m.revokedAt !== null)) {
+    throw new GatewayError('ERR_MANDATE_REVOKED');
+  }
+
+  throw new GatewayError('ERR_POLICY_DENIED', 'No active mandate authorizes this operation');
+}
+
+function evaluateGroupAllowlistConstraint(input: {
+  readonly account: PolicyAccountRecord;
+  readonly alias: PolicyAliasRecord;
+  readonly senderAlias?: PolicyAliasRecord | null;
+  readonly authorizedSenderAliasIds?: readonly string[];
+}): void {
+  const { account, alias, senderAlias, authorizedSenderAliasIds } = input;
+  if (alias.type !== 'group' || !alias.allowlisted) {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'group-allowlist profile permits sends only to allowlisted group aliases',
+    );
+  }
+
+  if (senderAlias !== undefined) {
+    if (senderAlias?.accountId !== account.id) {
+      throw new GatewayError(
+        'ERR_POLICY_DENIED',
+        'Sender alias is unknown or does not belong to account',
+      );
+    }
+    assertNotSelfChat(
+      senderAlias.jid,
+      { pnJid: account.pnJid, lidJid: account.lidJid },
+      'sender alias',
+    );
+    if (!senderAlias.allowlisted) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Sender alias is not allowlisted');
+    }
+    if (
+      authorizedSenderAliasIds !== undefined &&
+      !authorizedSenderAliasIds.includes(senderAlias.id)
+    ) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Sender alias is not authorized');
+    }
+  } else if (authorizedSenderAliasIds?.length === 0) {
+    throw new GatewayError('ERR_POLICY_DENIED', 'No authorized sender aliases configured');
+  }
+}
+
+function resolveApprovalDecision(params: {
+  readonly action: OutboxAction;
+  readonly aliasType: AliasType;
+  readonly tainted: boolean;
+  readonly approvalMode: MandateApprovalMode;
+}): { readonly initialStatus: 'pending_approval' | 'queued'; readonly approvalReason?: OutboxApprovalReason } {
+  if (params.approvalMode === 'auto') {
+    return { initialStatus: 'queued' };
+  }
+
+  if (params.action === 'send:media') {
+    return { initialStatus: 'pending_approval', approvalReason: 'media_send' };
+  }
+  if (params.tainted) {
+    return { initialStatus: 'pending_approval', approvalReason: 'lethal_trifecta' };
+  }
+  if (params.aliasType === 'group') {
+    return { initialStatus: 'pending_approval', approvalReason: 'group_send' };
+  }
+  return { initialStatus: 'pending_approval', approvalReason: 'default_policy' };
+}
+
+/**
+ * Pure fail-closed send policy evaluation covering `read-only`, `mandate-scoped`,
+ * `group-allowlist` (including composition with `mandate-scoped`), `mandate.tokenIds[]`,
+ * `TokenScope`, oracle-free `ERR_NOT_FOUND`, PN/LID self-chat denial, durable taint,
+ * and default `pending_approval` enforcement.
+ */
+export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDecision {
+  const nowMs = resolveNowMs(input.now);
+  const toolName = OUTBOX_ACTION_TO_TOOL[input.action];
+
+  assertTokenActive(input.token, input.now);
+  assertTokenScopeForTool(input.token, toolName);
+  assertAccountInTokenScope(input.token, input.accountId, input.account);
+
+  if (input.alias?.accountId !== input.account.id) {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Target must be a registered alias belonging to the account (raw JIDs are forbidden)',
+    );
+  }
+
+  assertNotSelfChat(
+    input.alias.jid,
+    { pnJid: input.account.pnJid, lidJid: input.account.lidJid },
+    'send target',
+  );
+
+  const profiles = resolveEffectiveProfiles(input.account, input.policy);
+  assertProfilesValidAndWritable(profiles);
+
+  if (profiles.includes('group-allowlist')) {
+    evaluateGroupAllowlistConstraint({
+      account: input.account,
+      alias: input.alias,
+      ...(input.senderAlias !== undefined ? { senderAlias: input.senderAlias } : {}),
+      ...(input.authorizedSenderAliasIds !== undefined
+        ? { authorizedSenderAliasIds: input.authorizedSenderAliasIds }
+        : {}),
+    });
+  }
+
+  let matchedMandate: Mandate | null = null;
+  if (profiles.includes('mandate-scoped')) {
+    matchedMandate = selectActiveMandate({
+      mandates: input.mandates,
+      accountId: input.account.id,
+      tokenId: input.token.id,
+      aliasId: input.alias.id,
+      action: input.action,
+      ...(input.requestedMandateId !== undefined
+        ? { requestedMandateId: input.requestedMandateId }
+        : {}),
+      nowMs,
+    });
+  }
+
+  const tainted = isTokenEffectivelyTainted(input.token);
+  const effectiveApprovalMode: MandateApprovalMode =
+    matchedMandate !== null
+      ? matchedMandate.approvalMode
+      : (input.policy?.approvalDefault ?? 'required');
+
+  const approval = resolveApprovalDecision({
+    action: input.action,
+    aliasType: input.alias.type,
+    tainted,
+    approvalMode: effectiveApprovalMode,
+  });
+
+  return {
+    allowed: true,
+    initialStatus: approval.initialStatus,
+    ...(approval.approvalReason !== undefined ? { approvalReason: approval.approvalReason } : {}),
+    mandateId: matchedMandate?.id ?? null,
+    tainted,
+  };
+}
+
+/**
+ * Pure fail-closed evaluation for `wa_media_stage`.
+ * Denies `read-only` accounts unconditionally and validates active `send:media`
+ * mandate binding when `mandate-scoped` is active and mandates are supplied.
+ */
+export function evaluateMediaStagePolicy(
+  input: EvaluateMediaStagePolicyInput,
+): MediaStagePolicyDecision {
+  const nowMs = resolveNowMs(input.now);
+
+  assertTokenActive(input.token, input.now);
+  assertTokenScopeForTool(input.token, 'wa_media_stage');
+  assertAccountInTokenScope(input.token, input.accountId, input.account);
+
+  const profiles = resolveEffectiveProfiles(input.account, input.policy);
+  assertProfilesValidAndWritable(profiles);
+
+  if (profiles.includes('mandate-scoped') && input.mandates !== undefined) {
+    selectActiveMandate({
+      mandates: input.mandates,
+      accountId: input.account.id,
+      tokenId: input.token.id,
+      action: 'send:media',
+      nowMs,
+    });
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Pure fail-closed evaluation for `wa_media_download`.
+ * Enforces `media:download` token scope, oracle-free account scope, self-chat denial,
+ * explicit account/mandate download permission, and always returns `mustTaintToken: true`.
+ */
+export function evaluateMediaDownloadPolicy(
+  input: EvaluateMediaDownloadPolicyInput,
+): MediaDownloadPolicyDecision {
+  const nowMs = resolveNowMs(input.now);
+
+  assertTokenActive(input.token, input.now);
+  assertTokenScopeForTool(input.token, 'wa_media_download');
+  assertAccountInTokenScope(input.token, input.accountId, input.account);
+
+  const selfIdentities = { pnJid: input.account.pnJid, lidJid: input.account.lidJid };
+  if (input.alias !== undefined && input.alias !== null) {
+    if (input.alias.accountId !== input.account.id) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Alias does not belong to account');
+    }
+    assertNotSelfChat(input.alias.jid, selfIdentities, 'media download alias');
+  }
+  if (typeof input.remoteJid === 'string' && input.remoteJid.length > 0) {
+    assertNotSelfChat(input.remoteJid, selfIdentities, 'media download target');
+  }
+
+  const profiles = resolveEffectiveProfiles(input.account, input.policy);
+
+  if (profiles.includes('group-allowlist')) {
+    if (input.alias?.type === 'group' && !input.alias.allowlisted) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'Group alias is not allowlisted for media download');
+    }
+  }
+
+  let matchedMandate: Mandate | null = null;
+  if (profiles.includes('mandate-scoped')) {
+    matchedMandate = selectActiveMandate({
+      mandates: input.mandates ?? [],
+      accountId: input.account.id,
+      tokenId: input.token.id,
+      ...(input.alias !== undefined && input.alias !== null ? { aliasId: input.alias.id } : {}),
+      action: 'media:download',
+      ...(input.requestedMandateId !== undefined
+        ? { requestedMandateId: input.requestedMandateId }
+        : {}),
+      nowMs,
+    });
+  } else if (profiles.includes('read-only') && input.policy?.allowMediaDownload !== true) {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Account policy does not explicitly permit media downloads',
+    );
+  }
+
+  return {
+    allowed: true,
+    mustTaintToken: true,
+    mandateId: matchedMandate?.id ?? null,
+  };
+}
+
+function failReeval(errorCode: ErrorCode, reason: string): OutboxReevaluationResult {
+  return {
+    allowed: false,
+    cancelReason: 'policy_reeval',
+    errorCode,
+    reason,
+  };
+}
+
+/**
+ * Pure approve-time and claim-time re-evaluation helper.
+ * Checks token validity/revocation/scope, account existence, alias ownership,
+ * PN/LID self-chat denial, current policy profiles, and mandate validity/binding.
+ * On any failure, returns `{ allowed: false, cancelReason: 'policy_reeval', errorCode, reason }`
+ * (structurally compatible with `durable-store`'s `OutboxReevalResult`).
+ */
+export function reevaluateOutboxAuthorization(
+  input: ReevaluateOutboxAuthorizationInput,
+): OutboxReevaluationResult {
+  let nowMs: number;
+  try {
+    nowMs = resolveNowMs(input.now);
+  } catch {
+    return failReeval('ERR_VALIDATION', 'Invalid evaluation timestamp');
+  }
+
+  const { outbox, token, account, alias, policy, mandate } = input;
+  const requiredTool = OUTBOX_ACTION_TO_TOOL[outbox.action];
+
+  if (token?.id !== outbox.tokenId) {
+    return failReeval('ERR_UNAUTHORIZED', 'Capability token no longer exists');
+  }
+  if (token.revokedAt !== null) {
+    return failReeval('ERR_UNAUTHORIZED', 'Capability token was revoked');
+  }
+  if (token.expiresAt !== null) {
+    const expiresMs = Date.parse(token.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+      return failReeval('ERR_UNAUTHORIZED', 'Capability token expired');
+    }
+  }
+  if (!isToolAuthorizedByScopes(token.scopes, requiredTool)) {
+    return failReeval('ERR_POLICY_DENIED', `Token lacks required scope for '${requiredTool}'`);
+  }
+  if (!token.accountIds.includes(outbox.accountId)) {
+    return failReeval('ERR_NOT_FOUND', 'Account is no longer within token scope');
+  }
+
+  if (account?.id !== outbox.accountId) {
+    return failReeval('ERR_NOT_FOUND', 'Account no longer exists');
+  }
+
+  if (alias?.id !== outbox.aliasId || alias.accountId !== account.id) {
+    return failReeval('ERR_POLICY_DENIED', 'Target alias no longer exists on account');
+  }
+
+  try {
+    if (isSelfChatTarget(alias.jid, { pnJid: account.pnJid, lidJid: account.lidJid })) {
+      return failReeval(
+        'ERR_FORBIDDEN_SELF_CHAT',
+        'Target alias resolves to account self-chat (PN or LID)',
+      );
+    }
+  } catch {
+    return failReeval('ERR_POLICY_DENIED', 'Target alias JID is invalid');
+  }
+
+  const profiles = resolveEffectiveProfiles(account, policy);
+  if (profiles.length === 0 || profiles.includes('read-only')) {
+    return failReeval('ERR_POLICY_DENIED', 'Account policy is now read-only');
+  }
+
+  if (profiles.includes('group-allowlist')) {
+    if (alias.type !== 'group' || !alias.allowlisted) {
+      return failReeval('ERR_POLICY_DENIED', 'Target group alias is no longer allowlisted');
+    }
+  }
+
+  const requiresMandate = profiles.includes('mandate-scoped');
+  if (requiresMandate && outbox.mandateId === null) {
+    return failReeval('ERR_POLICY_DENIED', 'Account policy now requires a bound mandate');
+  }
+
+  if (outbox.mandateId !== null) {
+    if (mandate?.id !== outbox.mandateId) {
+      return failReeval('ERR_POLICY_DENIED', 'Bound mandate no longer exists');
+    }
+    if (mandate.accountId !== account.id) {
+      return failReeval('ERR_POLICY_DENIED', 'Mandate account mismatch');
+    }
+    if (!mandate.tokenIds.includes(token.id)) {
+      return failReeval('ERR_POLICY_DENIED', 'Token is not bound to mandate');
+    }
+    if (!mandate.aliasIds.includes(alias.id)) {
+      return failReeval('ERR_POLICY_DENIED', 'Alias is not covered by mandate');
+    }
+    if (!mandate.actions.includes(outbox.action)) {
+      return failReeval('ERR_POLICY_DENIED', 'Action is not covered by mandate');
+    }
+    if (mandate.revokedAt !== null) {
+      return failReeval('ERR_MANDATE_REVOKED', 'Bound mandate was revoked');
+    }
+    if (isMandateExpired(mandate, nowMs)) {
+      return failReeval('ERR_MANDATE_EXPIRED', 'Bound mandate expired');
+    }
+    // Budget is atomically decremented at outbox creation (`budgetDebited: true`);
+    // only require `> 0` if the row was not yet debited.
+    if (outbox.budgetDebited === false && mandate.budgetRemaining <= 0) {
+      return failReeval('ERR_MANDATE_BUDGET_EXCEEDED', 'Bound mandate budget exhausted');
+    }
+    if (mandate.budgetRemaining < 0) {
+      return failReeval('ERR_MANDATE_BUDGET_EXCEEDED', 'Bound mandate budget invalid');
+    }
+  }
+
+  return { allowed: true };
+}
