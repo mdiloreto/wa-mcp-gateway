@@ -1,0 +1,209 @@
+# MCP Client Configuration (`wa-mcp-gateway`)
+
+`apps/mcp-server` exposes the curated 12-tool WhatsApp Agent Plane over **stateless Streamable HTTP** (`http://127.0.0.1:8788/mcp` by default) plus a thin **`stdio` bridge** (`wa-mcp-stdio`) for clients that prefer subprocess MCP servers.
+
+## Security Model & Prerequisites
+
+- **Zero super-credentials**: `mcp-server` holds no broker service credential and never imports `durable-store`, `policy-guard`, `transport-baileys`, or `baileys`. Every JSON-RPC call—including `initialize` and `tools/list`—must carry a valid `Authorization: Bearer <token>` verified by the broker via `POST /v1/token/introspect`.
+- **Loopback-only ingress**: Pre-SDK middleware rejects any request carrying an `Origin` header (`HTTP 403`) and any `Host` header outside `127.0.0.1:<port>` / `localhost:<port>` (`HTTP 403`). The `stdio` bridge likewise refuses any `WA_MCP_URL` outside `http://127.0.0.1:...` and `http://localhost:...`.
+- **6 MiB framing for 4 MiB media**: Both the Streamable HTTP endpoint and the `stdio` bridge enforce a `6 MiB` (`6,291,456` bytes) raw JSON-RPC message cap (`ERR_PAYLOAD_TOO_LARGE` / `HTTP 413`), allowing `wa_media_stage` to carry up to `4 MiB` decoded base64 media (~5.6 MB JSON) while rejecting `4 MiB + 1 byte` decoded payloads with `ERR_MEDIA_TOO_LARGE` (`HTTP 422`).
+- **Curated 12-tool strict allowlist**: All 12 tools enforce `z.strictObject` (`additionalProperties: false`). Undeclared parameters (such as `rawJid`) fail closed with `ERR_VALIDATION` rather than being stripped.
+
+> **WARNING — Shared-OS-User Config-File Token Exposure**
+>
+> Per-agent capability tokens stored in client configuration files (`.mcp.json`, `~/.codex/config.toml`, `opencode.json`, Hermes config) or in `WA_MCP_TOKEN_FILE` under a **single shared OS user** are mutually readable by every process running as that same OS user. A compromised agent running under the same UID can read another agent's config file or token file and impersonate its capability token—or combine a read-scoped token with a separate send-only token.
+>
+> **Required best practice for real isolation:**
+> 1. Always run AI agents under a **dedicated agent OS user** distinct from the host owner OS user (so agents cannot access `/run/wa-gateway/owner.sock`, `docker`, `sbx`, or `ptrace` `wa-owner`; verified by `wa-owner doctor`).
+> 2. Whenever you need cross-agent token isolation between multiple agent profiles (for example, a read-only triage agent vs. a mandate-scoped billing agent), run **each agent profile under its own distinct OS user** with its own `chmod 0600` token file (`WA_MCP_TOKEN_FILE`) and `kernel.yama.ptrace_scope >= 1`.
+> 3. Prefer `WA_MCP_TOKEN_FILE` (`chmod 0600`) over embedding raw tokens directly in JSON/TOML config files or process command-line arguments.
+
+## 1. Issue a Scoped Capability Token
+
+As the host **owner** user, issue a least-privilege token bound to the specific account(s) and scope(s) the agent needs:
+
+```bash
+wa-owner token issue \
+  --account acct_main \
+  --scopes read,mandates:read,send:text \
+  --ttl 7d
+```
+
+Store the one-time printed token inside the target **agent OS user's** private directory with mode `0600`:
+
+```bash
+install -d -m 0700 /home/wa-agent/.config/wa-mcp
+umask 077
+printf '%s\n' '<PASTE_TOKEN_ONCE>' > /home/wa-agent/.config/wa-mcp/token
+chmod 0600 /home/wa-agent/.config/wa-mcp/token
+```
+
+If using the `stdio` bridge (`wa-mcp-stdio`), ensure `@wa-mcp-gateway/mcp-server` is built (`npm run build`) and reference either `wa-mcp-stdio` on `PATH` or `node /path/to/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js`.
+
+---
+
+## 2. Claude Code
+
+### Option A — Streamable HTTP (loopback)
+
+Add to `.mcp.json` (or `~/.claude.json`) using an environment variable reference so the raw token is not committed to source control:
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-gateway": {
+      "type": "http",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer ${WA_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Or register via CLI:
+
+```bash
+claude mcp add --transport http whatsapp-gateway http://127.0.0.1:8788/mcp \
+  --header "Authorization: Bearer ${WA_MCP_TOKEN}"
+```
+
+### Option B — Thin `stdio` Bridge (recommended with `0600` token file)
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-gateway": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/opt/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js"],
+      "env": {
+        "WA_MCP_URL": "http://127.0.0.1:8788/mcp",
+        "WA_MCP_TOKEN_FILE": "/home/wa-agent/.config/wa-mcp/token"
+      }
+    }
+  }
+}
+```
+
+---
+
+## 3. Codex CLI
+
+Edit `~/.codex/config.toml` under the dedicated agent OS user.
+
+### Option A — Streamable HTTP (loopback)
+
+```toml
+[mcp_servers.whatsapp_gateway]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "WA_MCP_TOKEN"
+```
+
+### Option B — Thin `stdio` Bridge (recommended with `0600` token file)
+
+```toml
+[mcp_servers.whatsapp_gateway]
+command = "node"
+args = ["/opt/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js"]
+
+[mcp_servers.whatsapp_gateway.env]
+WA_MCP_URL = "http://127.0.0.1:8788/mcp"
+WA_MCP_TOKEN_FILE = "/home/wa-agent/.config/wa-mcp/token"
+```
+
+---
+
+## 4. OpenCode
+
+Edit `opencode.json` (or `~/.config/opencode/opencode.json`) under the dedicated agent OS user.
+
+### Option A — Streamable HTTP (loopback)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "whatsapp-gateway": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer {env:WA_MCP_TOKEN}"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+### Option B — Thin `stdio` Bridge (recommended with `0600` token file)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "whatsapp-gateway": {
+      "type": "local",
+      "command": ["node", "/opt/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js"],
+      "environment": {
+        "WA_MCP_URL": "http://127.0.0.1:8788/mcp",
+        "WA_MCP_TOKEN_FILE": "/home/wa-agent/.config/wa-mcp/token"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+---
+
+## 5. Hermes
+
+Edit `~/.hermes/config.yaml` under the dedicated agent OS user.
+
+### Option A — Streamable HTTP (loopback)
+
+```yaml
+mcp_servers:
+  whatsapp_gateway:
+    url: "http://127.0.0.1:8788/mcp"
+    headers:
+      Authorization: "Bearer ${WA_MCP_TOKEN}"
+    timeout: 60
+```
+
+### Option B — Thin `stdio` Bridge (recommended with `0600` token file)
+
+```yaml
+mcp_servers:
+  whatsapp_gateway:
+    command: "node"
+    args:
+      - "/opt/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js"
+    env:
+      WA_MCP_URL: "http://127.0.0.1:8788/mcp"
+      WA_MCP_TOKEN_FILE: "/home/wa-agent/.config/wa-mcp/token"
+    timeout: 60
+```
+
+> **Timeout note for `wa_messages_wait`**: Set your MCP client tool-call timeout to at least **60 seconds** when using `wa_messages_wait` (which supports up to `45` seconds of server-side long polling).
+
+---
+
+## 6. Curated 12-Tool Quick Reference
+
+| Tool | Required `TokenScope` | Key Constraints |
+| --- | --- | --- |
+| `wa_accounts_list` | `read` | Returns only accounts in caller's token scope. |
+| `wa_aliases_list` | `read` | Returns opaque aliases only; never exposes raw JIDs. |
+| `wa_messages_list` | `read` | Max 100 items; all inbound fields wrapped with `untrusted: true` and Unicode-sanitized. |
+| `wa_messages_wait` | `read` | Opaque monotonic `cursor`; `timeoutSeconds` ≤ 45; empty timeout does not add token taint; client abort releases broker waiter immediately. |
+| `wa_outbox_status` | `read` | Inspects 11-state outbox item status for an authorized account. |
+| `wa_mandates_list` | `mandates:read` | Lists token-bound mandates, budgets, actions, and approval modes. |
+| `wa_send_text` | `send:text` | Requires `idempotencyKey`; rejects extra fields (e.g. `rawJid`) with `ERR_VALIDATION`. |
+| `wa_send_media` | `send:media` | Requires `idempotencyKey` and a caller-owned `mediaRef`; defaults to `pending_approval`. |
+| `wa_menu_reply` | `send:menu` | Requires `idempotencyKey`; best-effort with `ERR_UNSUPPORTED_OPERATION` fallback. |
+| `wa_media_stage` | `media:stage` | Max `4 MiB` decoded (`ERR_MEDIA_TOO_LARGE` / `HTTP 422`); safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`). |
+| `wa_media_download` | `media:download` | Policy-gated; magic-byte verified; max `4 MiB` decoded; durably taints token. |
+| `wa_outbox_cancel` | `outbox:cancel` | Atomically cancels only `pending_approval` or `queued` outbox items. |
