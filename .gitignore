@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Test coverage
+coverage/
+
+# Local environment & secrets
+.env
+.env.*
+secrets/
+*.key
+*.pem
+
+# Local runtime state & databases
+*.db
+*.db-wal
+*.db-shm
+.tmp/
+tmp/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

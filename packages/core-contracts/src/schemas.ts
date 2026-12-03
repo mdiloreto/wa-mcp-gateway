@@ -1,0 +1,599 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { GatewayError } from './errors.js';
+import {
+  OutboxApprovalReasonSchema,
+  OutboxCancelReasonSchema,
+  OutboxStatusSchema,
+  OutboxStatusViewSchema,
+} from './outbox.js';
+import { UntrustedInboundFieldsSchema } from './untrusted.js';
+
+export const E164_REGEX = /^\+?[1-9]\d{6,14}$/;
+export const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+export const E164Schema = z.string().regex(E164_REGEX);
+
+export function normalizeE164Digits(input: string): string {
+  if (!E164_REGEX.test(input)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Phone number must be E.164 format with 7 to 15 digits (optional leading +)',
+      { field: 'phoneNumber' },
+    );
+  }
+  return input.startsWith('+') ? input.slice(1) : input;
+}
+
+export const PN_JID_DOMAIN = 's.whatsapp.net';
+export const LID_JID_DOMAIN = 'lid';
+export const GROUP_JID_DOMAIN = 'g.us';
+
+export type JidKind = 'pn' | 'lid' | 'group' | 'unknown';
+
+export function normalizeJid(jid: string): string {
+  const trimmed = jid.trim();
+  if (trimmed.length === 0 || /\s/.test(trimmed)) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid WhatsApp JID format', { field: 'jid' });
+  }
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex <= 0 || atIndex !== trimmed.lastIndexOf('@') || atIndex === trimmed.length - 1) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid WhatsApp JID format', { field: 'jid' });
+  }
+  const rawUser = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1).toLowerCase();
+  const colonIndex = rawUser.indexOf(':');
+  const baseUser = colonIndex === -1 ? rawUser : rawUser.slice(0, colonIndex);
+
+  if (baseUser.length === 0 || domain.length === 0) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid WhatsApp JID format', { field: 'jid' });
+  }
+  if (colonIndex !== -1) {
+    const deviceSuffix = rawUser.slice(colonIndex + 1);
+    if (!/^\d+$/.test(deviceSuffix)) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid WhatsApp JID device suffix', {
+        field: 'jid',
+      });
+    }
+  }
+
+  return `${baseUser}@${domain}`;
+}
+
+export function getJidKind(jid: string): JidKind {
+  const normalized = normalizeJid(jid);
+  const domain = normalized.slice(normalized.indexOf('@') + 1);
+  if (domain === PN_JID_DOMAIN) {
+    return 'pn';
+  }
+  if (domain === LID_JID_DOMAIN) {
+    return 'lid';
+  }
+  if (domain === GROUP_JID_DOMAIN) {
+    return 'group';
+  }
+  return 'unknown';
+}
+
+export interface SelfChatIdentities {
+  readonly pnJid?: string | null;
+  readonly lidJid?: string | null;
+}
+
+export function isSelfChatJid(candidateJid: string, selfIdentities: SelfChatIdentities): boolean {
+  const normalizedCandidate = normalizeJid(candidateJid);
+  if (typeof selfIdentities.pnJid === 'string' && selfIdentities.pnJid.length > 0) {
+    if (normalizedCandidate === normalizeJid(selfIdentities.pnJid)) {
+      return true;
+    }
+  }
+  if (typeof selfIdentities.lidJid === 'string' && selfIdentities.lidJid.length > 0) {
+    if (normalizedCandidate === normalizeJid(selfIdentities.lidJid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const ALLOWED_MEDIA_MIME_TYPES = [
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'audio/ogg',
+] as const;
+
+export const AllowedMediaMimeTypeSchema = z.enum(ALLOWED_MEDIA_MIME_TYPES);
+export type AllowedMediaMimeType = z.infer<typeof AllowedMediaMimeTypeSchema>;
+
+export const MAX_AGENT_MEDIA_BYTES = 4 * 1024 * 1024;
+export const MAX_OWNER_MEDIA_BYTES = 64 * 1024 * 1024;
+export const MAX_MCP_RAW_BODY_BYTES = 6 * 1024 * 1024;
+export const MAX_WAIT_TIMEOUT_SECONDS = 45;
+export const MAX_WAIT_MESSAGES = 100;
+
+export const POLICY_PROFILES = ['read-only', 'mandate-scoped', 'group-allowlist'] as const;
+export const PolicyProfileSchema = z.enum(POLICY_PROFILES);
+export type PolicyProfile = z.infer<typeof PolicyProfileSchema>;
+
+export const ACCOUNT_STATUSES = [
+  'unbound',
+  'disconnected',
+  'connecting',
+  'connected',
+  'unlinked',
+  'halted',
+] as const;
+export const AccountStatusSchema = z.enum(ACCOUNT_STATUSES);
+export type AccountStatus = z.infer<typeof AccountStatusSchema>;
+
+export const AccountSchema = z.strictObject({
+  id: z.string().min(1),
+  slotId: z.string().min(1).nullable(),
+  displayName: z.string().min(1).max(128),
+  status: AccountStatusSchema,
+  policyProfiles: z.array(PolicyProfileSchema).min(1),
+  pnJid: z.string().min(1).nullable(),
+  lidJid: z.string().min(1).nullable(),
+  linkedAt: z.string().min(1).nullable(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+
+export type Account = z.infer<typeof AccountSchema>;
+
+export const AgentAccountSummarySchema = z.strictObject({
+  id: z.string().min(1),
+  displayName: z.string().min(1).max(128),
+  status: AccountStatusSchema,
+  policyProfiles: z.array(PolicyProfileSchema).min(1),
+  linkedAt: z.string().min(1).nullable(),
+});
+
+export type AgentAccountSummary = z.infer<typeof AgentAccountSummarySchema>;
+
+export const ALIAS_TYPES = ['dm', 'group'] as const;
+export const AliasTypeSchema = z.enum(ALIAS_TYPES);
+export type AliasType = z.infer<typeof AliasTypeSchema>;
+
+export const AliasSchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  alias: z.string().min(1).max(128),
+  type: AliasTypeSchema,
+  displayName: z.string().min(1).max(128),
+  jid: z.string().min(1),
+  allowlisted: z.boolean(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+
+export type Alias = z.infer<typeof AliasSchema>;
+
+export const AgentAliasSchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  alias: z.string().min(1).max(128),
+  type: AliasTypeSchema,
+  displayName: z.string().min(1).max(128),
+  allowlisted: z.boolean(),
+});
+
+export type AgentAlias = z.infer<typeof AgentAliasSchema>;
+
+export const MANDATE_ACTIONS = [
+  'send:text',
+  'send:media',
+  'send:menu',
+  'media:download',
+] as const;
+export const MandateActionSchema = z.enum(MANDATE_ACTIONS);
+export type MandateAction = z.infer<typeof MandateActionSchema>;
+
+export const MANDATE_APPROVAL_MODES = ['required', 'auto'] as const;
+export const MandateApprovalModeSchema = z.enum(MANDATE_APPROVAL_MODES);
+export type MandateApprovalMode = z.infer<typeof MandateApprovalModeSchema>;
+
+export const MandateSchema = z.strictObject({
+  id: z.string().min(1),
+  version: z.number().int().min(1),
+  previousMandateId: z.string().min(1).nullable(),
+  accountId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1),
+  aliasIds: z.array(z.string().min(1)).min(1),
+  actions: z.array(MandateActionSchema).min(1),
+  budgetTotal: z.number().int().min(0),
+  budgetRemaining: z.number().int().min(0),
+  expiresAt: z.string().min(1),
+  revokedAt: z.string().min(1).nullable(),
+  approvalMode: MandateApprovalModeSchema,
+  createdAt: z.string().min(1),
+});
+
+export type Mandate = z.infer<typeof MandateSchema>;
+
+export const TOKEN_SCOPES = [
+  'read',
+  'mandates:read',
+  'send:text',
+  'send:media',
+  'send:menu',
+  'media:stage',
+  'media:download',
+  'outbox:cancel',
+] as const;
+
+export const TokenScopeSchema = z.enum(TOKEN_SCOPES);
+export type TokenScope = z.infer<typeof TokenScopeSchema>;
+
+export const MCP_TOOL_NAMES = [
+  'wa_accounts_list',
+  'wa_aliases_list',
+  'wa_messages_list',
+  'wa_messages_wait',
+  'wa_outbox_status',
+  'wa_mandates_list',
+  'wa_send_text',
+  'wa_send_media',
+  'wa_menu_reply',
+  'wa_media_stage',
+  'wa_media_download',
+  'wa_outbox_cancel',
+] as const;
+
+export const McpToolNameSchema = z.enum(MCP_TOOL_NAMES);
+export type McpToolName = z.infer<typeof McpToolNameSchema>;
+
+export const TOKEN_SCOPE_TOOL_MAP: Readonly<Record<TokenScope, readonly McpToolName[]>> =
+  Object.freeze({
+    read: Object.freeze([
+      'wa_accounts_list',
+      'wa_aliases_list',
+      'wa_messages_list',
+      'wa_messages_wait',
+      'wa_outbox_status',
+    ] as const),
+    'mandates:read': Object.freeze(['wa_mandates_list'] as const),
+    'send:text': Object.freeze(['wa_send_text'] as const),
+    'send:media': Object.freeze(['wa_send_media'] as const),
+    'send:menu': Object.freeze(['wa_menu_reply'] as const),
+    'media:stage': Object.freeze(['wa_media_stage'] as const),
+    'media:download': Object.freeze(['wa_media_download'] as const),
+    'outbox:cancel': Object.freeze(['wa_outbox_cancel'] as const),
+  });
+
+export const TOOL_REQUIRED_SCOPE_MAP: Readonly<Record<McpToolName, TokenScope>> = Object.freeze({
+  wa_accounts_list: 'read',
+  wa_aliases_list: 'read',
+  wa_messages_list: 'read',
+  wa_messages_wait: 'read',
+  wa_outbox_status: 'read',
+  wa_mandates_list: 'mandates:read',
+  wa_send_text: 'send:text',
+  wa_send_media: 'send:media',
+  wa_menu_reply: 'send:menu',
+  wa_media_stage: 'media:stage',
+  wa_media_download: 'media:download',
+  wa_outbox_cancel: 'outbox:cancel',
+});
+
+export function hasScopeForTool(scopes: readonly TokenScope[], toolName: McpToolName): boolean {
+  const required = TOOL_REQUIRED_SCOPE_MAP[toolName];
+  return scopes.includes(required);
+}
+
+export const READ_TAINTING_SCOPES: readonly TokenScope[] = Object.freeze([
+  'read',
+  'media:download',
+]);
+
+export function isTaintingScopeSet(scopes: readonly TokenScope[]): boolean {
+  return scopes.some((scope) => READ_TAINTING_SCOPES.includes(scope));
+}
+
+export const TokenIntrospectResponseSchema = z.strictObject({
+  active: z.boolean(),
+  tokenId: z.string().min(1),
+  accountIds: z.array(z.string().min(1)),
+  scopes: z.array(TokenScopeSchema),
+  tainted: z.boolean(),
+  expiresAt: z.string().min(1).nullable(),
+});
+
+export type TokenIntrospectResponse = z.infer<typeof TokenIntrospectResponseSchema>;
+
+export const AgentMessageMediaMetaSchema = z.strictObject({
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().min(0).optional(),
+  hasMedia: z.literal(true),
+});
+
+export const AgentMessageSchema = z.strictObject({
+  messageId: z.string().min(1),
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  direction: z.enum(['inbound', 'outbound']),
+  timestamp: z.string().min(1),
+  cursor: z.string().min(1),
+  untrusted: z.literal(true),
+  fields: UntrustedInboundFieldsSchema,
+  media: AgentMessageMediaMetaSchema.optional(),
+});
+
+export type AgentMessage = z.infer<typeof AgentMessageSchema>;
+
+// ============================================================================
+// 12 Curated MCP Tool Input & Output Schemas (Pure z.strictObject — NO pipes/transforms/refines)
+// ============================================================================
+
+export const WaAccountsListInputSchema = z.strictObject({});
+export const WaAccountsListOutputSchema = z.strictObject({
+  accounts: z.array(AgentAccountSummarySchema),
+});
+
+export const WaAliasesListInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+});
+export const WaAliasesListOutputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliases: z.array(AgentAliasSchema),
+});
+
+export const WaMessagesListInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1).optional(),
+  cursor: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(MAX_WAIT_MESSAGES).optional(),
+});
+export const WaMessagesListOutputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  messages: z.array(AgentMessageSchema),
+  nextCursor: z.string().nullable(),
+});
+
+export const WaMessagesWaitInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1).optional(),
+  cursor: z.string().min(1).optional(),
+  timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_TIMEOUT_SECONDS).optional(),
+  limit: z.number().int().min(1).max(MAX_WAIT_MESSAGES).optional(),
+});
+export const WaMessagesWaitOutputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  messages: z.array(AgentMessageSchema),
+  cursor: z.string().nullable(),
+  timedOut: z.boolean(),
+});
+
+export const WaSendTextInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  text: z.string().min(1).max(4096),
+  idempotencyKey: z.string().min(1).max(128),
+  quotedMessageId: z.string().min(1).optional(),
+  mandateId: z.string().min(1).optional(),
+});
+export const WaSendTextOutputSchema = z.strictObject({
+  outboxId: z.string().min(1),
+  status: OutboxStatusSchema,
+  approvalReason: OutboxApprovalReasonSchema.optional(),
+  replayed: z.boolean(),
+});
+
+export const WaSendMediaInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  mediaRef: z.string().min(1),
+  caption: z.string().max(2048).optional(),
+  idempotencyKey: z.string().min(1).max(128),
+  mandateId: z.string().min(1).optional(),
+});
+export const WaSendMediaOutputSchema = z.strictObject({
+  outboxId: z.string().min(1),
+  status: OutboxStatusSchema,
+  approvalReason: OutboxApprovalReasonSchema.optional(),
+  replayed: z.boolean(),
+});
+
+export const WaMenuReplyInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  targetMessageId: z.string().min(1),
+  selectedOptionId: z.string().min(1).max(256),
+  selectedText: z.string().min(1).max(256).optional(),
+  idempotencyKey: z.string().min(1).max(128),
+  mandateId: z.string().min(1).optional(),
+});
+export const WaMenuReplyOutputSchema = z.strictObject({
+  outboxId: z.string().min(1),
+  status: OutboxStatusSchema,
+  approvalReason: OutboxApprovalReasonSchema.optional(),
+  replayed: z.boolean(),
+});
+
+export const WaOutboxStatusInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  outboxId: z.string().min(1),
+});
+export const WaOutboxStatusOutputSchema = z.strictObject({
+  item: OutboxStatusViewSchema,
+});
+
+export const WaOutboxCancelInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  outboxId: z.string().min(1),
+});
+export const WaOutboxCancelOutputSchema = z.strictObject({
+  outboxId: z.string().min(1),
+  status: z.literal('cancelled'),
+  cancelReason: OutboxCancelReasonSchema,
+});
+
+export const WaMandatesListInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+});
+export const WaMandatesListOutputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  mandates: z.array(MandateSchema),
+});
+
+export const WaMediaStageInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  mimeType: AllowedMediaMimeTypeSchema,
+  fileName: z.string().min(1).max(255),
+  contentBase64: z.string().min(1),
+});
+export const WaMediaStageOutputSchema = z.strictObject({
+  mediaRef: z.string().min(1),
+  mimeType: AllowedMediaMimeTypeSchema,
+  sha256: z.string().regex(SHA256_HEX_REGEX),
+  sizeBytes: z.number().int().min(1),
+  fileName: z.string().min(1).max(255),
+  expiresAt: z.string().min(1),
+});
+
+export const WaMediaDownloadInputSchema = z.strictObject({
+  accountId: z.string().min(1),
+  messageId: z.string().min(1),
+});
+export const WaMediaDownloadOutputSchema = z.strictObject({
+  messageId: z.string().min(1),
+  mimeType: AllowedMediaMimeTypeSchema,
+  sha256: z.string().regex(SHA256_HEX_REGEX),
+  sizeBytes: z.number().int().min(1),
+  fileName: z.string().min(1).max(255),
+  contentBase64: z.string().min(1),
+});
+
+export const MCP_TOOL_INPUT_SCHEMAS = Object.freeze({
+  wa_accounts_list: WaAccountsListInputSchema,
+  wa_aliases_list: WaAliasesListInputSchema,
+  wa_messages_list: WaMessagesListInputSchema,
+  wa_messages_wait: WaMessagesWaitInputSchema,
+  wa_outbox_status: WaOutboxStatusInputSchema,
+  wa_mandates_list: WaMandatesListInputSchema,
+  wa_send_text: WaSendTextInputSchema,
+  wa_send_media: WaSendMediaInputSchema,
+  wa_menu_reply: WaMenuReplyInputSchema,
+  wa_media_stage: WaMediaStageInputSchema,
+  wa_media_download: WaMediaDownloadInputSchema,
+  wa_outbox_cancel: WaOutboxCancelInputSchema,
+} as const satisfies Record<McpToolName, z.ZodObject<z.ZodRawShape>>);
+
+export const MCP_TOOL_OUTPUT_SCHEMAS = Object.freeze({
+  wa_accounts_list: WaAccountsListOutputSchema,
+  wa_aliases_list: WaAliasesListOutputSchema,
+  wa_messages_list: WaMessagesListOutputSchema,
+  wa_messages_wait: WaMessagesWaitOutputSchema,
+  wa_outbox_status: WaOutboxStatusOutputSchema,
+  wa_mandates_list: WaMandatesListOutputSchema,
+  wa_send_text: WaSendTextOutputSchema,
+  wa_send_media: WaSendMediaOutputSchema,
+  wa_menu_reply: WaMenuReplyOutputSchema,
+  wa_media_stage: WaMediaStageOutputSchema,
+  wa_media_download: WaMediaDownloadOutputSchema,
+  wa_outbox_cancel: WaOutboxCancelOutputSchema,
+} as const satisfies Record<McpToolName, z.ZodObject<z.ZodRawShape>>);
+
+export type WaAccountsListInput = z.infer<typeof WaAccountsListInputSchema>;
+export type WaAccountsListOutput = z.infer<typeof WaAccountsListOutputSchema>;
+export type WaAliasesListInput = z.infer<typeof WaAliasesListInputSchema>;
+export type WaAliasesListOutput = z.infer<typeof WaAliasesListOutputSchema>;
+export type WaMessagesListInput = z.infer<typeof WaMessagesListInputSchema>;
+export type WaMessagesListOutput = z.infer<typeof WaMessagesListOutputSchema>;
+export type WaMessagesWaitInput = z.infer<typeof WaMessagesWaitInputSchema>;
+export type WaMessagesWaitOutput = z.infer<typeof WaMessagesWaitOutputSchema>;
+export type WaSendTextInput = z.infer<typeof WaSendTextInputSchema>;
+export type WaSendTextOutput = z.infer<typeof WaSendTextOutputSchema>;
+export type WaSendMediaInput = z.infer<typeof WaSendMediaInputSchema>;
+export type WaSendMediaOutput = z.infer<typeof WaSendMediaOutputSchema>;
+export type WaMenuReplyInput = z.infer<typeof WaMenuReplyInputSchema>;
+export type WaMenuReplyOutput = z.infer<typeof WaMenuReplyOutputSchema>;
+export type WaOutboxStatusInput = z.infer<typeof WaOutboxStatusInputSchema>;
+export type WaOutboxStatusOutput = z.infer<typeof WaOutboxStatusOutputSchema>;
+export type WaOutboxCancelInput = z.infer<typeof WaOutboxCancelInputSchema>;
+export type WaOutboxCancelOutput = z.infer<typeof WaOutboxCancelOutputSchema>;
+export type WaMandatesListInput = z.infer<typeof WaMandatesListInputSchema>;
+export type WaMandatesListOutput = z.infer<typeof WaMandatesListOutputSchema>;
+export type WaMediaStageInput = z.infer<typeof WaMediaStageInputSchema>;
+export type WaMediaStageOutput = z.infer<typeof WaMediaStageOutputSchema>;
+export type WaMediaDownloadInput = z.infer<typeof WaMediaDownloadInputSchema>;
+export type WaMediaDownloadOutput = z.infer<typeof WaMediaDownloadOutputSchema>;
+
+// ============================================================================
+// RFC 8785 (JCS) Deterministic Canonical JSON Serialization
+// ============================================================================
+
+function compareUtf16CodeUnits(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
+}
+
+function serializeCanonical(value: unknown, seen: WeakSet<object>): string {
+  if (value === null) {
+    return 'null';
+  }
+
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'number': {
+      if (!Number.isFinite(value)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'RFC 8785 canonical JSON does not permit NaN or Infinity',
+        );
+      }
+      // RFC 8785 §3.2.2.3: -0 serializes as 0, finite numbers follow ES2015 Number.prototype.toString
+      return Object.is(value, -0) ? '0' : String(value);
+    }
+    case 'string':
+      return JSON.stringify(value);
+    case 'object': {
+      if (seen.has(value)) {
+        throw new GatewayError('ERR_VALIDATION', 'Circular structure cannot be canonicalized');
+      }
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          const items = value.map((item) =>
+            item === undefined ? 'null' : serializeCanonical(item, seen),
+          );
+          return `[${items.join(',')}]`;
+        }
+
+        const record = value as Record<string, unknown>;
+        const keys = Object.keys(record).sort(compareUtf16CodeUnits);
+        const entries: string[] = [];
+        for (const key of keys) {
+          const propValue = record[key];
+          if (propValue === undefined) {
+            continue;
+          }
+          entries.push(`${JSON.stringify(key)}:${serializeCanonical(propValue, seen)}`);
+        }
+        return `{${entries.join(',')}}`;
+      } finally {
+        seen.delete(value);
+      }
+    }
+    default:
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Unsupported value type '${typeof value}' for RFC 8785 canonical JSON`,
+      );
+  }
+}
+
+export function canonicalJson(value: unknown): string {
+  return serializeCanonical(value, new WeakSet<object>());
+}
+
+export function canonicalSha256Hex(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
+}
