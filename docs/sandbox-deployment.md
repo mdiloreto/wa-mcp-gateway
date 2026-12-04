@@ -224,6 +224,10 @@ macOS has no `/run`, so create a host socket directory and point Compose at it a
 ```bash
 install -d -m 0700 "$HOME/.local/state/wa-mcp-gateway/run"
 export WA_OWNER_SOCK_DIR="$HOME/.local/state/wa-mcp-gateway/run"
+
+# As in Step 2, pass your UID/GID so the broker creates owner.sock as you
+WA_UID="$(id -u)" WA_GID="$(id -g)" \
+  docker compose -f deploy/sandbox/compose.yaml --profile slot-1 up -d --build
 ```
 
 From the repo root, run owner commands in a short-lived container on that mount; `apps/owner-cli/dist` must exist on the host first (`npm ci` and `npm run build`):
