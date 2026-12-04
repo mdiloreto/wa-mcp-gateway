@@ -23,6 +23,22 @@ interface AgentSetup {
   readonly pngBytes: Buffer;
 }
 
+async function waitFor(
+  predicate: () => boolean,
+  description: string,
+  timeoutMs = 2_000,
+  intervalMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
+}
+
 async function agentFetch(
   baseUrl: string,
   method: 'GET' | 'POST',
@@ -277,7 +293,10 @@ describe('Broker Agent HTTP API v1', () => {
         hasMedia: false,
       },
     });
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(
+      () => h.broker.store.messages.getByMessageId('acct-1', 'in-msg-1') !== null,
+      'in-msg-1 persisted',
+    );
 
     const msgs = await agentFetch(
       h.baseUrl,
@@ -309,22 +328,24 @@ describe('Broker Agent HTTP API v1', () => {
       },
     );
 
-    setTimeout(() => {
-      slot1.emitEvent({
-        type: 'event',
-        slotId: 'slot-1',
-        event: 'inboundMessage',
+    await waitFor(
+      () => h.broker.store.waitBus.getActiveWaiterCounts().global === 1,
+      'messages/wait waiter registered',
+    );
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'in-msg-2',
+        remoteJid: '15552223333@s.whatsapp.net',
+        fromMe: false,
         timestamp: new Date().toISOString(),
-        payload: {
-          messageId: 'in-msg-2',
-          remoteJid: '15552223333@s.whatsapp.net',
-          fromMe: false,
-          timestamp: new Date().toISOString(),
-          fields: sanitizeUntrustedInboundFields({ text: 'Second msg' }),
-          hasMedia: false,
-        },
-      });
-    }, 50);
+        fields: sanitizeUntrustedInboundFields({ text: 'Second msg' }),
+        hasMedia: false,
+      },
+    });
 
     const waitRes = await waitPromise;
     expect(waitRes.status).toBe(200);
@@ -351,11 +372,17 @@ describe('Broker Agent HTTP API v1', () => {
       ac.signal,
     ).catch(() => null);
 
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(
+      () => h.broker.store.waitBus.getActiveWaiterCounts().global === 1,
+      'aborted wait registered',
+    );
     expect(h.broker.store.waitBus.getActiveWaiterCounts().global).toBe(1);
     ac.abort();
     await abortedWait;
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(
+      () => h.broker.store.waitBus.getActiveWaiterCounts().global === 0,
+      'aborted wait released',
+    );
     expect(h.broker.store.waitBus.getActiveWaiterCounts().global).toBe(0);
   });
 
@@ -480,7 +507,12 @@ describe('Broker Agent HTTP API v1', () => {
     expect(menuSend.status).toBe(200);
 
     await h.broker.core.dispatchQueuedOutbox();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      () =>
+        slot1.sentTexts.some((t) => t.outboxId === autoOutboxId) &&
+        slot1.sentMenuReplies.some((m) => m.selectedOptionId === 'opt_yes'),
+      'auto text and menu reply dispatched',
+    );
 
     expect(slot1.sentTexts.some((t) => t.outboxId === autoOutboxId)).toBe(true);
     expect(slot1.sentMenuReplies.some((m) => m.selectedOptionId === 'opt_yes')).toBe(true);
@@ -532,7 +564,10 @@ describe('Broker Agent HTTP API v1', () => {
     );
     expect(approveRes.status).toBe(200);
     await h.broker.core.dispatchQueuedOutbox();
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(
+      () => slot1.sentMedias.some((m) => m.metadata.outboxId === mediaOutbox.outboxId),
+      'approved media outbox dispatched',
+    );
     expect(slot1.sentMedias.some((m) => m.metadata.outboxId === mediaOutbox.outboxId)).toBe(true);
 
     // 4. /v1/media/download streams from transport slot, validates magic bytes, returns base64
@@ -552,7 +587,10 @@ describe('Broker Agent HTTP API v1', () => {
         mediaSizeBytes: pngBytes.byteLength,
       },
     });
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(
+      () => h.broker.store.messages.getByMessageId('acct-1', 'in-photo-1') !== null,
+      'in-photo-1 persisted',
+    );
 
     const dl = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.mediaDownload, fullToken, {
       accountId: 'acct-1',

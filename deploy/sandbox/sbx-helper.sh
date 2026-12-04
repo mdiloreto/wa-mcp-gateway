@@ -52,6 +52,7 @@ Commands:
   check-auth       Verify `sbx` CLI availability, authentication, and daemon connectivity.
   smoke            Validate auth and run `sbx env plan` against wa-gateway.sbxenv.yaml.
   build-template   Build the local DinD shell template image and load it into sbx.
+  load-images      Stream the 4 built local runtime images into the wa-mcp-gateway microVM.
   policy-commands  Print the explicit host `sbx policy` commands mirroring sbx-egress-policy.yaml.
   run [args...]    Validate auth and launch the wa-mcp-gateway microVM environment detached.
   -h, --help       Show this help message.
@@ -123,16 +124,41 @@ case "$cmd" in
     docker save -o "$tmp_tar" "$TEMPLATE_IMAGE"
     "$SBX_BIN" template load "$tmp_tar"
     ;;
+  load-images)
+    check_sbx_auth
+    runtime_images=(
+      "wa-mcp-gateway/broker:local"
+      "wa-mcp-gateway/transport-worker:local"
+      "wa-mcp-gateway/egress-proxy:local"
+      "wa-mcp-gateway/mcp-server:local"
+    )
+    missing_images=()
+    for img in "${runtime_images[@]}"; do
+      if ! docker image inspect "$img" >/dev/null 2>&1; then
+        missing_images+=("$img")
+      fi
+    done
+    if (( ${#missing_images[@]} > 0 )); then
+      echo "Error: Missing required local runtime image(s): ${missing_images[*]}" >&2
+      echo "Build them on the host first with:" >&2
+      echo "  docker compose -f deploy/sandbox/compose.yaml --profile slot-1 build" >&2
+      exit 1
+    fi
+    echo "Streaming 4 local runtime images into wa-mcp-gateway microVM..."
+    docker save "${runtime_images[@]}" | "$SBX_BIN" exec -i wa-mcp-gateway -- docker load
+    ;;
   policy-commands)
     cat <<'EOF'
 # Explicit host `sbx policy` commands mirroring deploy/sandbox/sbx-egress-policy.yaml.
 # Review and run these manually as the owner OS user; sbx-helper.sh never mutates global host policy.
 
-# 1. (Optional, global host default) Initialize default-deny network policy if not already configured:
-#    WARNING: This sets the global default sbx policy on this host to deny-all.
+# Step 1 (one-time host global policy init, BEFORE `./deploy/sandbox/sbx-helper.sh run`):
+# Required once on the host before launching the sandbox, otherwise `sbx` returns `412 Precondition Failed`.
+# Note: sets the host's global default sbx policy to deny-all (or use `balanced` if desired; reversible via `sbx policy reset`).
 sbx policy init deny-all
 
-# 2. Allow TLS-only WhatsApp Web egress (port 443) for the wa-mcp-gateway microVM:
+# Step 2 (per-sandbox WhatsApp Web :443 allow rule, AFTER `./deploy/sandbox/sbx-helper.sh run`):
+# Must run after the sandbox exists, otherwise `sbx` returns `sandbox "wa-mcp-gateway" not found`.
 sbx policy allow network --sandbox wa-mcp-gateway "whatsapp.com:443,*.whatsapp.com:443,**.whatsapp.com:443,whatsapp.net:443,*.whatsapp.net:443,**.whatsapp.net:443"
 EOF
     ;;

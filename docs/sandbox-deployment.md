@@ -140,13 +140,13 @@ This additionally verifies `CONNECT web.whatsapp.com:443` through `egress-proxy`
 - [`deploy/sandbox/Dockerfile.sandbox`](../deploy/sandbox/Dockerfile.sandbox) — DinD shell template image pinned by immutable `sha256` digest to `docker:29.7.2-dind`, labeled with `com.docker.sandboxes.start-docker="true"` and `com.docker.sandboxes.flavor="shell"`, and running as non-root `USER agent`. Boots an isolated inner Docker Engine inside the microVM so `deploy/sandbox/compose.yaml` runs all four hardened Node 26 runtime containers (built from the root `Dockerfile`).
 - [`deploy/sandbox/wa-gateway.sbxenv.yaml`](../deploy/sandbox/wa-gateway.sbxenv.yaml) — real `sbx v0.47+` `schemaVersion: "1"` environment manifest (`name: wa-mcp-gateway`, `agent: shell`, `sandboxOptions.template: docker.io/local/wa-mcp-gateway-sandbox:local`, `pullPolicy: never`, `cpus: 2`, `memory: 2g`, `skills: "off"`, loopback-only port forwarding `127.0.0.1:8788 -> 8788`). Intentionally omits `workspace:` so the host repository is not mounted writable into the microVM.
 - [`deploy/sandbox/sbx-egress-policy.yaml`](../deploy/sandbox/sbx-egress-policy.yaml) — canonical reference egress policy mirroring `apps/egress-proxy` allowlist (`whatsapp.com`, `whatsapp.net`, port `443`, `CONNECT` only, zero IP literals/private networks), paired with host `sbx policy` rules.
-- [`deploy/sandbox/sbx-helper.sh`](../deploy/sandbox/sbx-helper.sh) — non-interactive auth check (`sbx ls`), plan validation (`sbx env plan`), local template build/load (`sbx template load`), `sbx policy` command printer, and detached launch helper (`sbx env run --detached`). Automatically detects `sbx` from `PATH` or `~/.local/share/docker-sandboxes/v*/bin/sbx` (choosing the highest installed version) unless `SBX_BIN` is explicitly set.
+- [`deploy/sandbox/sbx-helper.sh`](../deploy/sandbox/sbx-helper.sh) — non-interactive auth check (`sbx ls`), plan validation (`sbx env plan`), local template build/load (`sbx template load`), image streaming into the microVM (`load-images`), `sbx policy` command printer, and detached launch helper (`sbx env run --detached`). Automatically detects `sbx` from `PATH` or `~/.local/share/docker-sandboxes/v*/bin/sbx` (choosing the highest installed version) unless `SBX_BIN` is explicitly set.
 
 CI validates these files statically (YAML parse, `schemaVersion: "1"` structure, Dockerfile digest pinning and template labels, exact allowlist parity with `apps/egress-proxy`, and `sbx-helper.sh` stub tests) without needing `sbx login`.
 
-### Live `sbx` Acceptance on an Authenticated Host
+### Live `sbx v0.47.0` End-to-End Procedure (Authenticated Host)
 
-Run as the **owner** OS user (never `wa-agent`):
+Run as the **owner** OS user (never `wa-agent`). The step ordering below matches live-verified `sbx v0.47.0` behavior:
 
 ```bash
 # 1. Authenticate interactively once
@@ -156,21 +156,83 @@ sbx login
 #    (auto-detects `sbx` on PATH or ~/.local/share/docker-sandboxes/v*/bin/sbx)
 ./deploy/sandbox/sbx-helper.sh check-auth
 
-# 3. Validate the schemaVersion "1" manifest with `sbx env plan`
-./deploy/sandbox/sbx-helper.sh smoke
+# 3. One-time host global policy init BEFORE creating the sandbox
+#    Required once on the host or `sbx env run` returns `412 Precondition Failed`.
+#    Reversible via `sbx policy reset` (or use `balanced` if shared with dev sandboxes).
+sbx policy init deny-all
 
 # 4. Build and load the local DinD shell template image into sbx
 ./deploy/sandbox/sbx-helper.sh build-template
 
-# 5. Print the explicit host `sbx policy` commands mirroring sbx-egress-policy.yaml
-#    (review and apply manually; sbx-helper.sh never mutates global host policy)
-./deploy/sandbox/sbx-helper.sh policy-commands
+# 5. Validate the schemaVersion "1" manifest plan with `sbx env plan`
+./deploy/sandbox/sbx-helper.sh smoke
 
-# 6. Launch the wa-mcp-gateway microVM environment detached
+# 6. Create and start the wa-mcp-gateway microVM environment detached
 ./deploy/sandbox/sbx-helper.sh run
+
+# 7. Add the per-sandbox WhatsApp Web :443 egress allow rule AFTER the sandbox exists
+#    (`sbx` rejects `--sandbox wa-mcp-gateway` before step 6 creates the sandbox)
+./deploy/sandbox/sbx-helper.sh policy-commands
+sbx policy allow network --sandbox wa-mcp-gateway \
+  "whatsapp.com:443,*.whatsapp.com:443,**.whatsapp.com:443,whatsapp.net:443,*.whatsapp.net:443,**.whatsapp.net:443"
 ```
 
 If `sbx` is not installed or `sbx login` has not been completed (such as in CI), `sbx-helper.sh` fails immediately with a non-zero exit code instructing `sbx login` rather than hanging on an OAuth prompt.
+
+### Running the Hardened 4-Container Compose Stack Inside the `deny-all` MicroVM
+
+Because the microVM enforces `deny-all` (allowing only WhatsApp Web `:443`), Docker Hub is unreachable from inside the guest. Build the 4 runtime images on the host and stream them into the microVM's inner Docker Engine:
+
+```bash
+# 1. Build the 4 hardened runtime images on the host
+docker compose -f deploy/sandbox/compose.yaml --profile slot-1 build
+
+# 2. Stream all 4 images into the microVM's inner Docker Engine
+./deploy/sandbox/sbx-helper.sh load-images
+
+# 3. Copy only the Compose manifest and slot-secret helper into the guest workspace
+sbx exec wa-mcp-gateway -- mkdir -p /home/agent/workspace/deploy/sandbox /tmp/wa-run
+sbx exec -i wa-mcp-gateway -- tee /home/agent/workspace/deploy/sandbox/compose.yaml >/dev/null < deploy/sandbox/compose.yaml
+sbx exec -i wa-mcp-gateway -- tee /home/agent/workspace/deploy/sandbox/generate-slot-secrets.sh >/dev/null < deploy/sandbox/generate-slot-secrets.sh
+sbx exec wa-mcp-gateway -- chmod 0755 /home/agent/workspace/deploy/sandbox/generate-slot-secrets.sh
+sbx exec wa-mcp-gateway -- chmod 0700 /tmp/wa-run
+
+# 4. Generate 0400 slot secrets inside the microVM and start Compose without building
+sbx exec wa-mcp-gateway -- bash -lc '
+  cd /home/agent/workspace &&
+  ./deploy/sandbox/generate-slot-secrets.sh --slots 3 &&
+  WA_UID="$(id -u)" WA_GID="$(id -g)" WA_OWNER_SOCK_DIR=/tmp/wa-run WA_MCP_BIND_HOST=0.0.0.0 \
+    docker compose -f deploy/sandbox/compose.yaml --profile slot-1 up -d --no-build
+'
+```
+
+> **Why `WA_MCP_BIND_HOST=0.0.0.0` is safe ONLY inside the microVM**: On host Docker Engine deployments, `compose.yaml` defaults `WA_MCP_BIND_HOST` strictly to `127.0.0.1` so `mcp-server` is never exposed on LAN interfaces. Inside an `sbx` microVM, `sbx`'s host-to-guest port forwarder connects to the microVM's guest interface (requiring `0.0.0.0` inside the guest to avoid `Connection reset by peer`), while [`wa-gateway.sbxenv.yaml`](../deploy/sandbox/wa-gateway.sbxenv.yaml) strictly pins the **host** side of the forward to `hostIP: 127.0.0.1`, port `8788/tcp4`.
+
+Verify the forwarded MCP endpoint from the host:
+
+```bash
+# Expect HTTP 200 OK
+curl -i http://127.0.0.1:8788/healthz
+
+# Expect HTTP 403 Forbidden (pre-SDK Origin guard)
+curl -i -H 'Origin: https://evil.example' http://127.0.0.1:8788/mcp
+
+# Expect HTTP 401 Unauthorized (missing Bearer capability token)
+curl -i -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8788/mcp
+```
+
+Manage the microVM lifecycle from the host with `sbx stop wa-mcp-gateway` and `sbx run --name wa-mcp-gateway` (preserving the microVM's inner Docker volumes across restarts).
+
+### Verification Status
+
+| Environment | Scope Verified |
+| --- | --- |
+| **Linux Docker Engine >= 28** | Full `npm run build && npm run typecheck && npm run lint && npm test` and `WA_LIVE_NETWORK_TEST=1 npm run test:sandbox` (container hardening, network isolation, DNS failure, egress proxy enforcement, live `CONNECT web.whatsapp.com:443` `200`, SQLite WAL/FULL persistence). |
+| **Linux `sbx v0.47.0` microVM** | Live end-to-end `deny-all` global policy + per-sandbox WhatsApp-only `:443` allow rule, DinD template (`docker:29.7.2-dind`), `load-images`, inner 4-container Compose stack with `WA_MCP_BIND_HOST=0.0.0.0`, and host `127.0.0.1:8788` `/healthz` (`200`), `Origin` (`403`), and unauth `/mcp` (`401`) probes. |
+| **macOS OrbStack / Docker 29** | Host-native `npm test` and `npm run test:sandbox` (with broker-container `owner.sock` execution; see Section 8). |
+| **GitHub Actions CI** | `verify` job (dependency hygiene, strict OpenSpec validation, build, typecheck, lint, unit/adversarial tests) + `sandbox` job (`npm run test:sandbox`). |
+
+Live WhatsApp Web account linking (`wa-owner account link` via QR or pairing code) requires an operator-supplied dedicated test phone number and is performed manually by the operator rather than automated CI.
 
 ---
 

@@ -265,7 +265,7 @@ bearer_token_env_var = "WA_MCP_TOKEN"
 | [`docs/owner-cli.md`](docs/owner-cli.md) | Full `wa-owner` CLI reference (`init`, `stepup`, `account`, `alias`, `policy`, `mandate`, `token`, `outbox`, `media`, `audit`, `backup`, `doctor`) |
 | [`docs/mcp-clients.md`](docs/mcp-clients.md) | Copy-paste Streamable HTTP and `stdio` bridge configs for Claude Code, Codex CLI, OpenCode, and Hermes |
 | [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 27-code error registry, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
-| [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, `sbx` microVM packaging (`sbx login`), secret rotation, and `VACUUM INTO` backup/restore |
+| [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, verified `sbx v0.47+` microVM end-to-end packaging, secret rotation, and `VACUUM INTO` backup/restore |
 
 ### Workspace Layout
 
@@ -281,7 +281,8 @@ apps/
   transport-worker/    Per-slot container process hosting AccountTransport over HMAC-authenticated RPC
   egress-proxy/        Audited HTTP CONNECT :443 allowlist proxy (whatsapp.com/whatsapp.net, global unicast IPs)
   owner-cli/           Host-installed wa-owner CLI & host isolation doctor
-deploy/sandbox/        Hardened Docker Compose stack, slot-secret generator, and sbx microVM manifests
+deploy/sandbox/        Hardened Docker Compose stack, slot-secret generator, and verified sbx v0.47+ microVM manifests
+openspec/specs/        Canonical V1 capability specifications (validated strictly in CI)
 ```
 
 ---

@@ -167,6 +167,31 @@ function sha256Hex(data: Uint8Array | Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  description: string,
+  timeoutMs = 2_000,
+  intervalMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function* streamFromChunks(chunks: readonly Uint8Array[]): AsyncIterable<Uint8Array> {
   await Promise.resolve();
   for (const chunk of chunks) {
@@ -473,9 +498,7 @@ describe('BaileysAccountTransport', () => {
         lastDisconnect: { error: makeBoomError(code) },
       });
       // Wait deterministically for the async close handler (including fsync/quarantine) to emit
-      for (let i = 0; i < 100 && events.length === eventsBefore; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      await waitFor(() => events.length > eventsBefore, `disconnect event for close code ${code ?? 'none'}`);
     };
 
     await transport.connect();
@@ -490,8 +513,9 @@ describe('BaileysAccountTransport', () => {
       },
     });
     expect(scheduled.at(-1)?.delayMs).toBe(0);
+    const socketsBefore515Reconnect = sockets.length;
     scheduled.at(-1)?.fn();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitFor(() => sockets.length > socketsBefore515Reconnect, '515 reconnect socket created');
 
     // 408, 428, 503 -> bounded exponential backoff (1000 -> 2000 -> 4000 -> 4000)
     for (const [code, expectedDelay] of [
@@ -509,8 +533,9 @@ describe('BaileysAccountTransport', () => {
         },
       });
       expect(scheduled.at(-1)?.delayMs).toBe(expectedDelay);
+      const socketsBeforeReconnect = sockets.length;
       scheduled.at(-1)?.fn();
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await waitFor(() => sockets.length > socketsBeforeReconnect, `${code} reconnect socket created`);
     }
 
     // Halt codes: 440, 403, 411, 500, and unknown 499 -> halt_alert + zero reconnect
@@ -538,7 +563,10 @@ describe('BaileysAccountTransport', () => {
     // 401 -> halt_quarantine_unlink + moves creds.json to quarantine/
     const activeBefore401 = sockets.at(-1);
     activeBefore401?.emit('creds.update', { registered: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(
+      () => fileExists(join(authDir, CREDS_FILENAME)),
+      'creds.json persisted before 401 quarantine',
+    );
     await expect(stat(join(authDir, CREDS_FILENAME))).resolves.toBeDefined();
 
     const scheduledBefore401 = scheduled.length;
@@ -628,7 +656,10 @@ describe('BaileysAccountTransport', () => {
 
     // Persist creds + seenOutboxIds, then wipeAuth
     fakeSocket.emit('creds.update', { registered: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(
+      () => fileExists(join(authDir, CREDS_FILENAME)),
+      'creds.json persisted before wipeAuth',
+    );
     await transport.tombstoneOutbox('out-wipe-1');
     await expect(stat(join(authDir, SEEN_OUTBOX_FILENAME))).resolves.toBeDefined();
 

@@ -149,7 +149,7 @@ services:
       BROKER_BASE_URL: "http://broker:8080"
       MCP_ALLOWED_HOSTS: "127.0.0.1:${WA_MCP_PORT:-8788},localhost:${WA_MCP_PORT:-8788},127.0.0.1:8788,localhost:8788"
     ports:
-      - "127.0.0.1:${WA_MCP_PORT:-8788}:8788"
+      - "${WA_MCP_BIND_HOST:-127.0.0.1}:${WA_MCP_PORT:-8788}:8788"
     depends_on:
       broker:
         condition: service_healthy

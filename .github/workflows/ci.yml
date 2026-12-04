@@ -66,8 +66,8 @@ jobs:
             }
           '
 
-      - name: Validate OpenSpec change (strict)
-        run: npx --yes @fission-ai/openspec validate bootstrap-v1-gateway --strict
+      - name: Validate OpenSpec specs and changes (strict)
+        run: npx --yes @fission-ai/openspec validate --all --strict
 
       - name: Build workspaces
         run: npm run build
