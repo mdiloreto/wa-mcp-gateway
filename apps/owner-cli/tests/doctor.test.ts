@@ -4,11 +4,15 @@ import path from 'node:path';
 import { BrokerDaemon } from '@wa-mcp-gateway/broker';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  canUserConnectUnixSocket,
+  parseCsrutilSipStatus,
   runHostDoctor,
   runOwnerCli,
   type BrokerHealthSnapshot,
   type DoctorProbes,
   type DoctorReport,
+  type PosixPathAccessDeps,
+  type PosixStatLike,
 } from '../src/index.js';
 
 function createHealthyProbes(overrides?: Partial<DoctorProbes>): DoctorProbes {
@@ -168,6 +172,11 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
       { ...baseHealth.sqlite, fstype: 'virtiofs' },
       { ...baseHealth.sqlite, fstype: 'nfs4' },
       { ...baseHealth.sqlite, fstype: 'fuse.sshfs' },
+      { ...baseHealth.sqlite, fstype: 'smbfs' },
+      { ...baseHealth.sqlite, fstype: 'osxfuse' },
+      { ...baseHealth.sqlite, fstype: 'macfuse' },
+      { ...baseHealth.sqlite, fstype: 'afpfs' },
+      { ...baseHealth.sqlite, fstype: 'webdav' },
       { ...baseHealth.sqlite, mountSafe: false },
       { ...baseHealth.sqlite, journalMode: 'delete' },
       { ...baseHealth.sqlite, synchronous: 1 },
@@ -228,5 +237,175 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
     expect(report.checks.find((c) => c.id === 'owner_socket_permissions')?.status).toBe('pass');
     expect(report.checks.find((c) => c.id === 'broker_sqlite_durability')?.status).toBe('pass');
     expect(report.status).toBe('ok');
+  });
+
+  it('accurately evaluates POSIX Unix socket write bits and ancestor directory traversal (no 0755 false positive)', () => {
+    const makeFakeFs = (
+      entries: Readonly<Record<string, PosixStatLike>>,
+      symlinks: Readonly<Record<string, string>> = {},
+    ): PosixPathAccessDeps => ({
+      realpath: (p: string) => symlinks[p] ?? p,
+      stat: (p: string) => {
+        const entry = entries[p];
+        if (entry === undefined) {
+          throw new Error(`ENOENT: ${p}`);
+        }
+        return entry;
+      },
+    });
+
+    // 1. OrbStack-style srwxr-xr-x (0755) docker.sock in traversable dirs: NOT writable by non-root agent.
+    const orbstack0755 = makeFakeFs({
+      '/': { uid: 0, gid: 0, mode: 0o755 },
+      '/var': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run/docker.sock': { uid: 501, gid: 20, mode: 0o755 },
+    });
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 502, [502], orbstack0755)).toBe(false);
+    // Even if agent shares group 20 (staff), 0755 lacks group write bit (0o020).
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 502, [502, 20], orbstack0755)).toBe(
+      false,
+    );
+    // Root (uid 0) and socket owner (uid 501) always have access.
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 0, [0], orbstack0755)).toBe(true);
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 501, [20], orbstack0755)).toBe(true);
+
+    // 2. World-writable 0777/0666 socket behind a 0700 owner directory (symlinked target): unreachable by non-root agent.
+    const behind0700 = makeFakeFs(
+      {
+        '/': { uid: 0, gid: 0, mode: 0o755 },
+        '/Users': { uid: 0, gid: 0, mode: 0o755 },
+        '/Users/alice': { uid: 501, gid: 20, mode: 0o755 },
+        '/Users/alice/.orbstack': { uid: 501, gid: 20, mode: 0o700 },
+        '/Users/alice/.orbstack/run': { uid: 501, gid: 20, mode: 0o755 },
+        '/Users/alice/.orbstack/run/docker.sock': { uid: 501, gid: 20, mode: 0o777 },
+      },
+      {
+        '/var/run/docker.sock': '/Users/alice/.orbstack/run/docker.sock',
+      },
+    );
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 502, [502, 20], behind0700)).toBe(
+      false,
+    );
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 0, [0], behind0700)).toBe(true);
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 501, [20], behind0700)).toBe(true);
+
+    // 3. World-writable 0777 or 0666 socket in traversable dirs IS flagged!
+    const worldWritable0777 = makeFakeFs({
+      '/': { uid: 0, gid: 0, mode: 0o755 },
+      '/var': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run/docker.sock': { uid: 0, gid: 0, mode: 0o777 },
+    });
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 1001, [1001], worldWritable0777)).toBe(
+      true,
+    );
+
+    const worldWritable0666 = makeFakeFs({
+      '/': { uid: 0, gid: 0, mode: 0o755 },
+      '/var': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run/docker.sock': { uid: 0, gid: 0, mode: 0o666 },
+    });
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 1001, [1001], worldWritable0666)).toBe(
+      true,
+    );
+
+    // 4. Group-writable 0660 socket in traversable dirs: flagged ONLY when agent is in socket's group.
+    const groupWritable0660 = makeFakeFs({
+      '/': { uid: 0, gid: 0, mode: 0o755 },
+      '/var': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run': { uid: 0, gid: 0, mode: 0o755 },
+      '/var/run/docker.sock': { uid: 0, gid: 999, mode: 0o660 },
+    });
+    expect(canUserConnectUnixSocket('/var/run/docker.sock', 1001, [1001], groupWritable0660)).toBe(
+      false,
+    );
+    expect(
+      canUserConnectUnixSocket('/var/run/docker.sock', 1001, [1001, 999], groupWritable0660),
+    ).toBe(true);
+  });
+
+  it('uses macOS SIP check on darwin (pass when enabled, fail hard when disabled/unverifiable) and preserves strict Linux ptrace_scope check', async () => {
+    expect(parseCsrutilSipStatus('System Integrity Protection status: enabled.\n')).toBe(true);
+    expect(parseCsrutilSipStatus('System Integrity Protection status: disabled.\n')).toBe(false);
+    expect(
+      parseCsrutilSipStatus(
+        'System Integrity Protection status: unknown (Custom Configuration).\n',
+      ),
+    ).toBeNull();
+    expect(parseCsrutilSipStatus('')).toBeNull();
+
+    // macOS with SIP enabled passes ptrace check (and apfs passes durability check).
+    const darwinOk = await runDoctorCli(
+      createHealthyProbes({
+        platform: 'darwin',
+        checkMacSipEnabled: () => true,
+        queryBrokerHealth: () =>
+          Promise.resolve({
+            status: 'ok',
+            stepUpEnrolled: true,
+            sqlite: {
+              dbPath: '/Users/owner/wa-gateway/broker.db',
+              fstype: 'apfs',
+              mountPoint: '/System/Volumes/Data',
+              mountSafe: true,
+              journalMode: 'wal',
+              synchronous: 2,
+              foreignKeys: 1,
+            },
+            slots: [],
+          }),
+      }),
+    );
+    expect(darwinOk.exitCode).toBe(0);
+    expect(darwinOk.report.status).toBe('ok');
+    const sipPass = darwinOk.report.checks.find((c) => c.id === 'yama_ptrace_scope');
+    expect(sipPass?.status).toBe('pass');
+    expect(sipPass?.message).toContain('SIP');
+
+    // macOS with SIP disabled fails hard.
+    const darwinDisabled = await runDoctorCli(
+      createHealthyProbes({
+        platform: 'darwin',
+        checkMacSipEnabled: () => false,
+      }),
+    );
+    expect(darwinDisabled.exitCode).toBe(1);
+    expect(darwinDisabled.report.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe(
+      'fail',
+    );
+
+    // macOS with unverifiable SIP (null) fails hard.
+    const darwinUnknown = await runDoctorCli(
+      createHealthyProbes({
+        platform: 'darwin',
+        checkMacSipEnabled: () => null,
+      }),
+    );
+    expect(darwinUnknown.exitCode).toBe(1);
+    expect(darwinUnknown.report.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe(
+      'fail',
+    );
+
+    // Linux with ptrace_scope === 0 or null still fails hard even if checkMacSipEnabled were somehow present.
+    const linuxZero = await runDoctorCli(
+      createHealthyProbes({
+        platform: 'linux',
+        readPtraceScope: () => 0,
+        checkMacSipEnabled: () => true,
+      }),
+    );
+    expect(linuxZero.exitCode).toBe(1);
+    expect(linuxZero.report.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe('fail');
+
+    const linuxNull = await runDoctorCli(
+      createHealthyProbes({
+        platform: 'linux',
+        readPtraceScope: () => null,
+      }),
+    );
+    expect(linuxNull.exitCode).toBe(1);
+    expect(linuxNull.report.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe('fail');
   });
 });

@@ -37,6 +37,26 @@ interface ParsedArgs {
   readonly booleans: Set<string>;
 }
 
+const GLOBAL_FLAGS = new Set(['socket', 'config', 'json', 'help']);
+
+const STEPUP_FLAGS = [
+  'stepup-code',
+  'stepup-passphrase',
+  'stepup-challenge',
+  'stepup-oob-account',
+  'factor-id',
+] as const;
+
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'help',
+  'keep-existing',
+  'revoke-previous',
+  'active-only',
+]);
+
+const OPTIONAL_VALUE_BOOL_FLAGS = new Set(['allowlisted']);
+
 const VALUE_FLAGS = new Set([
   'socket',
   'config',
@@ -65,7 +85,6 @@ const VALUE_FLAGS = new Set([
   'alias',
   'alias-id',
   'jid',
-  'allowlisted',
   'profiles',
   'approval-default',
   'tokens',
@@ -87,10 +106,63 @@ const VALUE_FLAGS = new Set([
   'agent-user',
 ]);
 
+const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  help: new Set<string>(),
+  doctor: new Set(['agent-user']),
+  init: new Set(['secret', 'secret-file', 'type', 'label', 'passphrase']),
+  'stepup challenge': new Set(['op', 'params-json', 'mode', 'account', 'factor-id']),
+  'stepup enroll': new Set([...STEPUP_FLAGS, 'type', 'label', 'keep-existing', 'passphrase']),
+  'account add': new Set(['id', 'name', 'slot', 'pn-jid', 'lid-jid']),
+  'account list': new Set<string>(),
+  'account link': new Set([...STEPUP_FLAGS, 'account', 'pairing-code', 'max-events', 'timeout-ms']),
+  'account unlink': new Set([...STEPUP_FLAGS, 'account']),
+  'alias add': new Set([...STEPUP_FLAGS, 'account', 'alias', 'jid', 'type', 'name', 'allowlisted']),
+  'alias update': new Set([...STEPUP_FLAGS, 'id', 'alias', 'jid', 'type', 'name', 'allowlisted']),
+  'alias remove': new Set([...STEPUP_FLAGS, 'id']),
+  'alias list': new Set(['account']),
+  'policy set': new Set([...STEPUP_FLAGS, 'account', 'alias-id', 'profiles', 'approval-default']),
+  'policy get': new Set(['account']),
+  'mandate create': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'tokens',
+    'aliases',
+    'actions',
+    'budget',
+    'expires',
+    'approval-mode',
+  ]),
+  'mandate renew': new Set([
+    ...STEPUP_FLAGS,
+    'id',
+    'expires',
+    'tokens',
+    'aliases',
+    'actions',
+    'budget',
+    'approval-mode',
+    'revoke-previous',
+  ]),
+  'mandate revoke': new Set(['id']),
+  'mandate list': new Set(['account', 'active-only']),
+  'token issue': new Set([...STEPUP_FLAGS, 'name', 'account', 'scope', 'expires']),
+  'token list': new Set<string>(),
+  'token revoke': new Set(['id']),
+  'outbox list': new Set(['account', 'status', 'limit']),
+  'outbox approve': new Set([...STEPUP_FLAGS, 'id']),
+  'outbox reject': new Set(['id']),
+  'outbox resolve': new Set([...STEPUP_FLAGS, 'id', 'status']),
+  'media stage': new Set([...STEPUP_FLAGS, 'account', 'file', 'mime', 'file-name', 'token-id']),
+  'audit list': new Set(['account', 'type', 'severity', 'after-seq', 'limit']),
+  'audit export': new Set(['after-seq']),
+  backup: new Set([...STEPUP_FLAGS, 'out']),
+};
+
 function parseArgv(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
   const booleans = new Set<string>();
+  const unknownFlags: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? '';
@@ -103,6 +175,20 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     if (eqIdx !== -1) {
       const name = arg.slice(2, eqIdx);
       const val = arg.slice(eqIdx + 1);
+      if (name.length === 0) {
+        throw new GatewayError('ERR_VALIDATION', `Invalid flag syntax '${arg}'`);
+      }
+      if (BOOLEAN_FLAGS.has(name)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Boolean flag --${name} does not accept a value`,
+          { field: name },
+        );
+      }
+      if (!VALUE_FLAGS.has(name) && !OPTIONAL_VALUE_BOOL_FLAGS.has(name)) {
+        unknownFlags.push(`--${name}`);
+        continue;
+      }
       const list = flags.get(name) ?? [];
       list.push(val);
       flags.set(name, list);
@@ -110,18 +196,76 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     }
 
     const name = arg.slice(2);
-    const next = argv[i + 1];
-    if (VALUE_FLAGS.has(name) && next !== undefined && !next.startsWith('--')) {
+    if (name.length === 0) {
+      throw new GatewayError('ERR_VALIDATION', "Invalid bare '--' argument");
+    }
+
+    if (BOOLEAN_FLAGS.has(name)) {
+      booleans.add(name);
+      continue;
+    }
+
+    if (OPTIONAL_VALUE_BOOL_FLAGS.has(name)) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        const list = flags.get(name) ?? [];
+        list.push(next);
+        flags.set(name, list);
+        i += 1;
+      } else {
+        booleans.add(name);
+      }
+      continue;
+    }
+
+    if (VALUE_FLAGS.has(name)) {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        throw new GatewayError('ERR_VALIDATION', `Flag --${name} requires a value`, {
+          field: name,
+        });
+      }
       const list = flags.get(name) ?? [];
       list.push(next);
       flags.set(name, list);
       i += 1;
-    } else {
-      booleans.add(name);
+      continue;
     }
+
+    unknownFlags.push(`--${name}`);
+  }
+
+  if (unknownFlags.length > 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Unknown or unsupported flag(s): ${unknownFlags.join(', ')}`,
+      { flags: unknownFlags },
+    );
   }
 
   return { positionals, flags, booleans };
+}
+
+function assertAllowedFlags(parsed: ParsedArgs, commandKey: string): void {
+  const allowed = COMMAND_ALLOWED_FLAGS[commandKey] ?? new Set<string>();
+  const unsupported: string[] = [];
+  for (const name of parsed.flags.keys()) {
+    if (!GLOBAL_FLAGS.has(name) && !allowed.has(name)) {
+      unsupported.push(`--${name}`);
+    }
+  }
+  for (const name of parsed.booleans) {
+    if (!GLOBAL_FLAGS.has(name) && !allowed.has(name)) {
+      unsupported.push(`--${name}`);
+    }
+  }
+  if (unsupported.length > 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Unknown or unsupported flag(s) for '${commandKey}': ${unsupported.join(', ')}`,
+      { command: commandKey, flags: unsupported },
+    );
+  }
 }
 
 function getFlag(parsed: ParsedArgs, name: string): string | undefined {
@@ -313,18 +457,7 @@ export async function runOwnerCli(
   const env = io?.env ?? process.env;
   const renderQr = io?.renderQr ?? defaultRenderQr;
 
-  const parsed = parseArgv(argv);
-  const jsonMode = parsed.booleans.has('json');
-
-  const configPath = getFlag(parsed, 'config') ?? env.WA_OWNER_CONFIG;
-  const config = loadOwnerConfigFile(configPath);
-  const socketPath =
-    getFlag(parsed, 'socket') ??
-    env.WA_OWNER_SOCKET ??
-    config.socketPath ??
-    DEFAULT_OWNER_SOCKET_PATH;
-
-  const client = new OwnerSocketClient({ socketPath });
+  let jsonMode = argv.includes('--json');
 
   const emitSuccess = (data: unknown, humanText?: string): OwnerCliResult => {
     if (jsonMode) {
@@ -336,9 +469,23 @@ export async function runOwnerCli(
   };
 
   try {
+    const parsed = parseArgv(argv);
+    jsonMode = parsed.booleans.has('json');
+
+    const configPath = getFlag(parsed, 'config') ?? env.WA_OWNER_CONFIG;
+    const config = loadOwnerConfigFile(configPath);
+    const socketPath =
+      getFlag(parsed, 'socket') ??
+      env.WA_OWNER_SOCKET ??
+      config.socketPath ??
+      DEFAULT_OWNER_SOCKET_PATH;
+
+    const client = new OwnerSocketClient({ socketPath });
+
     const [group, action] = parsed.positionals;
 
     if (group === undefined || group === 'help' || parsed.booleans.has('help')) {
+      assertAllowedFlags(parsed, 'help');
       const usage = [
         'Usage: wa-owner [--socket <path>] [--json] <command> [subcommand] [options]',
         '',
@@ -363,6 +510,7 @@ export async function runOwnerCli(
     // doctor (host-side security checks)
     // ------------------------------------------------------------------------
     if (group === 'doctor') {
+      assertAllowedFlags(parsed, 'doctor');
       const agentUserFlag = getFlag(parsed, 'agent-user');
       const report = await runHostDoctor({
         socketPath,
@@ -383,6 +531,7 @@ export async function runOwnerCli(
     // init (one-time bootstrap secret)
     // ------------------------------------------------------------------------
     if (group === 'init') {
+      assertAllowedFlags(parsed, 'init');
       const secretInline = getFlag(parsed, 'secret');
       const secretFile = getFlag(parsed, 'secret-file');
       const bootstrapSecret =
@@ -417,6 +566,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'stepup') {
       if (action === 'challenge') {
+        assertAllowedFlags(parsed, 'stepup challenge');
         const operation = requireFlag(parsed, 'op');
         const paramsJson = getFlag(parsed, 'params-json') ?? '{}';
         let params: unknown;
@@ -439,6 +589,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'enroll') {
+        assertAllowedFlags(parsed, 'stepup enroll');
         const factorType = requireFlag(parsed, 'type');
         const label = getFlag(parsed, 'label') ?? 'rotated';
         const deactivateExisting = !parsed.booleans.has('keep-existing');
@@ -479,6 +630,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'account') {
       if (action === 'add') {
+        assertAllowedFlags(parsed, 'account add');
         const id = requireFlag(parsed, 'id');
         const displayName = getFlag(parsed, 'name');
         const slotId = getFlag(parsed, 'slot');
@@ -495,11 +647,13 @@ export async function runOwnerCli(
       }
 
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'account list');
         const data = await client.get('/owner/accounts');
         return emitSuccess(data);
       }
 
       if (action === 'link') {
+        assertAllowedFlags(parsed, 'account link');
         const accountId = requireFlag(parsed, 'account');
         const pairingPhoneRaw = getFlag(parsed, 'pairing-code');
         const mode = pairingPhoneRaw !== undefined ? 'pairing_code' : 'qr';
@@ -566,6 +720,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'unlink') {
+        assertAllowedFlags(parsed, 'account unlink');
         const accountId = requireFlag(parsed, 'account');
         const stepUpRes = await resolveStepUpCredential(client, parsed, 'account:unlink', {
           accountId,
@@ -587,6 +742,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'alias') {
       if (action === 'add') {
+        assertAllowedFlags(parsed, 'alias add');
         const accountId = requireFlag(parsed, 'account');
         const alias = requireFlag(parsed, 'alias');
         const jid = normalizeJid(requireFlag(parsed, 'jid'));
@@ -613,6 +769,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'update') {
+        assertAllowedFlags(parsed, 'alias update');
         const aliasId = requireFlag(parsed, 'id');
         const alias = getFlag(parsed, 'alias');
         const jidRaw = getFlag(parsed, 'jid');
@@ -673,6 +830,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'remove') {
+        assertAllowedFlags(parsed, 'alias remove');
         const aliasId = requireFlag(parsed, 'id');
         const stepUpRes = await resolveStepUpCredential(client, parsed, 'alias:remove', {
           aliasId,
@@ -687,6 +845,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'alias list');
         const accountId = requireFlag(parsed, 'account');
         const data = await client.get(
           `/owner/aliases?accountId=${encodeURIComponent(accountId)}`,
@@ -702,6 +861,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'policy') {
       if (action === 'set') {
+        assertAllowedFlags(parsed, 'policy set');
         const accountId = requireFlag(parsed, 'account');
         const aliasId = getFlag(parsed, 'alias-id') ?? null;
         const profiles = getFlagList(parsed, 'profiles');
@@ -733,6 +893,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'get') {
+        assertAllowedFlags(parsed, 'policy get');
         const accountId = requireFlag(parsed, 'account');
         const data = await client.get(`/owner/policies/${encodeURIComponent(accountId)}`);
         return emitSuccess(data);
@@ -746,6 +907,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'mandate') {
       if (action === 'create') {
+        assertAllowedFlags(parsed, 'mandate create');
         const accountId = requireFlag(parsed, 'account');
         const tokenIds = getFlagList(parsed, 'tokens');
         const aliasIds = getFlagList(parsed, 'aliases');
@@ -785,6 +947,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'renew') {
+        assertAllowedFlags(parsed, 'mandate renew');
         const previousMandateId = requireFlag(parsed, 'id');
         const expiresAt = requireFlag(parsed, 'expires');
         const tokenIds = getFlagList(parsed, 'tokens');
@@ -855,6 +1018,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'revoke') {
+        assertAllowedFlags(parsed, 'mandate revoke');
         const mandateId = requireFlag(parsed, 'id');
         const data = await client.post(
           `/owner/mandates/${encodeURIComponent(mandateId)}/revoke`,
@@ -864,6 +1028,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'mandate list');
         const accountId = requireFlag(parsed, 'account');
         const activeOnly = parsed.booleans.has('active-only');
         const data = await client.get(
@@ -880,6 +1045,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'token') {
       if (action === 'issue') {
+        assertAllowedFlags(parsed, 'token issue');
         const name = getFlag(parsed, 'name') ?? 'agent-token';
         const accountIds = getFlagList(parsed, 'account');
         const scopes = getFlagList(parsed, 'scope');
@@ -908,11 +1074,13 @@ export async function runOwnerCli(
       }
 
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'token list');
         const data = await client.get('/owner/tokens');
         return emitSuccess(data);
       }
 
       if (action === 'revoke') {
+        assertAllowedFlags(parsed, 'token revoke');
         const tokenId = requireFlag(parsed, 'id');
         const data = await client.post(`/owner/tokens/${encodeURIComponent(tokenId)}/revoke`, {});
         return emitSuccess(data);
@@ -926,6 +1094,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'outbox') {
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'outbox list');
         const qs = new URLSearchParams();
         const accountId = getFlag(parsed, 'account');
         const status = getFlag(parsed, 'status');
@@ -945,6 +1114,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'approve') {
+        assertAllowedFlags(parsed, 'outbox approve');
         const outboxId = requireFlag(parsed, 'id');
         const stepUpRes = await resolveStepUpCredential(client, parsed, 'outbox:approve', {
           outboxId,
@@ -959,12 +1129,14 @@ export async function runOwnerCli(
       }
 
       if (action === 'reject') {
+        assertAllowedFlags(parsed, 'outbox reject');
         const outboxId = requireFlag(parsed, 'id');
         const data = await client.post(`/owner/outbox/${encodeURIComponent(outboxId)}/reject`, {});
         return emitSuccess(data);
       }
 
       if (action === 'resolve') {
+        assertAllowedFlags(parsed, 'outbox resolve');
         const outboxId = requireFlag(parsed, 'id');
         const status = requireFlag(parsed, 'status');
         if (status !== 'delivered' && status !== 'failed') {
@@ -992,6 +1164,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'media') {
       if (action === 'stage') {
+        assertAllowedFlags(parsed, 'media stage');
         const accountId = requireFlag(parsed, 'account');
         const filePath = requireFlag(parsed, 'file');
         const mimeType = requireFlag(parsed, 'mime').toLowerCase();
@@ -1047,6 +1220,7 @@ export async function runOwnerCli(
     // ------------------------------------------------------------------------
     if (group === 'audit') {
       if (action === 'list') {
+        assertAllowedFlags(parsed, 'audit list');
         const qs = new URLSearchParams();
         const accountId = getFlag(parsed, 'account');
         const eventType = getFlag(parsed, 'type');
@@ -1074,6 +1248,7 @@ export async function runOwnerCli(
       }
 
       if (action === 'export') {
+        assertAllowedFlags(parsed, 'audit export');
         const afterSeq = parseIntFlag(parsed, 'after-seq') ?? 0;
         const data = await client.get(`/owner/audit/export?afterSeq=${afterSeq}`);
         return emitSuccess(data);
@@ -1086,6 +1261,7 @@ export async function runOwnerCli(
     // backup --out <filename>
     // ------------------------------------------------------------------------
     if (group === 'backup') {
+      assertAllowedFlags(parsed, 'backup');
       const filename = validateBackupFilenameClient(requireFlag(parsed, 'out'));
       const stepUpRes = await resolveStepUpCredential(client, parsed, 'backup:create', {
         filename,

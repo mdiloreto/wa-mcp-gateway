@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_OWNER_SOCKET_PATH, OwnerSocketClient } from './client.js';
 
 export const WAL_UNSAFE_FSTYPES = [
@@ -7,6 +8,11 @@ export const WAL_UNSAFE_FSTYPES = [
   '9p',
   'cifs',
   'smb3',
+  'smbfs',
+  'osxfuse',
+  'macfuse',
+  'afpfs',
+  'webdav',
   'fakeowner',
   'grpcfuse',
 ] as const;
@@ -69,17 +75,122 @@ export interface SocketStatInfo {
   readonly uid: number;
 }
 
+export interface PosixStatLike {
+  readonly uid: number;
+  readonly gid: number;
+  readonly mode: number;
+}
+
+export interface PosixPathAccessDeps {
+  readonly realpath: (targetPath: string) => string;
+  readonly stat: (targetPath: string) => PosixStatLike;
+}
+
+const DEFAULT_POSIX_PATH_ACCESS_DEPS: PosixPathAccessDeps = {
+  realpath: (targetPath: string) => realpathSync(targetPath),
+  stat: (targetPath: string) => statSync(targetPath),
+};
+
+export function getAncestorDirectories(resolvedPath: string): string[] {
+  const normalized = path.posix.normalize(resolvedPath);
+  const dir = path.posix.dirname(normalized);
+  const ancestors: string[] = ['/'];
+  if (dir === '/' || dir === '.') {
+    return ancestors;
+  }
+  const segments = dir.split('/').filter((s) => s.length > 0);
+  let current = '';
+  for (const segment of segments) {
+    current = `${current}/${segment}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+export function canUserTraverseDirectory(
+  dirStat: PosixStatLike,
+  userUid: number,
+  userGids: readonly number[],
+): boolean {
+  if (userUid === 0) {
+    return true;
+  }
+  const mode = dirStat.mode & 0o777;
+  if (userUid === dirStat.uid) {
+    return (mode & 0o100) !== 0;
+  }
+  if (userGids.includes(dirStat.gid)) {
+    return (mode & 0o010) !== 0;
+  }
+  return (mode & 0o001) !== 0;
+}
+
+/**
+ * Determines whether a POSIX user (`userUid` / `userGids`) can connect to a Unix
+ * domain socket at `socketPath`.
+ *
+ * Connecting to a Unix domain socket requires:
+ *   1. Execute/search traversal permission on every ancestor directory from `/`
+ *      down to the resolved realpath of the socket; and
+ *   2. Write permission (`0o020` for group, `0o002` for world) on the resolved
+ *      socket inode (read-only `0o004`/`0o040` is NOT sufficient on POSIX).
+ *
+ * Always returns `true` if `userUid === 0` (root) or `userUid === socketStat.uid`.
+ */
+export function canUserConnectUnixSocket(
+  socketPath: string,
+  userUid: number,
+  userGids: readonly number[],
+  deps: PosixPathAccessDeps = DEFAULT_POSIX_PATH_ACCESS_DEPS,
+): boolean {
+  try {
+    const resolvedPath = path.posix.normalize(deps.realpath(socketPath));
+    const socketStat = deps.stat(resolvedPath);
+    if (userUid === 0 || userUid === socketStat.uid) {
+      return true;
+    }
+    for (const dir of getAncestorDirectories(resolvedPath)) {
+      const dirStat = deps.stat(dir);
+      if (!canUserTraverseDirectory(dirStat, userUid, userGids)) {
+        return false;
+      }
+    }
+    const mode = socketStat.mode & 0o777;
+    if (userGids.includes(socketStat.gid)) {
+      return (mode & 0o020) !== 0;
+    }
+    return (mode & 0o002) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+export function parseCsrutilSipStatus(output: string): boolean | null {
+  const lines = output.split(/\r?\n/).map((line) => line.trim().toLowerCase());
+  for (const line of lines) {
+    if (/^system integrity protection status:\s*enabled\.?$/.test(line)) {
+      return true;
+    }
+    if (/^system integrity protection status:\s*disabled\.?$/.test(line)) {
+      return false;
+    }
+  }
+  return null;
+}
+
 /**
  * Injectable host OS probes for `wa-owner doctor`, enabling deterministic security
  * fail-hard testing without requiring root privileges or extra OS users in CI.
  */
 export interface DoctorProbes {
+  readonly platform?: NodeJS.Platform;
   readonly getOwnerUid: () => number | null;
   readonly resolveUserUid: (username: string) => number | null;
   readonly getUserGroups: (username: string) => readonly string[];
   readonly statSocket: (socketPath: string) => SocketStatInfo;
   readonly canAgentConnectOwnerSocket: (agentUser: string, socketPath: string) => boolean;
   readonly readPtraceScope: () => number | null;
+  readonly checkMacSipEnabled?: () => boolean | null;
   readonly canAgentAccessDockerOrSbx: (
     agentUser: string,
     groups: readonly string[],
@@ -88,6 +199,7 @@ export interface DoctorProbes {
 }
 
 export interface RunHostDoctorOptions {
+  readonly platform?: NodeJS.Platform;
   readonly socketPath?: string;
   readonly agentUser?: string;
   readonly configPath?: string;
@@ -123,22 +235,54 @@ export function loadOwnerConfigFile(configPath: string | undefined): OwnerConfig
   }
 }
 
+function resolveUserUidSync(username: string): number | null {
+  try {
+    const out = execFileSync('id', ['-u', username], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const uid = Number(out);
+    return Number.isInteger(uid) ? uid : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveUserGidsSync(username: string): number[] {
+  try {
+    const out = execFileSync('id', ['-G', username], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out.length === 0) {
+      return [];
+    }
+    return out
+      .split(/\s+/)
+      .map(Number)
+      .filter((gid) => Number.isInteger(gid));
+  } catch {
+    return [];
+  }
+}
+
+function defaultCheckMacSipEnabled(): boolean | null {
+  try {
+    const out = execFileSync('csrutil', ['status'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseCsrutilSipStatus(out);
+  } catch {
+    return null;
+  }
+}
+
 function createDefaultDoctorProbes(): DoctorProbes {
   return {
     getOwnerUid: () => (typeof process.getuid === 'function' ? process.getuid() : null),
 
-    resolveUserUid: (username: string) => {
-      try {
-        const out = execFileSync('id', ['-u', username], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-        const uid = Number(out);
-        return Number.isInteger(uid) ? uid : null;
-      } catch {
-        return null;
-      }
-    },
+    resolveUserUid: resolveUserUidSync,
 
     getUserGroups: (username: string) => {
       try {
@@ -167,38 +311,12 @@ function createDefaultDoctorProbes(): DoctorProbes {
     },
 
     canAgentConnectOwnerSocket: (agentUser: string, socketPath: string) => {
-      // Static permission check first: if mode is 0600 and agentUid != socketUid,
-      // non-root agentUser cannot connect. If world/group readable/writable, flag immediately.
-      try {
-        const st = statSync(socketPath);
-        const mode = st.mode & 0o777;
-        const agentUidOut = execFileSync('id', ['-u', agentUser], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-        const agentUid = Number(agentUidOut);
-        if (agentUid === 0 || agentUid === st.uid) {
-          return true;
-        }
-        // Check world rw bits
-        if ((mode & 0o006) !== 0) {
-          return true;
-        }
-        // Check group rw bits if agentUser is in socket's group
-        if ((mode & 0o060) !== 0) {
-          const gidsOut = execFileSync('id', ['-G', agentUser], {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-          }).trim();
-          const gids = gidsOut.split(/\s+/).map(Number);
-          if (gids.includes(st.gid)) {
-            return true;
-          }
-        }
-        return false;
-      } catch {
+      const agentUid = resolveUserUidSync(agentUser);
+      if (agentUid === null) {
         return false;
       }
+      const agentGids = resolveUserGidsSync(agentUser);
+      return canUserConnectUnixSocket(socketPath, agentUid, agentGids);
     },
 
     readPtraceScope: () => {
@@ -211,43 +329,26 @@ function createDefaultDoctorProbes(): DoctorProbes {
       }
     },
 
+    checkMacSipEnabled: defaultCheckMacSipEnabled,
+
     canAgentAccessDockerOrSbx: (agentUser: string, groups: readonly string[]) => {
       const lowerGroups = new Set(groups.map((g) => g.toLowerCase()));
       let hasDocker = lowerGroups.has('docker');
       let hasSbx = lowerGroups.has('sbx');
 
-      // Also inspect `/var/run/docker.sock` permissions if present on host.
-      if (!hasDocker && existsSync('/var/run/docker.sock')) {
-        try {
-          const st = statSync('/var/run/docker.sock');
-          const mode = st.mode & 0o777;
-          if ((mode & 0o006) !== 0) {
-            hasDocker = true;
-          } else {
-            const agentUid = Number(
-              execFileSync('id', ['-u', agentUser], {
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'ignore'],
-              }).trim(),
-            );
-            if (agentUid === 0 || agentUid === st.uid) {
-              hasDocker = true;
-            }
-          }
-        } catch {
-          // Ignore stat failures.
-        }
-      }
+      const needsDockerSocketCheck = !hasDocker && existsSync('/var/run/docker.sock');
+      const needsSbxSocketCheck = !hasSbx && existsSync('/run/sbx/sbx.sock');
 
-      // Check sbx socket if present
-      if (!hasSbx && existsSync('/run/sbx/sbx.sock')) {
-        try {
-          const st = statSync('/run/sbx/sbx.sock');
-          if ((st.mode & 0o006) !== 0) {
-            hasSbx = true;
+      if (needsDockerSocketCheck || needsSbxSocketCheck) {
+        const agentUid = resolveUserUidSync(agentUser);
+        if (agentUid !== null) {
+          const agentGids = resolveUserGidsSync(agentUser);
+          if (needsDockerSocketCheck) {
+            hasDocker = canUserConnectUnixSocket('/var/run/docker.sock', agentUid, agentGids);
           }
-        } catch {
-          // Ignore stat failures.
+          if (needsSbxSocketCheck) {
+            hasSbx = canUserConnectUnixSocket('/run/sbx/sbx.sock', agentUid, agentGids);
+          }
         }
       }
 
@@ -367,22 +468,57 @@ export async function runHostDoctor(options: RunHostDoctorOptions = {}): Promise
     });
   }
 
-  // 4. kernel.yama.ptrace_scope >= 1 (FAIL HARD if 0 or unreadable).
-  const ptraceScope = probes.readPtraceScope();
-  if (ptraceScope === null || ptraceScope === 0 || ptraceScope < 1) {
-    checks.push({
-      id: 'yama_ptrace_scope',
-      status: 'fail',
-      message: `Security violation: kernel.yama.ptrace_scope must be >= 1 (found ${String(ptraceScope)})`,
-      details: { ptraceScope },
-    });
+  // 4. Cross-process ptrace restriction:
+  //    - Linux: kernel.yama.ptrace_scope >= 1 (FAIL HARD if 0 or unreadable).
+  //    - macOS: System Integrity Protection (SIP) enabled via csrutil (FAIL HARD if disabled or unverifiable).
+  const explicitPlatform = options.platform ?? options.probes?.platform;
+  const effectivePlatform: NodeJS.Platform =
+    explicitPlatform ??
+    (options.probes?.checkMacSipEnabled !== undefined
+      ? 'darwin'
+      : options.probes?.readPtraceScope !== undefined
+        ? 'linux'
+        : process.platform);
+
+  if (effectivePlatform === 'darwin') {
+    const checkSip = probes.checkMacSipEnabled ?? defaultCheckMacSipEnabled;
+    const sipEnabled = checkSip();
+    if (sipEnabled === true) {
+      checks.push({
+        id: 'yama_ptrace_scope',
+        status: 'pass',
+        message:
+          'macOS System Integrity Protection (SIP) is enabled (cross-user ptrace/task_for_pid restricted)',
+        details: { platform: 'darwin', sipEnabled: true },
+      });
+    } else {
+      checks.push({
+        id: 'yama_ptrace_scope',
+        status: 'fail',
+        message:
+          sipEnabled === false
+            ? 'Security violation: macOS System Integrity Protection (SIP) is disabled (cross-user ptrace/task_for_pid unrestricted)'
+            : 'Security violation: unable to verify macOS System Integrity Protection (SIP) status via csrutil',
+        details: { platform: 'darwin', sipEnabled },
+      });
+    }
   } else {
-    checks.push({
-      id: 'yama_ptrace_scope',
-      status: 'pass',
-      message: `kernel.yama.ptrace_scope is ${ptraceScope} (>= 1)`,
-      details: { ptraceScope },
-    });
+    const ptraceScope = probes.readPtraceScope();
+    if (ptraceScope === null || ptraceScope === 0 || ptraceScope < 1) {
+      checks.push({
+        id: 'yama_ptrace_scope',
+        status: 'fail',
+        message: `Security violation: kernel.yama.ptrace_scope must be >= 1 (found ${String(ptraceScope)})`,
+        details: { ptraceScope },
+      });
+    } else {
+      checks.push({
+        id: 'yama_ptrace_scope',
+        status: 'pass',
+        message: `kernel.yama.ptrace_scope is ${ptraceScope} (>= 1)`,
+        details: { ptraceScope },
+      });
+    }
   }
 
   // 5. Agent user has NO docker or sbx group/access.

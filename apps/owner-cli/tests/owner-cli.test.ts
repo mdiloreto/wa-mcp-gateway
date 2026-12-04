@@ -573,4 +573,68 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect((unlink.json as { wipedSlotId: string }).wipedSlotId).toBe('slot-1');
     expect(slot.wipedCount()).toBe(1);
   });
+
+  it('rejects unknown flags, subcommand-mismatched flags, and missing flag values fail-closed with ERR_VALIDATION', async () => {
+    const dummySocket = '/tmp/wa-cli-never-connected.sock';
+
+    const invalidCases: readonly { readonly desc: string; readonly args: readonly string[] }[] = [
+      {
+        desc: 'wrong flag --label on token issue (expects --name)',
+        args: ['token', 'issue', '--label', 'my-agent', '--account', 'work', '--scope', 'read', '--json'],
+      },
+      {
+        desc: 'unknown flag --scopes on token issue',
+        args: ['token', 'issue', '--name', 'my-agent', '--scopes', 'read', '--json'],
+      },
+      {
+        desc: 'unknown flag --ttl on token issue',
+        args: ['token', 'issue', '--name', 'my-agent', '--scope', 'read', '--ttl', '3600', '--json'],
+      },
+      {
+        desc: 'unknown flag --bogus with =value',
+        args: ['account', 'list', '--bogus=1', '--json'],
+      },
+      {
+        desc: 'unknown flag --bogus without value',
+        args: ['account', 'list', '--bogus', '--json'],
+      },
+      {
+        desc: 'valid global/other-subcommand flag --account on token list',
+        args: ['token', 'list', '--account', 'work', '--json'],
+      },
+      {
+        desc: 'boolean flag --keep-existing on unsupported subcommand init',
+        args: ['init', '--secret', 'abc', '--type', 'totp', '--keep-existing', '--json'],
+      },
+      {
+        desc: 'value flag --name at end of argv without value',
+        args: ['token', 'issue', '--scope', 'read', '--json', '--name'],
+      },
+      {
+        desc: 'value flag --name immediately followed by another --flag',
+        args: ['token', 'issue', '--name', '--scope', 'read', '--json'],
+      },
+      {
+        desc: 'boolean flag passed with =value',
+        args: ['account', 'list', '--active-only=true', '--json'],
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const res = await execCli(dummySocket, tc.args);
+      expect(res.result.exitCode, tc.desc).toBe(1);
+      expect((res.json as { error: { code: string } }).error.code, tc.desc).toBe('ERR_VALIDATION');
+    }
+
+    // Also verify human-mode stderr output on missing flag value / unknown flag.
+    const errChunks: string[] = [];
+    const humanRes = await runOwnerCli(['--socket', dummySocket, 'token', 'issue', '--bogus'], {
+      stdout: () => undefined,
+      stderr: (t) => errChunks.push(t),
+      env: {},
+    });
+    expect(humanRes.exitCode).toBe(1);
+    expect(errChunks.join('')).toContain('ERR_VALIDATION');
+    expect(errChunks.join('')).toContain('--bogus');
+  });
 });

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
@@ -8,7 +9,9 @@ export interface MountEntry {
 }
 
 export interface MountGuardOptions {
+  readonly platform?: NodeJS.Platform;
   readonly readMountInfo?: () => string;
+  readonly readDarwinMount?: () => string;
   readonly resolveRealPath?: (targetPath: string) => string;
 }
 
@@ -49,13 +52,19 @@ const EXACT_UNSAFE_FSTYPES = new Set([
   '9p',
   'cifs',
   'smb3',
+  'smbfs',
+  'osxfuse',
+  'macfuse',
+  'afpfs',
+  'webdav',
   'fakeowner',
   'grpcfuse',
 ]);
 
 /**
- * Returns true if the given Linux filesystem type is WAL-unsafe for SQLite.
- * Denylist: virtiofs, 9p, fuse.*, nfs*, cifs, smb3, fakeowner, grpcfuse.
+ * Returns true if the given filesystem type is WAL-unsafe for SQLite.
+ * Denylist: virtiofs, 9p, fuse, fuse.*, nfs*, cifs, smb3, smbfs, osxfuse, macfuse,
+ * afpfs, webdav, fakeowner, grpcfuse.
  */
 export function isWalUnsafeFstype(fstype: string): boolean {
   const normalized = fstype.trim().toLowerCase();
@@ -131,6 +140,51 @@ export function parseMountInfo(content: string): MountEntry[] {
   return entries;
 }
 
+const DARWIN_MOUNT_LINE_REGEX = /^(.+?) on (\/.*) \(([^,()]+)(?:,[^()]*)?\)$/;
+
+/**
+ * Parses macOS `/sbin/mount` output lines of the form:
+ *   `<source> on <mountPoint> (<fstype>, <flags...>)`
+ * Handles mount points containing spaces or parentheses by anchoring on the
+ * final `(<fstype>...)` parenthesized options group.
+ */
+export function parseDarwinMount(content: string): MountEntry[] {
+  const entries: MountEntry[] = [];
+  const lines = content.split(/\r?\n/);
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    const match = DARWIN_MOUNT_LINE_REGEX.exec(trimmed);
+    if (match === null) {
+      continue;
+    }
+
+    const rawSource = match[1];
+    const rawMountPoint = match[2];
+    const rawFstype = match[3];
+    if (rawSource === undefined || rawMountPoint === undefined || rawFstype === undefined) {
+      continue;
+    }
+
+    const fstype = rawFstype.trim();
+    if (fstype.length === 0) {
+      continue;
+    }
+
+    entries.push({
+      mountPoint: normalizePosixPath(rawMountPoint),
+      fstype,
+      source: rawSource.trim(),
+    });
+  }
+
+  return entries;
+}
+
 export function findMountForPath(
   targetPath: string,
   entries: readonly MountEntry[],
@@ -193,30 +247,64 @@ export function verifyMountSafety(
     ? normalizePosixPath(options.resolveRealPath(dbPath))
     : normalizePosixPath(resolveWithExistingAncestor(dbPath));
 
-  let mountInfoText: string;
-  try {
-    mountInfoText = options?.readMountInfo
-      ? options.readMountInfo()
-      : readFileSync('/proc/self/mountinfo', 'utf8');
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new MountSafetyError(
-      `Failed to read /proc/self/mountinfo to verify WAL filesystem safety for '${dbPath}': ${detail}`,
-      {
-        dbPath,
-        resolvedPath,
-        mountPoint: null,
-        fstype: null,
-      },
-    );
+  const platform = options?.platform ?? process.platform;
+  const useDarwin =
+    options?.readMountInfo === undefined &&
+    (platform === 'darwin' || options?.readDarwinMount !== undefined);
+
+  let entries: MountEntry[];
+  let sourceLabel: string;
+
+  if (useDarwin) {
+    sourceLabel = '/sbin/mount';
+    let darwinMountText: string;
+    try {
+      darwinMountText = options?.readDarwinMount
+        ? options.readDarwinMount()
+        : execFileSync('/sbin/mount', [], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new MountSafetyError(
+        `Failed to execute /sbin/mount to verify WAL filesystem safety for '${dbPath}': ${detail}`,
+        {
+          dbPath,
+          resolvedPath,
+          mountPoint: null,
+          fstype: null,
+        },
+      );
+    }
+    entries = parseDarwinMount(darwinMountText);
+  } else {
+    sourceLabel = '/proc/self/mountinfo';
+    let mountInfoText: string;
+    try {
+      mountInfoText = options?.readMountInfo
+        ? options.readMountInfo()
+        : readFileSync('/proc/self/mountinfo', 'utf8');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new MountSafetyError(
+        `Failed to read /proc/self/mountinfo to verify WAL filesystem safety for '${dbPath}': ${detail}`,
+        {
+          dbPath,
+          resolvedPath,
+          mountPoint: null,
+          fstype: null,
+        },
+      );
+    }
+    entries = parseMountInfo(mountInfoText);
   }
 
-  const entries = parseMountInfo(mountInfoText);
   const matched = findMountForPath(resolvedPath, entries);
 
   if (matched === undefined) {
     throw new MountSafetyError(
-      `Unable to determine mount entry in /proc/self/mountinfo for database path '${resolvedPath}'`,
+      `Unable to determine mount entry in ${sourceLabel} for database path '${resolvedPath}'`,
       {
         dbPath,
         resolvedPath,

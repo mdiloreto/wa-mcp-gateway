@@ -12,6 +12,7 @@ import {
   isSqliteExperimentalWarning,
   isWalUnsafeFstype,
   openDurableStore,
+  parseDarwinMount,
   parseMountInfo,
   uninstallSqliteWarningFilter,
   validateBackupFilename,
@@ -130,6 +131,11 @@ describe('DurableSqliteDatabase pragmas, warning filter, mount guard, and backup
       'nfs4',
       'cifs',
       'smb3',
+      'smbfs',
+      'osxfuse',
+      'macfuse',
+      'afpfs',
+      'webdav',
       'fakeowner',
       'grpcfuse',
     ];
@@ -193,6 +199,112 @@ describe('DurableSqliteDatabase pragmas, warning filter, mount guard, and backup
         resolveRealPath: () => '/mnt/unsafe/other/broker.db',
       }),
     ).toThrow(MountSafetyError);
+  });
+
+  it('parses macOS /sbin/mount output, allows apfs/hfs (including spaces in mount points), and rejects unsafe fstypes fail-closed', () => {
+    const darwinMountOutput = [
+      '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
+      'devfs on /dev (devfs, local, nobrowse)',
+      '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)',
+      '/dev/disk4s2 on /Volumes/My Disk (apfs, local, nodev, nosuid, journaled)',
+      '/dev/disk5s1 on /Volumes/Legacy (2026) (hfs, local, journaled)',
+      '//alice@nas.local/share on /Volumes/Shared Drive (smbfs, nodev, nosuid, mounted by alice)',
+      'macfuse@osxfuse0 on /Volumes/FUSE Mount (macfuse, nodev, nosuid, synchronous)',
+      'osxfuse@osxfuse1 on /Volumes/Old FUSE (osxfuse, nodev, nosuid)',
+      'afp://nas.local/vol on /Volumes/AFP Vol (afpfs, nodev, nosuid)',
+      'https://dav.example/files on /Volumes/WebDAV Vol (webdav, nodev, nosuid)',
+      'nas.local:/export/wa on /Volumes/NFS Vol (nfs, nodev, nosuid)',
+      'virtiofs-tag on /Volumes/VM Share (virtiofs, local)',
+    ].join('\n');
+
+    const entries = parseDarwinMount(darwinMountOutput);
+    expect(findMountForPath('/Volumes/My Disk/wa/broker.db', entries)).toEqual({
+      source: '/dev/disk4s2',
+      mountPoint: '/Volumes/My Disk',
+      fstype: 'apfs',
+    });
+    expect(findMountForPath('/Volumes/Legacy (2026)/broker.db', entries)?.fstype).toBe('hfs');
+
+    // Local apfs & hfs mounts succeed cleanly (including mount points with spaces).
+    const apfsRootRes = verifyMountSafety('/System/Volumes/Data/wa/broker.db', {
+      platform: 'darwin',
+      readDarwinMount: () => darwinMountOutput,
+      resolveRealPath: () => '/System/Volumes/Data/wa/broker.db',
+    });
+    expect(apfsRootRes.safe).toBe(true);
+    expect(apfsRootRes.mountPoint).toBe('/System/Volumes/Data');
+    expect(apfsRootRes.fstype).toBe('apfs');
+
+    const spacedApfsRes = verifyMountSafety('/Volumes/My Disk/wa/broker.db', {
+      platform: 'darwin',
+      readDarwinMount: () => darwinMountOutput,
+      resolveRealPath: () => '/Volumes/My Disk/wa/broker.db',
+    });
+    expect(spacedApfsRes.safe).toBe(true);
+    expect(spacedApfsRes.mountPoint).toBe('/Volumes/My Disk');
+    expect(spacedApfsRes.fstype).toBe('apfs');
+
+    const hfsRes = verifyMountSafety('/Volumes/Legacy (2026)/broker.db', {
+      platform: 'darwin',
+      readDarwinMount: () => darwinMountOutput,
+      resolveRealPath: () => '/Volumes/Legacy (2026)/broker.db',
+    });
+    expect(hfsRes.safe).toBe(true);
+    expect(hfsRes.fstype).toBe('hfs');
+
+    // Unsafe macOS network/FUSE/VM filesystems are rejected fail-closed.
+    const unsafePaths: readonly [string, string][] = [
+      ['/Volumes/Shared Drive/broker.db', 'smbfs'],
+      ['/Volumes/FUSE Mount/broker.db', 'macfuse'],
+      ['/Volumes/Old FUSE/broker.db', 'osxfuse'],
+      ['/Volumes/AFP Vol/broker.db', 'afpfs'],
+      ['/Volumes/WebDAV Vol/broker.db', 'webdav'],
+      ['/Volumes/NFS Vol/broker.db', 'nfs'],
+      ['/Volumes/VM Share/broker.db', 'virtiofs'],
+    ];
+
+    for (const [targetPath, expectedFstype] of unsafePaths) {
+      try {
+        verifyMountSafety(targetPath, {
+          platform: 'darwin',
+          readDarwinMount: () => darwinMountOutput,
+          resolveRealPath: () => targetPath,
+        });
+        expect.unreachable(`Expected MountSafetyError for ${expectedFstype}`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(MountSafetyError);
+        expect((err as MountSafetyError).fstype).toBe(expectedFstype);
+      }
+    }
+
+    // Execution failure of /sbin/mount fails closed.
+    expect(() =>
+      verifyMountSafety('/System/Volumes/Data/wa/broker.db', {
+        platform: 'darwin',
+        readDarwinMount: () => {
+          throw new Error('ENOENT: /sbin/mount failed');
+        },
+        resolveRealPath: () => '/System/Volumes/Data/wa/broker.db',
+      }),
+    ).toThrow(MountSafetyError);
+
+    // Empty/unmatched Darwin mount output fails closed.
+    expect(() =>
+      verifyMountSafety('/System/Volumes/Data/wa/broker.db', {
+        platform: 'darwin',
+        readDarwinMount: () => '',
+        resolveRealPath: () => '/System/Volumes/Data/wa/broker.db',
+      }),
+    ).toThrow(MountSafetyError);
+
+    // Explicit readMountInfo keeps Linux mountinfo compatibility even on platform === 'darwin'.
+    const compatRes = verifyMountSafety('/var/lib/wa/broker.db', {
+      platform: 'darwin',
+      readMountInfo: () => '22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n',
+      resolveRealPath: () => '/var/lib/wa/broker.db',
+    });
+    expect(compatRes.safe).toBe(true);
+    expect(compatRes.fstype).toBe('ext4');
   });
 
   it('executes WAL-consistent VACUUM INTO backups and rejects traversal/path filenames', () => {
