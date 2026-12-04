@@ -212,3 +212,46 @@ docker run --rm \
 2. Copy the verified snapshot into the `broker-data` volume as `/var/lib/wa-gateway/data/broker.db` and remove any stale `broker.db-wal` / `broker.db-shm` files.
 3. Start the stack (`docker compose --profile slot-1 up -d`). On startup, `broker` automatically runs `queryOutboxSeen` / `tombstoneOutbox` recovery against online slots so in-flight rows never double-send.
 4. Verify integrity with `wa-owner doctor --agent-user wa-agent --json`.
+
+---
+
+## 8. macOS Hosts (Docker in a Linux VM)
+
+This workflow was verified on macOS with OrbStack and Docker 29.8.2. On macOS, Docker runs containers inside a Linux VM: the broker creates `owner.sock` on the bind-mounted socket directory and the file is visible on the host (`srw-------`), but a host `connect()` fails with `ECONNREFUSED`. Host-native `wa-owner` and its `doctor` therefore cannot reach the broker, while a sibling container that mounts the same directory can.
+
+macOS has no `/run`, so create a host socket directory and point Compose at it as your **owner OS user**:
+
+```bash
+install -d -m 0700 "$HOME/.local/state/wa-mcp-gateway/run"
+export WA_OWNER_SOCK_DIR="$HOME/.local/state/wa-mcp-gateway/run"
+```
+
+From the repo root, run owner commands in a short-lived container on that mount; `apps/owner-cli/dist` must exist on the host first (`npm ci` and `npm run build`):
+
+```bash
+# Consume the one-time bootstrap secret for a passphrase factor
+docker run --rm --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --network none \
+  -v "$PWD:/repo:ro" \
+  -v "$WA_OWNER_SOCK_DIR:/run/wa-gateway" \
+  node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c \
+  node /repo/apps/owner-cli/dist/main.js --json init \
+  --secret-file /run/wa-gateway/bootstrap-secret \
+  --type passphrase \
+  --label primary-passphrase \
+  --passphrase "<strong-owner-passphrase>"
+
+# Routine owner commands, e.g. listing accounts
+docker run --rm --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --network none \
+  -v "$PWD:/repo:ro" \
+  -v "$WA_OWNER_SOCK_DIR:/run/wa-gateway" \
+  node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c \
+  node /repo/apps/owner-cli/dist/main.js --json account list
+```
+
+`wa-owner doctor` cannot return `ok` on macOS. `yama_ptrace_scope` reads `/proc/sys/kernel/yama/ptrace_scope`, which is Linux-only and always fails; `broker_sqlite_durability` fails because the host cannot reach the broker socket; and `agent_no_docker_or_sbx` reports `docker=true` for a non-owner user because the OrbStack socket target is `srwxr-xr-x`, even though `~/.orbstack` is `0700`. On macOS, `doctor` cannot validate the host's isolation either way.
+
+Host-native `npm test` also fails on macOS: the durable-store mount guard requires `/proc/self/mountinfo` by design and must fail closed, so run the broker and durable-store unit tests on Linux. `npm run test:sandbox` is different — on macOS it runs its owner-socket requests inside the broker container and prints an `[INFO] macOS: ...` line saying so, while all its other checks run unchanged.
+
+> **Security note**: on macOS the dedicated-agent-user isolation that `doctor` enforces on Linux is not verified, and any process that can reach the Docker socket can reach `owner.sock` through a container.
