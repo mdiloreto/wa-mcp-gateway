@@ -111,7 +111,7 @@ npm run test:sandbox
 `scripts/test-sandbox.mjs` creates an isolated temporary Compose project, ephemeral `0400` secrets, ephemeral loopback port, and temporary volumes (cleaning up all containers, networks, and volumes in `finally`), verifying:
 
 1. Docker Engine >= 28 and `docker compose config` schema validity.
-2. Static `sbx` YAML parsing, custom manifest validation, Node 26 digest parity, exact `egress-proxy` allowlist parity (`whatsapp.com`, `whatsapp.net`, port `443`), and non-hanging unauthenticated `sbx login` error behavior.
+2. Static `sbx v0.47+` `schemaVersion: "1"` manifest validation, immutable Dockerfile digest & DinD template checks, exact `egress-proxy` allowlist parity (`whatsapp.com`, `whatsapp.net`, port `443`), and `sbx-helper.sh` unauthenticated/authenticated stub tests.
 3. `generate-slot-secrets.sh` `0400` mode, 32-byte hex uniqueness, and non-overwrite default.
 4. Multi-stage builds of all 4 targets (`broker`, `transport-worker`, `egress-proxy`, `mcp-server`).
 5. Live `docker inspect` checks: non-root UID, `ReadonlyRootfs: true`, `CapDrop: ["ALL"]`, `no-new-privileges:true`, `Init: true`, memory/PID limits, transport `/tmp` `tmpfs` >= 192 MiB (`noexec`), isolated named volumes, zero `docker.sock` mounts.
@@ -133,16 +133,16 @@ This additionally verifies `CONNECT web.whatsapp.com:443` through `egress-proxy`
 
 ---
 
-## 5. `sbx` MicroVM Packaging (Gated on Host `sbx login`)
+## 5. `sbx` MicroVM Packaging (Docker Sandboxes `sbx v0.47+`, Gated on Host `sbx login`)
 
-`deploy/sandbox/` ships ready-to-run `sbx` microVM artifacts mirroring the Docker hardening controls:
+`deploy/sandbox/` ships real **Docker Sandboxes (`sbx v0.47+`)** microVM artifacts that add microVM kernel isolation on top of the hardened `deploy/sandbox/compose.yaml` container and network stack:
 
-- [`deploy/sandbox/Dockerfile.sandbox`](../deploy/sandbox/Dockerfile.sandbox) — pinned to the exact same `node:26-bookworm-slim@sha256:...` digest as the root `Dockerfile`.
-- [`deploy/sandbox/wa-gateway.sbxenv.yaml`](../deploy/sandbox/wa-gateway.sbxenv.yaml) — non-root, read-only rootfs, `dropCapabilities: [ALL]`, `noNewPrivileges: true`, `/tmp` 192 MiB tmpfs, IPv6 disabled, loopback-only port forwarding, WAL-safe storage volumes.
-- [`deploy/sandbox/sbx-egress-policy.yaml`](../deploy/sandbox/sbx-egress-policy.yaml) — mirrors `apps/egress-proxy` allowlist (`whatsapp.com`, `whatsapp.net`, port `443`, `CONNECT` only, zero IP literals/private networks).
-- [`deploy/sandbox/sbx-helper.sh`](../deploy/sandbox/sbx-helper.sh) — non-interactive auth check + launch helper.
+- [`deploy/sandbox/Dockerfile.sandbox`](../deploy/sandbox/Dockerfile.sandbox) — DinD shell template image pinned by immutable `sha256` digest to `docker:29.7.2-dind`, labeled with `com.docker.sandboxes.start-docker="true"` and `com.docker.sandboxes.flavor="shell"`, and running as non-root `USER agent`. Boots an isolated inner Docker Engine inside the microVM so `deploy/sandbox/compose.yaml` runs all four hardened Node 26 runtime containers (built from the root `Dockerfile`).
+- [`deploy/sandbox/wa-gateway.sbxenv.yaml`](../deploy/sandbox/wa-gateway.sbxenv.yaml) — real `sbx v0.47+` `schemaVersion: "1"` environment manifest (`name: wa-mcp-gateway`, `agent: shell`, `sandboxOptions.template: docker.io/local/wa-mcp-gateway-sandbox:local`, `pullPolicy: never`, `cpus: 2`, `memory: 2g`, `skills: "off"`, loopback-only port forwarding `127.0.0.1:8788 -> 8788`). Intentionally omits `workspace:` so the host repository is not mounted writable into the microVM.
+- [`deploy/sandbox/sbx-egress-policy.yaml`](../deploy/sandbox/sbx-egress-policy.yaml) — canonical reference egress policy mirroring `apps/egress-proxy` allowlist (`whatsapp.com`, `whatsapp.net`, port `443`, `CONNECT` only, zero IP literals/private networks), paired with host `sbx policy` rules.
+- [`deploy/sandbox/sbx-helper.sh`](../deploy/sandbox/sbx-helper.sh) — non-interactive auth check (`sbx ls`), plan validation (`sbx env plan`), local template build/load (`sbx template load`), `sbx policy` command printer, and detached launch helper (`sbx env run --detached`). Automatically detects `sbx` from `PATH` or `~/.local/share/docker-sandboxes/v*/bin/sbx` (choosing the highest installed version) unless `SBX_BIN` is explicitly set.
 
-CI validates these files statically (YAML parse, schema rules, digest parity, and exact allowlist parity with `apps/egress-proxy`) without needing `sbx login`.
+CI validates these files statically (YAML parse, `schemaVersion: "1"` structure, Dockerfile digest pinning and template labels, exact allowlist parity with `apps/egress-proxy`, and `sbx-helper.sh` stub tests) without needing `sbx login`.
 
 ### Live `sbx` Acceptance on an Authenticated Host
 
@@ -152,15 +152,25 @@ Run as the **owner** OS user (never `wa-agent`):
 # 1. Authenticate interactively once
 sbx login
 
-# 2. Verify non-interactive auth check succeeds
+# 2. Verify non-interactive auth and daemon connectivity
+#    (auto-detects `sbx` on PATH or ~/.local/share/docker-sandboxes/v*/bin/sbx)
 ./deploy/sandbox/sbx-helper.sh check-auth
 
-# 3. Validate and launch the microVM environment
+# 3. Validate the schemaVersion "1" manifest with `sbx env plan`
 ./deploy/sandbox/sbx-helper.sh smoke
+
+# 4. Build and load the local DinD shell template image into sbx
+./deploy/sandbox/sbx-helper.sh build-template
+
+# 5. Print the explicit host `sbx policy` commands mirroring sbx-egress-policy.yaml
+#    (review and apply manually; sbx-helper.sh never mutates global host policy)
+./deploy/sandbox/sbx-helper.sh policy-commands
+
+# 6. Launch the wa-mcp-gateway microVM environment detached
 ./deploy/sandbox/sbx-helper.sh run
 ```
 
-If `sbx login` has not been completed (such as in CI), `sbx-helper.sh` fails immediately with a non-zero exit code instructing `sbx login` rather than hanging on an OAuth prompt.
+If `sbx` is not installed or `sbx login` has not been completed (such as in CI), `sbx-helper.sh` fails immediately with a non-zero exit code instructing `sbx login` rather than hanging on an OAuth prompt.
 
 ---
 
@@ -256,6 +266,6 @@ docker run --rm --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
 
 `wa-owner doctor` cannot return `ok` on macOS. `yama_ptrace_scope` reads `/proc/sys/kernel/yama/ptrace_scope`, which is Linux-only and always fails; `broker_sqlite_durability` fails because the host cannot reach the broker socket; and `agent_no_docker_or_sbx` reports `docker=true` for a non-owner user because the OrbStack socket target is `srwxr-xr-x`, even though `~/.orbstack` is `0700`. On macOS, `doctor` cannot validate the host's isolation either way.
 
-Host-native `npm test` also fails on macOS: the durable-store mount guard requires `/proc/self/mountinfo` by design and must fail closed, so run the broker and durable-store unit tests on Linux. `npm run test:sandbox` is different — on macOS it runs its owner-socket requests inside the broker container and prints an `[INFO] macOS: ...` line saying so, while all its other checks run unchanged.
+Host-native `npm test` passes on macOS: the durable-store mount guard supports macOS `/sbin/mount` while still failing closed on unsafe filesystems, whereas `wa-owner doctor` remains Linux-only for host isolation checks. `npm run test:sandbox` also runs on macOS — it executes its owner-socket requests inside the broker container and prints an `[INFO] macOS: ...` line saying so, while all its other checks run unchanged.
 
 > **Security note**: on macOS the dedicated-agent-user isolation that `doctor` enforces on Linux is not verified, and any process that can reach the Docker socket can reach `owner.sock` through a container.

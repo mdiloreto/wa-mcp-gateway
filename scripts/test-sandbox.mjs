@@ -4,8 +4,8 @@
  *
  * Verifies:
  *   1. Docker Engine >= 28 and `docker compose config` schema validity
- *   2. Static sbx manifest YAML parsing, custom security schema validation, and exact
- *      egress allowlist parity with `apps/egress-proxy` (+ clean unauthenticated `sbx login` error)
+ *   2. Static sbx v0.47+ `schemaVersion: "1"` manifest validation, Dockerfile digest/template checks,
+ *      egress allowlist parity with `apps/egress-proxy`, and `sbx-helper.sh` auth/smoke stub tests
  *   3. `deploy/sandbox/generate-slot-secrets.sh` 0400 permissions, entropy, and non-overwrite default
  *   4. Multi-stage builds of all 4 pinned Node 26 slim targets (`broker`, `transport-worker`,
  *      `egress-proxy`, `mcp-server`)
@@ -407,48 +407,81 @@ async function main() {
     const manifest = parseStrictYaml(manifestText, SBX_MANIFEST);
     const policy = parseStrictYaml(policyText, SBX_POLICY);
 
-    // Validate SandboxEnvironment structure
-    assert.equal(manifest.apiVersion, 'sbx.wa-mcp-gateway.dev/v1');
-    assert.equal(manifest.kind, 'SandboxEnvironment');
-    assert.equal(manifest.metadata?.name, 'wa-mcp-gateway');
-    assert.equal(manifest.spec?.runtime?.readOnlyRootfs, true);
-    assert.equal(manifest.spec?.runtime?.noNewPrivileges, true);
-    assert.equal(manifest.spec?.runtime?.mountDockerSocket, false);
+    // Validate real sbx v0.47+ schemaVersion: "1" manifest structure
+    assert.equal(manifest.schemaVersion, '1');
+    assert.equal(manifest.name, 'wa-mcp-gateway');
+    assert.equal(manifest.agent, 'shell');
+    assert.equal(manifest.sandboxOptions?.template, 'docker.io/local/wa-mcp-gateway-sandbox:local');
+    assert.equal(manifest.sandboxOptions?.pullPolicy, 'never');
+    assert.equal(manifest.sandboxOptions?.skills, 'off');
     assert.ok(
-      Array.isArray(manifest.spec?.runtime?.dropCapabilities) &&
-        manifest.spec.runtime.dropCapabilities.includes('ALL'),
-      'sbx runtime must drop ALL capabilities',
+      typeof manifest.sandboxOptions?.cpus === 'number' && manifest.sandboxOptions.cpus >= 1,
+      'sbx sandboxOptions.cpus must be a number >= 1',
     );
-    assert.notEqual(manifest.spec?.runtime?.user, '0:0');
-    assert.notEqual(manifest.spec?.runtime?.user, 'root');
+    assert.ok(
+      typeof manifest.sandboxOptions?.memory === 'string' && manifest.sandboxOptions.memory.length > 0,
+      'sbx sandboxOptions.memory must be a non-empty string',
+    );
+    assert.equal(
+      manifest.workspace,
+      undefined,
+      'sbx manifest must omit workspace so the host repo is not mounted into the microVM by default',
+    );
+    assert.ok(
+      Array.isArray(manifest.ports) &&
+        manifest.ports.length === 1 &&
+        manifest.ports[0].hostIP === '127.0.0.1' &&
+        manifest.ports[0].sandbox === 8788 &&
+        manifest.ports[0].host === 8788,
+      'sbx manifest ports must publish exclusively 127.0.0.1:8788 -> 8788',
+    );
 
-    const tmpfsList = manifest.spec?.runtime?.tmpfs ?? [];
-    const tmpEntry = tmpfsList.find((entry) => entry.path === '/tmp');
-    assert.ok(tmpEntry && tmpEntry.sizeMb >= 192, 'sbx runtime /tmp tmpfs must be >= 192 MiB');
-    assert.equal(manifest.spec?.network?.ipv6Enabled, false);
-    assert.equal(manifest.spec?.network?.egressPolicyFile, './sbx-egress-policy.yaml');
-    const loopPorts = manifest.spec?.network?.loopbackPorts ?? [];
-    assert.ok(
-      loopPorts.length > 0 && loopPorts.every((p) => p.host === '127.0.0.1'),
-      'sbx loopback ports must bind exclusively to 127.0.0.1',
+    // Validate immutable Node 26 digest pinning across all root Dockerfile stages
+    const rootDockerfileText = fs.readFileSync(ROOT_DOCKERFILE, 'utf8');
+    const rootNodeFromLines = [...rootDockerfileText.matchAll(/^\s*FROM\s+(node:26-bookworm-slim\S*)/gm)].map(
+      (m) => m[1],
     );
-    const volNames = (manifest.spec?.storage?.volumes ?? []).map((v) => v.name);
-    for (const requiredVol of ['broker-data', 'broker-blobs', 'backups', 'auth-slot-1']) {
-      assert.ok(volNames.includes(requiredVol), `sbx manifest missing volume '${requiredVol}'`);
+    assert.ok(
+      rootNodeFromLines.length >= 1,
+      'Root Dockerfile must pin node:26-bookworm-slim by sha256 digest',
+    );
+    const rootDigests = rootNodeFromLines.map((ref) => {
+      const match = /^node:26-bookworm-slim@(sha256:[a-f0-9]{64})$/.exec(ref);
+      assert.ok(match, `Root Dockerfile stage must pin immutable sha256 digest (got '${ref}')`);
+      return match[1];
+    });
+    assert.ok(
+      rootDigests.every((d) => d === rootDigests[0]),
+      'Root Dockerfile must use the exact same node:26-bookworm-slim sha256 digest across all stages',
+    );
+
+    // Validate deploy/sandbox/Dockerfile.sandbox DinD shell template digest, labels, and non-root USER
+    const sbxDockerfileText = fs.readFileSync(SBX_DOCKERFILE, 'utf8');
+    const sbxFromLines = [...sbxDockerfileText.matchAll(/^\s*FROM\s+(\S+)/gm)].map((m) => m[1]);
+    assert.ok(sbxFromLines.length >= 1, 'Dockerfile.sandbox must declare a FROM image');
+    for (const ref of sbxFromLines) {
+      assert.match(
+        ref,
+        /@sha256:[a-f0-9]{64}$/,
+        `Dockerfile.sandbox FROM image must be pinned by immutable sha256 digest (got '${ref}')`,
+      );
     }
-
-    // Validate immutable Node 26 digest parity between Dockerfile and Dockerfile.sandbox
-    const digestRe = /FROM\s+node:26-bookworm-slim@(sha256:[a-f0-9]{64})/g;
-    const rootDigests = [...fs.readFileSync(ROOT_DOCKERFILE, 'utf8').matchAll(digestRe)].map(
-      (m) => m[1],
+    assert.match(
+      sbxDockerfileText,
+      /com\.docker\.sandboxes\.start-docker="true"/,
+      'Dockerfile.sandbox must set com.docker.sandboxes.start-docker="true"',
     );
-    const sbxDigests = [...fs.readFileSync(SBX_DOCKERFILE, 'utf8').matchAll(digestRe)].map(
-      (m) => m[1],
+    assert.match(
+      sbxDockerfileText,
+      /com\.docker\.sandboxes\.flavor="shell"/,
+      'Dockerfile.sandbox must set com.docker.sandboxes.flavor="shell"',
     );
-    assert.ok(rootDigests.length >= 1, 'Root Dockerfile must pin node:26-bookworm-slim by sha256 digest');
+    const sbxUserMatches = [...sbxDockerfileText.matchAll(/^\s*USER\s+(\S+)/gm)].map((m) => m[1]);
+    assert.ok(sbxUserMatches.length >= 1, 'Dockerfile.sandbox must set a non-root USER');
+    const finalSbxUser = sbxUserMatches[sbxUserMatches.length - 1];
     assert.ok(
-      sbxDigests.length >= 1 && sbxDigests.every((d) => d === rootDigests[0]),
-      'Dockerfile.sandbox must pin the exact same node:26-bookworm-slim digest as root Dockerfile',
+      finalSbxUser !== 'root' && finalSbxUser !== '0' && finalSbxUser !== '0:0',
+      `Dockerfile.sandbox USER must be non-root (got '${finalSbxUser}')`,
     );
 
     // Exact allowlist parity with compiled apps/egress-proxy
@@ -484,22 +517,62 @@ async function main() {
       'sbx-helper.sh failure message must explicitly instruct `sbx login`',
     );
 
-    // Also test with a fake unauthenticated sbx stub to verify non-interactive exit (no OAuth hang)
+    // Test fake unauthenticated and authenticated sbx stubs (verifying real `ls` and `env plan <manifest>` calls)
     const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-sbx-stub-'));
     try {
-      const stubBin = path.join(stubDir, 'sbx');
+      const unauthStubBin = path.join(stubDir, 'sbx-unauth');
       fs.writeFileSync(
-        stubBin,
-        '#!/usr/bin/env bash\necho "Error: not logged in; run sbx login" >&2\nexit 1\n',
+        unauthStubBin,
+        [
+          '#!/usr/bin/env bash',
+          'if [[ "${1:-}" == "ls" ]]; then',
+          '  echo "Error: not logged in; run sbx login" >&2',
+          '  exit 1',
+          'fi',
+          'echo "Unexpected sbx invocation: $*" >&2',
+          'exit 99',
+          '',
+        ].join('\n'),
         { mode: 0o755 },
       );
       const unauthRes = execCmd(SBX_HELPER, ['smoke'], {
-        env: { SBX_BIN: stubBin },
+        env: { SBX_BIN: unauthStubBin },
         allowNonZero: true,
         timeoutMs: 10_000,
       });
       assert.notEqual(unauthRes.status, 0, 'sbx-helper.sh smoke must fail when unauthenticated');
       assert.match(unauthRes.stderr, /sbx login/i);
+
+      const authStubBin = path.join(stubDir, 'sbx-auth');
+      fs.writeFileSync(
+        authStubBin,
+        [
+          '#!/usr/bin/env bash',
+          'if [[ "${1:-}" == "ls" && "$#" -eq 1 ]]; then',
+          '  echo "SANDBOX   AGENT   STATUS"',
+          '  exit 0',
+          'fi',
+          'if [[ "${1:-}" == "env" && "${2:-}" == "plan" && "$#" -eq 3 && "${3:-}" == *wa-gateway.sbxenv.yaml ]]; then',
+          '  echo "Plan: wa-mcp-gateway (no host changes)"',
+          '  exit 0',
+          'fi',
+          'echo "Unexpected sbx invocation: $*" >&2',
+          'exit 99',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const authRes = execCmd(SBX_HELPER, ['smoke'], {
+        env: { SBX_BIN: authStubBin },
+        allowNonZero: true,
+        timeoutMs: 10_000,
+      });
+      assert.equal(
+        authRes.status,
+        0,
+        `sbx-helper.sh smoke must succeed with authenticated sbx stub (stderr: ${authRes.stderr})`,
+      );
+      assert.match(authRes.stdout, /Plan: wa-mcp-gateway/);
     } finally {
       fs.rmSync(stubDir, { recursive: true, force: true });
     }

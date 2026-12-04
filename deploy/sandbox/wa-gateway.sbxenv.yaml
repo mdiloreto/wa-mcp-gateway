@@ -1,67 +1,17 @@
-# sbx microVM environment manifest for wa-mcp-gateway.
-# Live execution requires an authenticated host session (`sbx login`).
-# Static YAML syntax, structure, and egress allowlist parity are verified in CI via `npm run test:sandbox`.
-
-apiVersion: sbx.wa-mcp-gateway.dev/v1
-kind: SandboxEnvironment
-metadata:
-  name: wa-mcp-gateway
-  version: "1.0.0"
-  description: Hardened microVM environment for wa-mcp-gateway transport isolation.
-spec:
-  runtime:
-    dockerfile: ./Dockerfile.sandbox
-    context: ../..
-    user: "10001:10001"
-    readOnlyRootfs: true
-    dropCapabilities:
-      - ALL
-    noNewPrivileges: true
-    mountDockerSocket: false
-    tmpfs:
-      - path: /tmp
-        sizeMb: 192
-        options:
-          - rw
-          - noexec
-          - nosuid
-          - nodev
-  resources:
-    vcpus: 2
-    memoryMb: 1024
-    pidsLimit: 256
-  network:
-    ipv6Enabled: false
-    egressPolicyFile: ./sbx-egress-policy.yaml
-    loopbackPorts:
-      - host: 127.0.0.1
-        port: 8788
-        targetPort: 8788
-  storage:
-    volumes:
-      - name: broker-data
-        mountPath: /var/lib/wa-gateway/data
-        walSafeRequired: true
-      - name: broker-blobs
-        mountPath: /var/lib/wa-gateway/blobs
-      - name: backups
-        mountPath: /var/lib/wa-gateway/backups
-      - name: auth-slot-1
-        mountPath: /var/lib/wa-gateway/auth
-    ownerSocketDir:
-      hostPath: /run/wa-gateway
-      mountPath: /run/wa-gateway
-      mode: "0700"
-  services:
-    - name: egress-proxy
-      entrypoint: ["node", "/app/apps/egress-proxy/dist/main.js"]
-      egress: whatsapp-allowlist-only
-    - name: broker
-      entrypoint: ["node", "/app/apps/broker/dist/main.js"]
-      egress: none
-    - name: mcp-server
-      entrypoint: ["node", "/app/apps/mcp-server/dist/main.js"]
-      egress: none
-    - name: transport-slot-1
-      entrypoint: ["node", "/app/apps/transport-worker/dist/index.js"]
-      egress: via-egress-proxy
+# Docker Sandboxes (sbx v0.47+) microVM environment manifest for wa-mcp-gateway.
+# Validated with real `sbx env plan` on authenticated hosts and statically in CI via `npm run test:sandbox`.
+# Inside the microVM, the inner Docker daemon runs `deploy/sandbox/compose.yaml` with full container/network hardening.
+# Pair with host `sbx policy` rules mirroring `deploy/sandbox/sbx-egress-policy.yaml` (whatsapp.com, whatsapp.net, port 443).
+schemaVersion: "1"
+name: wa-mcp-gateway
+agent: shell
+sandboxOptions:
+  template: docker.io/local/wa-mcp-gateway-sandbox:local
+  pullPolicy: never
+  cpus: 2
+  memory: 2g
+  skills: "off"
+ports:
+  - sandbox: 8788
+    host: 8788
+    hostIP: 127.0.0.1
