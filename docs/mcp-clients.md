@@ -24,9 +24,10 @@ As the host **owner** user, issue a least-privilege token bound to the specific 
 
 ```bash
 wa-owner token issue \
+  --label claude-agent \
   --account acct_main \
-  --scopes read,mandates:read,send:text \
-  --ttl 7d
+  --scope read,mandates:read,send:text \
+  --stepup-code <6-digit-totp>
 ```
 
 Store the one-time printed token inside the target **agent OS user's** private directory with mode `0600`:

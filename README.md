@@ -1,93 +1,138 @@
 # wa-mcp-gateway
 
-A security-hardened, local-first **WhatsApp MCP Gateway** that lets AI agents (Claude Code, Codex, OpenCode, Hermes, and any MCP client) read and send WhatsApp messages through a **curated, fail-closed 12-tool surface**—without ever exposing WhatsApp session keys, raw JIDs, unrestricted outbound sending, or host credentials to the agent.
+**A security-hardened, local-first, multi-account WhatsApp MCP Gateway for AI agents.**
 
-> **Unofficial WhatsApp Web Protocol Notice (Baileys ToS Disclaimer)**
->
-> `wa-mcp-gateway` V1 uses [`baileys@7.0.1`](https://github.com/WhiskeySockets/Baileys) to speak the unofficial WhatsApp Web multi-device protocol. It is **not** affiliated with, endorsed by, or supported by WhatsApp LLC or Meta Platforms, Inc. Automated use of unofficial WhatsApp Web clients may violate WhatsApp's Terms of Service and can result in temporary or permanent account suspension. Use responsibly for personal or explicitly controlled automation; official Meta Cloud API / alternative transports are planned behind the `AccountTransport` abstraction in V2.
+`wa-mcp-gateway` lets coding and automation agents—**Claude Code**, **Codex CLI**, **OpenCode**, **Hermes**, **Cursor**, or any MCP client—read and send WhatsApp messages through a **curated, fail-closed 12-tool surface**. It keeps WhatsApp session keys, raw JIDs, unrestricted outbound sending, internet egress, and host credentials strictly out of the agent's reach.
+
+`Node.js 26.x` · `Docker Engine >= 28` · `12 Curated MCP Tools` · `MIT License`
 
 ---
 
-## Architecture
+## Why `wa-mcp-gateway`?
 
-`wa-mcp-gateway` separates trust into three strict planes across isolated containers and host OS users:
+Connecting an AI agent directly to WhatsApp creates a classic **lethal trifecta**: untrusted inbound messages (prompt injection) + access to private local files or chat history + the ability to exfiltrate data or spam contacts. Existing tools solve connectivity, not agent governance:
 
-```text
-  Owner OS User (host)                        Dedicated Agent OS User (host)
-  ┌─────────────────────┐                     ┌──────────────────────────────┐
-  │ wa-owner (CLI)      │                     │ Claude / Codex / OpenCode /  │
-  │ + wa-owner doctor   │                     │ Hermes (HTTP or stdio bridge)│
-  └──────────┬──────────┘                     └──────────────┬───────────────┘
-             │ /run/wa-gateway/owner.sock (0600)             │ http://127.0.0.1:8788/mcp
-             │                                               │ (Bearer 256-bit token)
-  ═══════════╪═══════════════════ Docker Engine >= 28 ═══════╪═══════════════════════════
-             │                                               ▼
-             │                                ┌──────────────────────────────┐
-             │                                │ mcp-server                   │
-             │                                │ (stateless HTTP, zero creds, │
-             │                                │  Origin/Host 403, 6 MiB cap) │
-             │                                └──────────────┬───────────────┘
-             ▼                                               │ broker-mcp (internal: true)
-  ┌──────────────────────────────────────────────────────────▼───────────────┐
-  │ broker (sole SQLite WAL/FULL + policy-guard owner, zero WAN egress)      │
-  │   Volumes: broker-data | broker-blobs | backups                          │
-  └───────────────────┬──────────────────────────────────┬───────────────────┘
-                      │ rpc-slot-1 (HMAC-SHA256)         │ rpc-slot-2 (HMAC-SHA256)
-                      ▼                                  ▼
-        ┌──────────────────────────┐       ┌──────────────────────────┐
-        │ transport-slot-1         │       │ transport-slot-2         │
-        │ (Baileys v7, auth-slot-1 │       │ (Baileys v7, auth-slot-2 │
-        │  tmpfs /tmp >= 192 MiB)  │       │  tmpfs /tmp >= 192 MiB)  │
-        └─────────────┬────────────┘       └─────────────┬────────────┘
-                      │ egress-slot-1                    │ egress-slot-2
-                      └────────────────┬─────────────────┘
-                                       ▼
-                        ┌─────────────────────────────┐
-                        │ egress-proxy (sole member   │
-                        │ of egress-wan; CONNECT :443 │
-                        │ whatsapp.com / whatsapp.net │
-                        │ global unicast IPs only)    │
-                        └──────────────┬──────────────┘
-                                       ▼
-                              WhatsApp Web (WAN)
+| Capability | `wa-mcp-gateway` | Generic REST Gateways (WAHA / Evolution API) | Single-Account Local MCPs (`lharries/whatsapp-mcp`) |
+| --- | --- | --- | --- |
+| **Multi-account isolation** | Pre-provisioned `slot-1..N` containers with dedicated volumes, internal networks, and `0400` HMAC secrets; zero `docker.sock` mounts | Single shared runtime or manual container orchestration | Single WhatsApp account per local process |
+| **Sandbox & egress hardening** | Zero-egress `broker` & `mcp-server`; non-root, read-only rootfs, `cap_drop: [ALL]`, IPv6 disabled, `egress-proxy` (`whatsapp.com`/`whatsapp.net:443` only) | Full WAN egress by default; no per-slot network firewall | Runs directly in the host user session with full host & WAN access |
+| **Prompt-injection & send governance** | Fail-closed `read-only` default, token-bound mandates, durable lethal-trifecta taint, `untrusted: true` Unicode sanitization, human approval defaults, secret tripwire | Broad API keys; no mandate budgets, taint tracking, or human-in-the-loop outbox | Direct tool calls to raw JIDs; no policy profiles, mandates, or step-up approvals |
+| **Crash-safe delivery** | *At-most-once* 11-state outbox on SQLite WAL (`synchronous=FULL`), `seenOutboxIds` deduplication, startup recovery, monotonic server-evidence receipts | Best-effort HTTP dispatch; retries risk double-sends | Direct client send without durable outbox or recovery |
+| **Identity & host hygiene** | Opaque aliases (zero raw JIDs), pre-storage PN/LID self-chat drop, operation-bound owner step-up, dedicated agent OS user verified by `wa-owner doctor` | Raw JIDs exposed directly in API payloads | Raw JIDs exposed to model; shares host OS user with owner |
+
+---
+
+## Key Features
+
+- **Multi-Account Isolation**: Each WhatsApp account binds to a pre-provisioned Compose slot (`transport-slot-1..N`) with its own `auth-slot-k` volume, `rpc-slot-k` and `egress-slot-k` internal networks, and `0400` HMAC-SHA256 RPC secret. Unlinking waits for transport-acknowledged `wipeAuth` before freeing a slot. No container ever mounts `/var/run/docker.sock`.
+- **Security & Prompt-Injection Defense**:
+  - **Zero super-credentials**: `mcp-server` holds no broker service secret and forwards the caller's 256-bit capability token on every JSON-RPC request (including `initialize` and `tools/list`). Out-of-scope accounts return oracle-free `ERR_NOT_FOUND`.
+  - **Fail-closed policies & lethal-trifecta taint**: Accounts start `read-only`. Outbound sends require `mandate-scoped` (bound to `mandate.tokenIds[]`) and/or `group-allowlist`. Read-capable tokens start durably tainted (`tainted: true`); group, media, and tainted sends default to `pending_approval`.
+  - **Untrusted inbound framing & self-chat drop**: All 11 inbound text/metadata fields are wrapped with `untrusted: true` and stripped of bidi controls, zero-width characters, and Unicode Tags. Self-chat events across PN, LID, and `:N` device suffixes are dropped before SQLite, audit logs, and Agent APIs.
+  - **Operation-bound owner step-up & outbound hygiene**: All 14 sensitive owner mutations bind to `sha256(op + RFC 8785 canonical params)` (5-minute TTL, 5-attempt lockout) using TOTP, passphrase, or WhatsApp self-chat OOB codes. Outbound text runs through a secret/PII tripwire (`ERR_SECRET_TRIPWIRE`), media uploads enforce magic-byte allowlists + JPEG/WebP EXIF/GPS stripping, and `audit_events` is append-only via SQLite `RAISE(ABORT)` triggers.
+- **Crash-Safe *At-Most-Once* Delivery**: Random 128-bit `messageId` persisted under SQLite `journal_mode=WAL` + `synchronous=FULL` (with `/proc/self/mountinfo` WAL-safety guard), `fsync`'d `seenOutboxIds` deduplication on `auth-slot-k`, startup `queryOutboxSeen`/`tombstoneOutbox` recovery, approve/claim policy re-evaluation with atomic budget refunds, and monotonic server-evidence receipt reconciliation (`server_ack < delivered < read`).
+- **Universal MCP Surface**: Stateless per-request **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) guarded by pre-SDK `Origin`/`Host` `403` middleware and a `6 MiB` raw body parser (for `4 MiB` decoded media), plus a thin `stdio` bridge (`wa-mcp-stdio`) for subprocess-only MCP clients.
+- **Pluggable `AccountTransport`**: V1 isolates `baileys@7.0.1` strictly inside `packages/transport-baileys` and `apps/transport-worker`. Alternative transports (`whatsmeow`, WAHA, official Meta Cloud API) plug into the `AccountTransport` contract without modifying `broker`, `policy-guard`, `durable-store`, or `mcp-server`.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TB
+  subgraph host["Host OS (Separate Owner and Agent Users)"]
+    owner["wa-owner CLI and wa-owner doctor (Owner OS User)"]
+    agent["AI CLIs: Claude Code, Codex CLI, OpenCode, Hermes, Cursor (Dedicated Agent OS User)"]
+  end
+
+  subgraph docker["Hardened Docker Engine >= 28 Sandbox (enable_ipv6: false)"]
+    mcp["mcp-server (Stateless HTTP, Origin/Host 403, 6 MiB cap, zero credentials)"]
+    broker["broker (SQLite WAL/FULL + policy-guard, zero WAN egress)"]
+
+    subgraph slots["Pre-Provisioned Transport Slots"]
+      slot1["transport-slot-1 (Baileys v7, auth-slot-1, tmpfs /tmp >= 192 MiB)"]
+      slotN["transport-slot-2..N (Isolated auth-slot-k, idle until bound)"]
+    end
+
+    egress["egress-proxy (Sole egress-wan member; CONNECT :443 whatsapp.com/net, global unicast IPs only)"]
+  end
+
+  wa["WhatsApp Web (WAN :443)"]
+
+  owner -- "/run/wa-gateway/owner.sock (0600)" --> broker
+  agent -- "127.0.0.1:8788/mcp (Bearer token, non-masqueraded mcp-ingress)" --> mcp
+  mcp -- "broker-mcp (internal: true)" --> broker
+  broker -- "rpc-slot-1 (internal: true, HMAC-SHA256)" --> slot1
+  broker -- "rpc-slot-2..N (internal: true, HMAC-SHA256)" --> slotN
+  slot1 -- "egress-slot-1 (internal: true)" --> egress
+  slotN -- "egress-slot-2..N (internal: true)" --> egress
+  egress -- "egress-wan" --> wa
 ```
 
----
+`wa-mcp-gateway` enforces three strict trust planes:
 
-## Security Model Highlights
+1. **Owner Plane (Host Owner OS User -> `broker`)**: Human operators run `wa-owner` over a `0600` Unix socket (`/run/wa-gateway/owner.sock`) to bootstrap step-up auth, link accounts, register opaque aliases, configure policies and token-bound mandates, approve outbox items, and run `VACUUM INTO` backups.
+2. **Agent Plane (Dedicated Agent OS User -> `mcp-server` -> `broker`)**: AI clients interact exclusively with the 12 curated MCP tools over loopback HTTP or the `stdio` bridge. `mcp-server` has no credentials and no WAN egress; `broker` enforces every token, scope, mandate, and policy check.
+3. **Transport Plane (`transport-slot-1..N` -> `egress-proxy` -> WhatsApp Web)**: Protocol parsing and WhatsApp keys live inside isolated per-slot containers whose only path to the internet is `egress-proxy` (`CONNECT :443` to `whatsapp.com` / `whatsapp.net`).
 
-- **Strict Plane Separation & Zero Super-Credentials**: `mcp-server` holds no broker service credential and never imports `durable-store`, `policy-guard`, or `baileys`. Every JSON-RPC call (including `initialize` and `tools/list`) forwards the caller's 256-bit capability token to `broker` for constant-time SHA-256 verification.
-- **Curated 12-Tool `z.strictObject` Surface**: All 12 MCP tools enforce `additionalProperties: false`—undeclared fields like `rawJid` fail closed rather than being stripped. Out-of-scope accounts return oracle-free `ERR_NOT_FOUND`.
-- **Fail-Closed Policy Profiles & Lethal-Trifecta Mitigation**: Accounts default to `read-only`. Outbound sends require `mandate-scoped` (explicit `mandate.tokenIds[]` binding) and/or `group-allowlist`. Tokens with any read scope start durably tainted (`tainted: true`); group, media, and tainted sends default to `pending_approval` unless explicitly overridden by owner step-up.
-- **Crash-Safe *At-Most-Once* Outbox (11 States)**: Random 128-bit WhatsApp `messageId` persisted with SQLite `journal_mode=WAL` + `synchronous=FULL`, `fsync`'d `seenOutboxIds` deduplication on `auth-slot-k`, startup `queryOutboxSeen`/`tombstoneOutbox` recovery, monotonic server-evidence receipt reconciliation, and approve/claim-time policy re-evaluation.
-- **Operation-Bound Owner Step-Up & Pre-Storage Self-Chat Drop**: All 14 sensitive owner ops bind to `sha256(op + RFC 8785 canonical params)` (5-attempt lockout, 5-minute TTL) using TOTP, passphrase, or WhatsApp self-chat OOB codes. Self-chat events across PN, LID, and `:N` device suffixes are dropped before SQLite, audit logs, and Agent APIs.
-- **Immutable Audit Log & Outbound Hygiene**: `audit_events` is protected by SQLite `BEFORE UPDATE`/`BEFORE DELETE` `RAISE(ABORT)` triggers and stores zero message bodies, tokens, or codes. Outbound text runs through a secret/PII tripwire (`ERR_SECRET_TRIPWIRE`), media uploads enforce magic-byte allowlists (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`; no `text/plain`), and JPEG/WebP EXIF/GPS metadata is stripped before hashing.
-- **Hardened Docker Engine >= 28 Sandbox**: Immutable Node.js 26 slim digest, `npm ci --ignore-scripts`, non-root UID, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `enable_ipv6: false` on all networks, `egress-wan` joined solely by `egress-proxy`, non-masqueraded `mcp-ingress` loopback publishing, and zero `/var/run/docker.sock` mounts.
+For the full container topology, dependency graph, 11-state outbox FSM, crash-recovery sequence, media pipeline, and `AccountTransport` extension guide, read **[`docs/architecture.md`](docs/architecture.md)**.
 
 ---
 
-## Quickstart (Docker Compose + `wa-owner`)
+## The 12 Curated MCP Tools
+
+Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`additionalProperties: false`)—undeclared keys such as `rawJid` fail closed with `ERR_VALIDATION` instead of being silently stripped. All inbound message content returned by `wa_messages_list` and `wa_messages_wait` is wrapped in `{ untrusted: true, ... }` envelopes with Unicode sanitization across all 11 inbound fields.
+
+| Tool | Required `TokenScope` | Key Parameters | Purpose & Guardrails |
+| --- | --- | --- | --- |
+| `wa_accounts_list` | `read` | *(none)* | Lists accounts authorized for the caller token (opaque IDs and policy summaries only). |
+| `wa_aliases_list` | `read` | `accountId` | Lists registered DM and group aliases for an account. Never exposes raw JIDs. |
+| `wa_messages_list` | `read` | `accountId`, `aliasId?`, `cursor?`, `limit?` | Lists up to `100` recent messages wrapped in Unicode-sanitized `untrusted: true` envelopes. |
+| `wa_messages_wait` | `read` | `accountId`, `aliasId?`, `cursor?`, `timeoutSeconds?`, `limit?` | Long-polls for new messages after a monotonic cursor (`<= 45s`, `<= 100` messages). Empty timeouts add no new taint; client aborts release waiters immediately. |
+| `wa_outbox_status` | `read` | `accountId`, `outboxId` | Inspects the 11-state delivery lifecycle (`pending_approval` through `read` / `failed` / `cancelled`). |
+| `wa_mandates_list` | `mandates:read` | `accountId` | Lists active token-bound mandates, permitted actions, remaining budgets, and approval modes. |
+| `wa_send_text` | `send:text` | `accountId`, `aliasId`, `text`, `idempotencyKey`, `quotedMessageId?`, `mandateId?` | Submits an idempotent text message (`<= 4096` chars) through policy, secret tripwire, and durable outbox. |
+| `wa_send_media` | `send:media` | `accountId`, `aliasId`, `mediaRef`, `idempotencyKey`, `caption?`, `mandateId?` | Submits an idempotent media message referencing a caller-owned `mediaRef`. Defaults to `pending_approval`. |
+| `wa_menu_reply` | `send:menu` | `accountId`, `aliasId`, `targetMessageId`, `selectedOptionId`, `idempotencyKey`, `selectedText?`, `mandateId?` | Best-effort reply to an interactive menu message (`ERR_UNSUPPORTED_OPERATION` fallback if unsupported). |
+| `wa_media_stage` | `media:stage` | `accountId`, `mimeType`, `fileName`, `contentBase64` | Stages outbound media (`<= 4 MiB` decoded, safe MIME + magic-byte check, JPEG/WebP EXIF strip) into an opaque content-addressed `mediaRef`. |
+| `wa_media_download` | `media:download` | `accountId`, `messageId` | Downloads policy-authorized inbound media (`<= 4 MiB` decoded, magic-byte verified). Durably taints the caller token. |
+| `wa_outbox_cancel` | `outbox:cancel` | `accountId`, `outboxId` | Atomically cancels an outbox item if it is still `pending_approval` or `queued` (refunding mandate budget). |
+
+---
+
+## Quickstart
 
 ### Prerequisites
 
-- **Linux host with Docker Engine >= 28** and Docker Compose v2/v5
+- **Linux host** with **Docker Engine >= 28** and Docker Compose v2/v5
 - **Node.js `26.x`** on the host (for building and running host-installed `wa-owner` and `wa-mcp-stdio`)
-- **Dedicated agent OS user** (e.g. `wa-agent`) separate from your owner OS user, with `kernel.yama.ptrace_scope >= 1`
+- **Dedicated agent OS user** (e.g., `wa-agent`) separate from your owner OS user, NOT in `docker` or `sbx` groups
+- **`kernel.yama.ptrace_scope >= 1`** (`sudo sysctl -w kernel.yama.ptrace_scope=1`)
 
-### 1. Build Workspace & Generate Per-Slot Secrets
+See [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) for full host setup commands.
+
+### Step 1: Clone, Build & Prepare Secrets
+
+Run as your **owner OS user**:
 
 ```bash
+git clone https://github.com/mdiloreto/wa-mcp-gateway.git
+cd wa-mcp-gateway
+
+# Install with lifecycle scripts disabled and compile all workspaces
 npm ci --ignore-scripts
 npm run build
 
-# Generate 0400 per-slot HMAC-SHA256 secrets
+# Generate 0400 per-slot HMAC-SHA256 secrets (slot-1..3)
 ./deploy/sandbox/generate-slot-secrets.sh --slots 3
 
 # Prepare owner-only Unix socket directory
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/wa-gateway
 ```
 
-### 2. Start the Hardened Gateway Stack
+### Step 2: Boot Hardened Docker Compose
+
+Start `broker`, `egress-proxy`, `mcp-server`, and `transport-slot-1` (add `--profile slot-2` / `--profile slot-3` for additional isolated WhatsApp accounts):
 
 ```bash
 WA_UID="$(id -u)" WA_GID="$(id -g)" \
@@ -96,65 +141,148 @@ WA_UID="$(id -u)" WA_GID="$(id -g)" \
   up -d --build
 ```
 
-### 3. Verify Host Isolation & Bootstrap Step-Up (`wa-owner`)
+### Step 3: Verify Isolation, Bootstrap Step-Up & Configure Account (`wa-owner`)
 
 ```bash
 alias wa-owner='node apps/owner-cli/dist/main.js'
 
-# 1. Confirm host isolation & SQLite durability (must exit 0)
+# 1. Verify host OS user isolation, socket permissions, ptrace_scope, and SQLite WAL/FULL durability (must exit 0)
 wa-owner doctor --agent-user wa-agent --json
 
-# 2. Consume one-time bootstrap secret and enroll TOTP (or passphrase)
+# 2. Consume the one-time bootstrap secret and enroll your TOTP factor (prints otpauth URI once)
 wa-owner init \
   --secret-file /run/wa-gateway/bootstrap-secret \
   --type totp \
   --label primary-totp \
   --json
 
-# 3. Bind online slot-1 and link WhatsApp via streaming QR (or --pairing-code)
+# 3. Bind online slot-1 to a logical account and link WhatsApp via streaming QR (or --pairing-code +15551234567)
 wa-owner account add --id work --name "Work Account" --slot slot-1 --json
 wa-owner account link --account work --stepup-code <6-digit-totp>
 
-# 4. Register an alias, enable mandate-scoped policy, issue token, and create a token-bound mandate
+# 4. Register an allowlisted contact alias (raw JIDs stay strictly inside the broker)
 wa-owner alias add \
   --account work --alias alice --jid 15552223333@s.whatsapp.net \
   --type dm --name "Alice" --allowlisted true \
   --stepup-code <6-digit-totp> --json
 
-wa-owner policy set --account work --profiles mandate-scoped --stepup-code <6-digit-totp> --json
-
-wa-owner token issue \
-  --name claude-agent --accounts work --scopes read,mandates:read,send:text \
+# 5. Switch account policy from fail-closed `read-only` to `mandate-scoped`
+wa-owner policy set \
+  --account work --profiles mandate-scoped --approval-default required \
   --stepup-code <6-digit-totp> --json
 
+# 6. Issue a least-privilege capability token (token plaintext is printed once)
+wa-owner token issue \
+  --name claude-agent --account work \
+  --scope read,mandates:read,send:text,send:media,media:stage \
+  --stepup-code <6-digit-totp> --json
+
+# 7. Create a token-bound, budgeted mandate for that token and alias
 wa-owner mandate create \
   --account work --tokens <tokenId> --aliases <aliasId> \
-  --actions send:text --budget 10 --ttl 24h --approval required \
+  --actions send:text,send:media --budget 10 \
+  --expires 2026-12-31T00:00:00Z --approval-mode required \
   --stepup-code <6-digit-totp> --json
 ```
 
+Store the one-time capability token in a `0600` file owned by `wa-agent` (for example `/home/wa-agent/.config/wa-mcp/token`).
+
+### Step 4: Connect Your AI CLI
+
+All MCP clients below connect as your dedicated **agent OS user** (`wa-agent`) over loopback Streamable HTTP (`http://127.0.0.1:8788/mcp`). For `stdio` bridge configs using `WA_MCP_TOKEN_FILE` (`0600`), **Hermes**, and the shared-OS-user token-exposure caveat, see **[`docs/mcp-clients.md`](docs/mcp-clients.md)**.
+
+**Claude Code** (`.mcp.json` or `claude mcp add`):
+
+```json
+{
+  "mcpServers": {
+    "whatsapp-gateway": {
+      "type": "http",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer ${WA_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+**Codex CLI** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.whatsapp_gateway]
+url = "http://127.0.0.1:8788/mcp"
+bearer_token_env_var = "WA_MCP_TOKEN"
+```
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "whatsapp-gateway": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer {env:WA_MCP_TOKEN}"
+      },
+      "enabled": true
+    }
+  }
+}
+```
+
+> **Tip**: Set your MCP client tool-call timeout to at least **60 seconds** when calling `wa_messages_wait` (which supports up to `45s` of server-side long polling).
+
+### Step 5: Example End-to-End Agent Workflow
+
+1. **Discover scope & wait for inbound messages** (Agent Plane):
+   - Call `wa_accounts_list` and `wa_aliases_list({ accountId: "work" })` to discover opaque `aliasId` values.
+   - Call `wa_messages_wait({ accountId: "work", timeoutSeconds: 30 })` to receive Unicode-sanitized `untrusted: true` inbound messages with a monotonic `cursor`.
+2. **Stage media & queue an idempotent send** (Agent Plane):
+   - Call `wa_media_stage({ accountId: "work", mimeType: "application/pdf", fileName: "invoice.pdf", contentBase64: "..." })` -> returns an opaque `mediaRef`.
+   - Call `wa_send_media({ accountId: "work", aliasId: "<aliasId>", mediaRef: "<mediaRef>", caption: "Here is the invoice.", idempotencyKey: "inv-2026-042" })` -> returns `{ outboxId, status: "pending_approval", approvalReason: "media_send" }`.
+3. **Human owner reviews & approves** (Owner Plane):
+   ```bash
+   wa-owner outbox list --account work --status pending_approval --json
+   wa-owner outbox approve --id <outboxId> --stepup-code <6-digit-totp> --json
+   ```
+   `broker` re-evaluates token, mandate, and policy, transitions `pending_approval -> queued -> claimed`, streams the `mediaRef` in `64 KiB` chunks over `rpc-slot-1`, and dispatches once.
+4. **Verify server-backed delivery receipt** (Agent Plane):
+   - Call `wa_outbox_status({ accountId: "work", outboxId: "<outboxId>" })` to observe monotonic delivery progression: `dispatched -> server_ack -> delivered -> read`.
+
 ---
 
-## MCP Client Setup
+## Documentation & Monorepo Layout
 
-Store the one-time capability token in a `0600` file owned by your dedicated agent OS user (for example `/home/wa-agent/.config/wa-mcp/token`).
-
-- **Streamable HTTP (loopback)**: `http://127.0.0.1:8788/mcp` with `Authorization: Bearer <token>`
-- **Thin `stdio` Bridge**: `node /path/to/wa-mcp-gateway/apps/mcp-server/dist/stdio-bridge.js` with `WA_MCP_URL=http://127.0.0.1:8788/mcp` and `WA_MCP_TOKEN_FILE=/home/wa-agent/.config/wa-mcp/token`
-
-Complete copy-paste configurations for **Claude Code**, **Codex CLI**, **OpenCode**, and **Hermes**—along with the shared-OS-user config-file token-exposure warning—are documented in **[`docs/mcp-clients.md`](docs/mcp-clients.md)**.
-
----
-
-## Documentation
+### Documentation Index
 
 | Document | Contents |
 | --- | --- |
-| [`docs/contracts.md`](docs/contracts.md) | `core-contracts` Zod v4 schemas, canonical error registry, 11-state outbox transitions, RPC framing, and `AccountTransport` extension guide |
-| [`docs/security-model.md`](docs/security-model.md) | Threat model, trust boundaries, lethal-trifecta taint, self-chat drop, secret tripwire & PDF limitations, and shared-OS-user stdio caveats |
-| [`docs/owner-cli.md`](docs/owner-cli.md) | Complete `wa-owner` CLI reference (`init`, `stepup`, `account`, `alias`, `policy`, `mandate`, `token`, `outbox`, `media`, `audit`, `backup`, `doctor`) |
-| [`docs/mcp-clients.md`](docs/mcp-clients.md) | Claude Code, Codex CLI, OpenCode, and Hermes Streamable HTTP & `stdio` bridge setup |
-| [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification, dedicated agent OS user setup, `sbx` microVM packaging (`sbx login`), secret rotation, backup/restore |
+| **[`docs/architecture.md`](docs/architecture.md)** | System design principles, container/network topology, monorepo dependency graph, end-to-end flows (inbound drop, 11-state outbox & crash recovery, media pipeline, step-up & slots), key trade-offs, and `AccountTransport` extension guide |
+| [`docs/security-model.md`](docs/security-model.md) | Threat model, trust planes, fail-closed policy profiles, lethal-trifecta taint, self-chat drop, secret tripwire & honest PDF/DLP limitations, shared-OS-user `stdio` caveats |
+| [`docs/owner-cli.md`](docs/owner-cli.md) | Full `wa-owner` CLI reference (`init`, `stepup`, `account`, `alias`, `policy`, `mandate`, `token`, `outbox`, `media`, `audit`, `backup`, `doctor`) |
+| [`docs/mcp-clients.md`](docs/mcp-clients.md) | Copy-paste Streamable HTTP and `stdio` bridge configs for Claude Code, Codex CLI, OpenCode, and Hermes |
+| [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 27-code error registry, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
+| [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, `sbx` microVM packaging (`sbx login`), secret rotation, and `VACUUM INTO` backup/restore |
+
+### Workspace Layout
+
+```text
+packages/
+  core-contracts/      Pure Zod v4 schemas, 27 error codes, 11-state outbox FSM, RPC framing, AccountTransport
+  durable-store/       Single-writer node:sqlite WAL/FULL store, mount guard, EXIF stripper, WaitBus, blob GC
+  policy-guard/        Pure fail-closed policy, taint, self-chat normalization, step-up/TOTP, secret tripwire
+  transport-baileys/   Isolated Baileys v7 driver, dual proxy agents, SQLite exclusive lock, seenOutboxIds
+apps/
+  broker/              Authoritative daemon (Owner Unix socket, Agent HTTP API v1, Slot RPC server, outbox loop)
+  mcp-server/          Zero-credential stateless Streamable HTTP MCP server + thin wa-mcp-stdio bridge
+  transport-worker/    Per-slot container process hosting AccountTransport over HMAC-authenticated RPC
+  egress-proxy/        Audited HTTP CONNECT :443 allowlist proxy (whatsapp.com/whatsapp.net, global unicast IPs)
+  owner-cli/           Host-installed wa-owner CLI & host isolation doctor
+deploy/sandbox/        Hardened Docker Compose stack, slot-secret generator, and sbx microVM manifests
+```
 
 ---
 
@@ -162,11 +290,26 @@ Complete copy-paste configurations for **Claude Code**, **Codex CLI**, **OpenCod
 
 ```bash
 npm run lint          # Strict TypeScript ESLint checks across all workspaces
-npm run typecheck     # Composite TypeScript declaration/type check
+npm run typecheck     # Composite TypeScript declaration & type checks
 npm run build         # Full monorepo build
-npm test              # Unit, contract, broker, MCP, and end-to-end adversarial checklist tests
-npm run test:sandbox  # Live Docker Engine >= 28 container/network/DNS/egress/persistence suite
+npm test              # Unit, contract, policy, durable-store, broker, MCP, and owner-cli tests
+npm run test:sandbox  # Live Docker Engine >= 28 container, network, DNS, egress, and persistence suite
 ```
+
+On a network-enabled host, run `WA_LIVE_NETWORK_TEST=1 npm run test:sandbox` to additionally verify `CONNECT web.whatsapp.com:443` through `egress-proxy`.
+
+---
+
+## Roadmap (V2)
+
+- **Pluggable `AccountTransport` Drivers**: First-class `whatsmeow`, WAHA, and official **Meta WhatsApp Cloud API** drivers sharing the exact same `broker`, `policy-guard`, `durable-store`, and `mcp-server` security core.
+- **Optional Domain Plugins**: Composable workflow add-ons (such as structured audit SIEM exporters and domain approval integrations) kept strictly outside the core trust planes.
+
+---
+
+## Unofficial WhatsApp Web Protocol Notice (Baileys ToS Disclaimer)
+
+`wa-mcp-gateway` V1 uses [`baileys@7.0.1`](https://github.com/WhiskeySockets/Baileys) to speak the unofficial WhatsApp Web multi-device protocol. This project is **not** affiliated with, endorsed by, or supported by WhatsApp LLC or Meta Platforms, Inc. Automated use of unofficial WhatsApp Web clients may violate WhatsApp's Terms of Service and can result in temporary or permanent account suspension. Use responsibly for personal or explicitly controlled automation; official Meta Cloud API and alternative transports are planned behind the `AccountTransport` interface in V2.
 
 ---
 
