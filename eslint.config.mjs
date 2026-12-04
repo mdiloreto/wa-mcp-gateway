@@ -9,6 +9,7 @@ export default tseslint.config(
       '**/coverage/**',
       'eslint.config.mjs',
       'vitest.config.ts',
+      'scripts/test-sandbox.mjs',
     ],
   },
   eslint.configs.recommended,

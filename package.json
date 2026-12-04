@@ -19,7 +19,8 @@
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --emitDeclarationOnly",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:sandbox": "node scripts/test-sandbox.mjs"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

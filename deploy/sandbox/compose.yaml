@@ -1,0 +1,295 @@
+# Hardened Docker Compose runtime for wa-mcp-gateway (requires Docker Engine >= 28).
+#
+# Usage:
+#   1. ./deploy/sandbox/generate-slot-secrets.sh
+#   2. sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/wa-gateway
+#   3. WA_UID="$(id -u)" WA_GID="$(id -g)" \
+#        docker compose -f deploy/sandbox/compose.yaml --profile slot-1 up -d --build
+#
+# Security invariants enforced:
+#   - Zero /var/run/docker.sock mounts in any service
+#   - Non-root UID/GID, read_only rootfs, cap_drop: [ALL], no-new-privileges:true, init: true
+#   - enable_ipv6: false on ALL networks
+#   - egress-wan joined SOLELY by egress-proxy
+#   - mcp-ingress disables IP masquerading and publishes ONLY 127.0.0.1:${WA_MCP_PORT:-8788}:8788
+#   - Separate named volumes for broker-data, broker-blobs, backups, and auth-slot-k
+#   - Transport slots mount tmpfs /tmp >= 192 MiB (64 MiB max media x 3 concurrent uploads)
+
+x-hardened-common: &hardened-common
+  user: "${WA_UID:-10001}:${WA_GID:-10001}"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  init: true
+  restart: unless-stopped
+
+x-transport-slot-common: &transport-slot-common
+  <<: *hardened-common
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: transport-worker
+  image: wa-mcp-gateway/transport-worker:local
+  pids_limit: 256
+  mem_limit: 512m
+  cpus: "1.0"
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=192m,mode=1777
+  depends_on:
+    broker:
+      condition: service_healthy
+    egress-proxy:
+      condition: service_healthy
+
+services:
+  broker:
+    <<: *hardened-common
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: broker
+    image: wa-mcp-gateway/broker:local
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: "1.0"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      BROKER_DB_PATH: /var/lib/wa-gateway/data/broker.db
+      BROKER_BLOBS_DIR: /var/lib/wa-gateway/blobs
+      BROKER_BACKUPS_DIR: /var/lib/wa-gateway/backups
+      BROKER_OWNER_SOCKET: /run/wa-gateway/owner.sock
+      BROKER_BOOTSTRAP_SECRET_FILE: /run/wa-gateway/bootstrap-secret
+      BROKER_HTTP_HOST: "0.0.0.0"
+      BROKER_HTTP_PORT: "8080"
+      BROKER_SLOTS_JSON: '[{"slotId":"slot-1","host":"0.0.0.0","port":9101,"secretFile":"/run/secrets/slot_1_secret"},{"slotId":"slot-2","host":"0.0.0.0","port":9102,"secretFile":"/run/secrets/slot_2_secret"},{"slotId":"slot-3","host":"0.0.0.0","port":9103,"secretFile":"/run/secrets/slot_3_secret"}]'
+    secrets:
+      - slot_1_secret
+      - slot_2_secret
+      - slot_3_secret
+    volumes:
+      - broker-data:/var/lib/wa-gateway/data
+      - broker-blobs:/var/lib/wa-gateway/blobs
+      - backups:/var/lib/wa-gateway/backups
+      - "${WA_OWNER_SOCK_DIR:-/run/wa-gateway}:/run/wa-gateway"
+    networks:
+      - internal
+      - rpc-slot-1
+      - rpc-slot-2
+      - rpc-slot-3
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const http=require('node:http');const req=http.get({socketPath:'/run/wa-gateway/owner.sock',path:'/owner/health'},(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1)});",
+        ]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 3s
+
+  egress-proxy:
+    <<: *hardened-common
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: egress-proxy
+    image: wa-mcp-gateway/egress-proxy:local
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      EGRESS_PROXY_HOST: "0.0.0.0"
+      EGRESS_PROXY_PORT: "3128"
+      EGRESS_PROXY_MAX_CONCURRENT_TUNNELS: "${WA_EGRESS_MAX_TUNNELS:-64}"
+      EGRESS_PROXY_IDLE_TIMEOUT_MS: "${WA_EGRESS_IDLE_TIMEOUT_MS:-60000}"
+      EGRESS_PROXY_MAX_TUNNEL_BYTES: "${WA_EGRESS_MAX_TUNNEL_BYTES:-134217728}"
+    networks:
+      - egress-wan
+      - egress-slot-1
+      - egress-slot-2
+      - egress-slot-3
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const net=require('node:net');const s=net.connect(3128,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));s.setTimeout(3000,()=>{s.destroy();process.exit(1)});",
+        ]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 2s
+
+  mcp-server:
+    <<: *hardened-common
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: mcp-server
+    image: wa-mcp-gateway/mcp-server:local
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      MCP_LISTEN_HOST: "0.0.0.0"
+      MCP_LISTEN_PORT: "8788"
+      MCP_PATH: "/mcp"
+      BROKER_BASE_URL: "http://broker:8080"
+      MCP_ALLOWED_HOSTS: "127.0.0.1:${WA_MCP_PORT:-8788},localhost:${WA_MCP_PORT:-8788},127.0.0.1:8788,localhost:8788"
+    ports:
+      - "127.0.0.1:${WA_MCP_PORT:-8788}:8788"
+    depends_on:
+      broker:
+        condition: service_healthy
+    networks:
+      - internal
+      - mcp-ingress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const http=require('node:http');const req=http.get({host:'127.0.0.1',port:8788,path:'/healthz',headers:{Host:'127.0.0.1:8788'}},(res)=>{process.exit(res.statusCode===200?0:1)});req.on('error',()=>process.exit(1));req.setTimeout(3000,()=>{req.destroy();process.exit(1)});",
+        ]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 2s
+
+  transport-slot-1:
+    <<: *transport-slot-common
+    profiles:
+      - slot-1
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      SLOT_ID: slot-1
+      BROKER_RPC_HOST: broker
+      BROKER_RPC_PORT: "9101"
+      SLOT_SECRET_FILE: /run/secrets/slot_1_secret
+      AUTH_DIR: /var/lib/wa-gateway/auth
+      EGRESS_PROXY_URL: "http://egress-proxy:3128"
+    secrets:
+      - slot_1_secret
+    volumes:
+      - auth-slot-1:/var/lib/wa-gateway/auth
+    networks:
+      - rpc-slot-1
+      - egress-slot-1
+
+  transport-slot-2:
+    <<: *transport-slot-common
+    profiles:
+      - slot-2
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      SLOT_ID: slot-2
+      BROKER_RPC_HOST: broker
+      BROKER_RPC_PORT: "9102"
+      SLOT_SECRET_FILE: /run/secrets/slot_2_secret
+      AUTH_DIR: /var/lib/wa-gateway/auth
+      EGRESS_PROXY_URL: "http://egress-proxy:3128"
+    secrets:
+      - slot_2_secret
+    volumes:
+      - auth-slot-2:/var/lib/wa-gateway/auth
+    networks:
+      - rpc-slot-2
+      - egress-slot-2
+
+  transport-slot-3:
+    <<: *transport-slot-common
+    profiles:
+      - slot-3
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: "${WA_LOG_LEVEL:-info}"
+      SLOT_ID: slot-3
+      BROKER_RPC_HOST: broker
+      BROKER_RPC_PORT: "9103"
+      SLOT_SECRET_FILE: /run/secrets/slot_3_secret
+      AUTH_DIR: /var/lib/wa-gateway/auth
+      EGRESS_PROXY_URL: "http://egress-proxy:3128"
+    secrets:
+      - slot_3_secret
+    volumes:
+      - auth-slot-3:/var/lib/wa-gateway/auth
+    networks:
+      - rpc-slot-3
+      - egress-slot-3
+
+secrets:
+  slot_1_secret:
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-1.secret"
+  slot_2_secret:
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-2.secret"
+  slot_3_secret:
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-3.secret"
+
+volumes:
+  broker-data:
+  broker-blobs:
+  backups:
+  auth-slot-1:
+  auth-slot-2:
+  auth-slot-3:
+
+networks:
+  internal:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  mcp-ingress:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+
+  egress-wan:
+    driver: bridge
+    enable_ipv6: false
+
+  rpc-slot-1:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  rpc-slot-2:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  rpc-slot-3:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  egress-slot-1:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  egress-slot-2:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+
+  egress-slot-3:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
