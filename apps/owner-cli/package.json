@@ -7,7 +7,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "wa-owner": "./dist/index.js"
+    "wa-owner": "./dist/main.js"
   },
   "exports": {
     ".": {
@@ -17,7 +17,7 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run"
   },
   "dependencies": {
     "@wa-mcp-gateway/core-contracts": "0.1.0",

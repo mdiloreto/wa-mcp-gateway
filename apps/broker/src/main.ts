@@ -1,0 +1,127 @@
+#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GatewayError } from '@wa-mcp-gateway/core-contracts';
+import { z } from 'zod';
+import { createBrokerDaemon, type BrokerDaemonOptions } from './broker.js';
+import { DEFAULT_OWNER_SOCKET_PATH } from './owner-socket-server.js';
+import type { SlotListenerConfig } from './slot-rpc-server.js';
+
+const SlotEnvEntrySchema = z.strictObject({
+  slotId: z.string().min(1),
+  host: z.string().min(1).optional(),
+  port: z.number().int().min(1).max(65535),
+  secretFile: z.string().min(1).optional(),
+  secret: z.string().min(1).optional(),
+});
+
+const SlotsEnvArraySchema = z.array(SlotEnvEntrySchema);
+
+function parsePortEnv(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new GatewayError('ERR_VALIDATION', `Invalid TCP port in ${name}`);
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < 0 || num > 65535) {
+    throw new GatewayError('ERR_VALIDATION', `Out-of-range TCP port in ${name}`);
+  }
+  return num;
+}
+
+export function loadSlotConfigsFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): SlotListenerConfig[] {
+  const rawJson = env.BROKER_SLOTS_JSON?.trim();
+  if (rawJson === undefined || rawJson.length === 0) {
+    return [];
+  }
+  const parsedUnknown: unknown = JSON.parse(rawJson);
+  const entries = SlotsEnvArraySchema.parse(parsedUnknown);
+
+  return entries.map((entry) => {
+    let secret = entry.secret?.trim();
+    if ((secret === undefined || secret.length === 0) && entry.secretFile !== undefined) {
+      secret = readFileSync(entry.secretFile, 'utf8').trim();
+    }
+    if (secret === undefined || secret.length === 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Slot '${entry.slotId}' requires a non-empty secret or secretFile`,
+      );
+    }
+    return {
+      slotId: entry.slotId,
+      ...(entry.host !== undefined ? { host: entry.host } : {}),
+      port: entry.port,
+      secret,
+    };
+  });
+}
+
+export function buildBrokerOptionsFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BrokerDaemonOptions {
+  const dbPath = env.BROKER_DB_PATH?.trim() ?? '/var/lib/wa-gateway/broker.db';
+  const blobsDir = env.BROKER_BLOBS_DIR?.trim() ?? '/var/lib/wa-gateway/blobs';
+  const backupsDir = env.BROKER_BACKUPS_DIR?.trim() ?? '/var/lib/wa-gateway/backups';
+  const ownerSocketPath = env.BROKER_OWNER_SOCKET?.trim() ?? DEFAULT_OWNER_SOCKET_PATH;
+  const bootstrapSecretFilePath =
+    env.BROKER_BOOTSTRAP_SECRET_FILE?.trim() ?? path.join(path.dirname(dbPath), 'bootstrap-secret');
+  const agentHttpHost = env.BROKER_HTTP_HOST?.trim() ?? '127.0.0.1';
+  const agentHttpPort = parsePortEnv(env.BROKER_HTTP_PORT, 8080, 'BROKER_HTTP_PORT');
+  const logLevel = env.LOG_LEVEL?.trim() ?? 'info';
+  const slots = loadSlotConfigsFromEnv(env);
+
+  return {
+    dbPath,
+    blobsDir,
+    backupsDir,
+    ownerSocketPath,
+    bootstrapSecretFilePath,
+    agentHttpHost,
+    agentHttpPort,
+    slots,
+    logLevel,
+  };
+}
+
+export async function runMain(): Promise<void> {
+  const options = buildBrokerOptionsFromEnv(process.env);
+  const broker = createBrokerDaemon(options);
+  await broker.start();
+
+  let stopping = false;
+  const shutdown = (): void => {
+    if (stopping) {
+      return;
+    }
+    stopping = true;
+    void broker.stop().finally(() => {
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+function isDirectExecution(): boolean {
+  const entryArg = process.argv[1];
+  if (entryArg === undefined) {
+    return false;
+  }
+  return path.resolve(entryArg) === path.resolve(fileURLToPath(import.meta.url));
+}
+
+if (isDirectExecution()) {
+  runMain().catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : 'Fatal broker startup error';
+    process.stderr.write(`${JSON.stringify({ event: 'broker_fatal', error: message })}\n`);
+    process.exit(1);
+  });
+}
