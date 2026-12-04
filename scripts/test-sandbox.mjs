@@ -367,6 +367,12 @@ function parseTmpfsSizeBytes(optsStr) {
 async function main() {
   process.stdout.write('=== wa-mcp-gateway Sandbox Hardening & Verification Suite ===\n');
 
+  if (process.platform === 'darwin') {
+    process.stdout.write(
+      '[INFO] macOS: owner.sock requests run inside the broker container (host cannot connect to container-created Unix sockets)\n',
+    );
+  }
+
   // 1. Docker Engine >= 28 prerequisite
   await runStep('Docker Engine >= 28 prerequisite check', () => {
     const verOut = execCmd('docker', ['info', '--format', '{{.ServerVersion}}']).stdout.trim();
@@ -520,7 +526,53 @@ async function main() {
   };
 
   const composeArgs = ['-p', projectName, '-f', COMPOSE_FILE, '--profile', 'slot-1'];
+  const ownerSockPath = path.join(ownerSockDir, 'owner.sock');
   let hostProbeServer = null;
+
+  const ownerSocketRequest = async ({ method = 'GET', reqPath, headers = {}, body } = {}) => {
+    // Docker on macOS runs in a VM: a Unix socket a container creates on a bind mount
+    // cannot be connected from the host, so run the request inside the broker container.
+    if (process.platform !== 'darwin') {
+      return await httpRequestRaw({ socketPath: ownerSockPath, method, reqPath, headers, body });
+    }
+    const spec = { method, path: reqPath, headers, body };
+    const script = `
+      const http = require('node:http');
+      const spec = JSON.parse(process.argv[1]);
+      const req = http.request({
+        socketPath: '/run/wa-gateway/owner.sock',
+        method: spec.method,
+        path: spec.path,
+        headers: spec.headers,
+        timeout: 10000,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          process.stdout.write(JSON.stringify({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }));
+        });
+      });
+      req.once('error', (err) => {
+        process.stderr.write(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      });
+      req.once('timeout', () => req.destroy(new Error('HTTP request timed out')));
+      if (spec.body !== undefined) {
+        req.write(spec.body);
+      }
+      req.end();
+    `;
+    const result = execCmd(
+      'docker',
+      ['compose', ...composeArgs, 'exec', '-T', 'broker', 'node', '-e', script, JSON.stringify(spec)],
+      { env: composeEnv, timeoutMs: 20_000 },
+    );
+    return JSON.parse(result.stdout.trim());
+  };
 
   try {
     await runStep('generate-slot-secrets.sh creates 0400 unique secrets without overwriting', () => {
@@ -578,10 +630,9 @@ async function main() {
         timeoutMs: 120_000,
       });
 
-      const ownerSockPath = path.join(ownerSockDir, 'owner.sock');
       await waitForCondition('broker owner.sock healthy & slot-1 online', 45_000, async () => {
         if (!fs.existsSync(ownerSockPath)) return false;
-        const res = await httpRequestRaw({ socketPath: ownerSockPath, reqPath: '/owner/health' });
+        const res = await ownerSocketRequest({ reqPath: '/owner/health' });
         if (res.statusCode !== 200) return false;
         const body = JSON.parse(res.body);
         const slot1 = body.slots?.find((s) => s.slotId === 'slot-1');
@@ -897,15 +948,13 @@ async function main() {
 
     // 7.7 Durable state persistence across broker restart
     await runStep('Durable state persists intact across `docker compose restart broker`', async () => {
-      const ownerSockPath = path.join(ownerSockDir, 'owner.sock');
       const bootstrapFile = path.join(ownerSockDir, 'bootstrap-secret');
       assert.ok(fs.existsSync(bootstrapFile), 'Expected broker to create one-time bootstrap-secret');
       const bootstrapSecret = fs.readFileSync(bootstrapFile, 'utf8').trim();
       assert.ok(bootstrapSecret.length >= 16, 'Expected non-empty bootstrap secret');
 
       // Initialize owner step-up factor
-      const initRes = await httpRequestRaw({
-        socketPath: ownerSockPath,
+      const initRes = await ownerSocketRequest({
         method: 'POST',
         reqPath: '/owner/init',
         headers: { 'Content-Type': 'application/json' },
@@ -921,8 +970,7 @@ async function main() {
       assert.equal(initRes.statusCode, 200, `POST /owner/init failed: ${initRes.body}`);
 
       // Bind an account to online slot-1
-      const addAcctRes = await httpRequestRaw({
-        socketPath: ownerSockPath,
+      const addAcctRes = await ownerSocketRequest({
         method: 'POST',
         reqPath: '/owner/accounts',
         headers: { 'Content-Type': 'application/json' },
@@ -936,7 +984,7 @@ async function main() {
 
       // Verify WAL + synchronous=FULL + foreign_keys=ON + mountSafe before restart
       const preHealth = JSON.parse(
-        (await httpRequestRaw({ socketPath: ownerSockPath, reqPath: '/owner/health' })).body,
+        (await ownerSocketRequest({ reqPath: '/owner/health' })).body,
       );
       assert.equal(preHealth.stepUpEnrolled, true);
       assert.equal(preHealth.sqlite.journalMode, 'wal');
@@ -952,17 +1000,17 @@ async function main() {
 
       await waitForCondition('broker healthy after restart', 30_000, async () => {
         if (!fs.existsSync(ownerSockPath)) return false;
-        const res = await httpRequestRaw({ socketPath: ownerSockPath, reqPath: '/owner/health' });
+        const res = await ownerSocketRequest({ reqPath: '/owner/health' });
         return res.statusCode === 200;
       });
 
       const postHealth = JSON.parse(
-        (await httpRequestRaw({ socketPath: ownerSockPath, reqPath: '/owner/health' })).body,
+        (await ownerSocketRequest({ reqPath: '/owner/health' })).body,
       );
       assert.equal(postHealth.stepUpEnrolled, true, 'Step-up enrollment must persist across restart');
 
       const postAccounts = JSON.parse(
-        (await httpRequestRaw({ socketPath: ownerSockPath, reqPath: '/owner/accounts' })).body,
+        (await ownerSocketRequest({ reqPath: '/owner/accounts' })).body,
       );
       const found = postAccounts.accounts?.find((a) => a.id === 'acct_persist_check');
       assert.ok(found, 'Account acct_persist_check must persist across broker restart');

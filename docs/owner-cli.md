@@ -6,7 +6,7 @@ Every subcommand supports `--json` for machine-readable output (and emits `{ "er
 
 ## 1. Host Installation & OS User Isolation
 
-Run `wa-owner` under your dedicated **owner OS user**, never under the OS user that executes AI agents or MCP clients.
+Run `wa-owner` under your dedicated **owner OS user**, never under the OS user that executes AI agents or MCP clients. On macOS, Docker runs containers in a Linux VM and the host-native `wa-owner` cannot reach the broker socket; see [macOS Hosts](sandbox-deployment.md#8-macos-hosts-docker-in-a-linux-vm) in the deployment guide.
 
 ```bash
 # Build workspace binaries (requires Node.js 26.x)
@@ -35,21 +35,21 @@ wa-owner --help
 
 ## 2. One-Time Bootstrap (`wa-owner init`)
 
-On first startup, before any step-up factor is enrolled, the broker generates a single-use 256-bit bootstrap secret file (mode `0600`, default `/var/lib/wa-gateway/bootstrap-secret`). All sensitive owner commands fail closed with `ERR_STEP_UP_NOT_ENROLLED` until `wa-owner init` succeeds.
+On first startup, before any step-up factor is enrolled, the broker generates a single-use 256-bit bootstrap secret file (mode `0600`). The Compose deployment sets `BROKER_BOOTSTRAP_SECRET_FILE` to `/run/wa-gateway/bootstrap-secret` (`deploy/sandbox/compose.yaml`), which is `$WA_OWNER_SOCK_DIR/bootstrap-secret` on the host. All sensitive owner commands fail closed with `ERR_STEP_UP_NOT_ENROLLED` until `wa-owner init` succeeds.
 
 Enroll either an RFC 6238 TOTP authenticator factor or a passphrase-derived factor:
 
 ```bash
 # Option A: Enroll TOTP factor (prints otpauth URI & Base32 secret once)
 wa-owner init \
-  --secret-file /var/lib/wa-gateway/bootstrap-secret \
+  --secret-file /run/wa-gateway/bootstrap-secret \
   --type totp \
   --label primary-totp \
   --json
 
 # Option B: Enroll passphrase factor (scrypt key derivation; raw passphrase is never stored)
 wa-owner init \
-  --secret-file /var/lib/wa-gateway/bootstrap-secret \
+  --secret-file /run/wa-gateway/bootstrap-secret \
   --type passphrase \
   --label primary-passphrase \
   --passphrase "<strong-owner-passphrase>" \
