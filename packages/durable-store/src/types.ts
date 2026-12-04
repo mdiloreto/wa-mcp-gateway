@@ -1,0 +1,415 @@
+import type {
+  Account,
+  AccountStatus,
+  AgentMessage,
+  AgentMessageMediaMetaSchema,
+  Alias,
+  AliasType,
+  AllowedMediaMimeType,
+  ErrorCode,
+  Mandate,
+  MandateAction,
+  MandateApprovalMode,
+  OutboxAction,
+  OutboxApprovalReason,
+  OutboxCancelReason,
+  OutboxItem,
+  OutboxStatus,
+  PolicyProfile,
+  TokenScope,
+  TransportOutboxSeenResult,
+  TransportReceiptStatus,
+  TransportTombstoneResult,
+  UntrustedInboundFields,
+} from '@wa-mcp-gateway/core-contracts';
+import type { z } from 'zod';
+
+export type AgentMessageMediaMeta = z.infer<typeof AgentMessageMediaMetaSchema>;
+
+export interface AccountRecord extends Account {
+  readonly disconnectReason: string | null;
+}
+
+export interface CreateAccountInput {
+  readonly id: string;
+  readonly displayName: string;
+  readonly slotId?: string | null;
+  readonly status?: AccountStatus;
+  readonly policyProfiles?: readonly PolicyProfile[];
+  readonly pnJid?: string | null;
+  readonly lidJid?: string | null;
+  readonly linkedAt?: string | null;
+  readonly now?: string;
+}
+
+export interface UpdateAccountInput {
+  readonly slotId?: string | null;
+  readonly displayName?: string;
+  readonly status?: AccountStatus;
+  readonly pnJid?: string | null;
+  readonly lidJid?: string | null;
+  readonly disconnectReason?: string | null;
+  readonly linkedAt?: string | null;
+  readonly now?: string;
+}
+
+export interface CreateAliasInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly alias: string;
+  readonly jid: string;
+  readonly type: AliasType;
+  readonly displayName: string;
+  readonly allowlisted?: boolean;
+  readonly now?: string;
+}
+
+export interface UpdateAliasInput {
+  readonly alias?: string;
+  readonly jid?: string;
+  readonly type?: AliasType;
+  readonly displayName?: string;
+  readonly allowlisted?: boolean;
+  readonly now?: string;
+}
+
+export type AliasRecord = Alias;
+
+export interface PolicyQuotas {
+  readonly maxMessagesPerMinute?: number;
+  readonly maxMediaBytesPerToken?: number;
+  readonly maxMediaFilesPerToken?: number;
+  readonly maxMediaStagesPerMinute?: number;
+}
+
+export interface PolicyRecord {
+  readonly id: string;
+  readonly accountId: string;
+  readonly aliasId: string | null;
+  readonly profiles: readonly PolicyProfile[];
+  readonly approvalDefault: MandateApprovalMode;
+  readonly quotas: PolicyQuotas;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface UpsertPolicyInput {
+  readonly accountId: string;
+  readonly aliasId?: string | null;
+  readonly profiles: readonly PolicyProfile[];
+  readonly approvalDefault?: MandateApprovalMode;
+  readonly quotas?: PolicyQuotas;
+  readonly now?: string;
+}
+
+export interface CreateMandateInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly tokenIds: readonly string[];
+  readonly aliasIds: readonly string[];
+  readonly actions: readonly MandateAction[];
+  readonly budgetTotal: number;
+  readonly expiresAt: string;
+  readonly approvalMode?: MandateApprovalMode;
+  readonly now?: string;
+}
+
+export interface RenewMandateInput {
+  readonly previousMandateId: string;
+  readonly id?: string;
+  readonly tokenIds?: readonly string[];
+  readonly aliasIds?: readonly string[];
+  readonly actions?: readonly MandateAction[];
+  readonly budgetTotal?: number;
+  readonly expiresAt: string;
+  readonly approvalMode?: MandateApprovalMode;
+  readonly revokePrevious?: boolean;
+  readonly now?: string;
+}
+
+export type MandateRecord = Mandate;
+
+export interface TokenRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly tokenHash: string;
+  readonly scopes: readonly TokenScope[];
+  readonly accountIds: readonly string[];
+  readonly tainted: boolean;
+  readonly expiresAt: string | null;
+  readonly revokedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateTokenInput {
+  readonly id?: string;
+  readonly name: string;
+  readonly tokenHash: string;
+  readonly scopes: readonly TokenScope[];
+  readonly accountIds: readonly string[];
+  readonly expiresAt?: string | null;
+  readonly now?: string;
+}
+
+export type StepUpFactorType = 'totp' | 'passphrase';
+
+export interface StepUpBootstrapRecord {
+  readonly secretHash: string;
+  readonly createdAt: string;
+  readonly consumedAt: string | null;
+}
+
+export interface StepUpFactorRecord {
+  readonly id: string;
+  readonly factorType: StepUpFactorType;
+  readonly label: string;
+  readonly metadata: Record<string, unknown>;
+  readonly active: boolean;
+  readonly createdAt: string;
+  readonly revokedAt: string | null;
+}
+
+export interface StepUpChallengeRecord {
+  readonly id: string;
+  readonly factorId: string;
+  readonly operation: string;
+  readonly opHash: string;
+  readonly codeHash: string | null;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly expiresAt: string;
+  readonly consumedAt: string | null;
+  readonly invalidatedAt: string | null;
+  readonly createdAt: string;
+}
+
+export type AuditSeverity = 'info' | 'warn' | 'high' | 'critical';
+export type AuditActorType = 'owner' | 'agent' | 'broker' | 'transport';
+
+export interface AppendAuditEventInput {
+  readonly eventId?: string;
+  readonly timestamp?: string;
+  readonly severity: AuditSeverity;
+  readonly eventType: string;
+  readonly actorType: AuditActorType;
+  readonly actorId: string;
+  readonly accountId?: string | null;
+  readonly aliasId?: string | null;
+  readonly outboxId?: string | null;
+  readonly mandateId?: string | null;
+  readonly ruleId?: string | null;
+  readonly payloadHash?: string | null;
+  readonly metadata?: Record<string, unknown>;
+}
+
+export interface AuditEventRecord {
+  readonly seq: number;
+  readonly eventId: string;
+  readonly timestamp: string;
+  readonly severity: AuditSeverity;
+  readonly eventType: string;
+  readonly actorType: AuditActorType;
+  readonly actorId: string;
+  readonly accountId: string | null;
+  readonly aliasId: string | null;
+  readonly outboxId: string | null;
+  readonly mandateId: string | null;
+  readonly ruleId: string | null;
+  readonly payloadHash: string | null;
+  readonly metadata: Record<string, unknown>;
+}
+
+export interface ObservedInteractiveMenuOption {
+  readonly optionId: string;
+  readonly title: string;
+  readonly description?: string;
+}
+
+export interface ObservedInteractiveMenu {
+  readonly kind: 'buttons' | 'list' | 'poll' | 'unknown';
+  readonly options: readonly ObservedInteractiveMenuOption[];
+}
+
+export interface StoredMessageRecord extends AgentMessage {
+  readonly seq: number;
+  readonly interactiveMenu?: ObservedInteractiveMenu;
+}
+
+export interface AppendMessageInput {
+  readonly accountId: string;
+  readonly aliasId: string;
+  readonly messageId: string;
+  readonly direction: 'inbound' | 'outbound';
+  readonly timestamp: string;
+  readonly fields: UntrustedInboundFields;
+  readonly media?: AgentMessageMediaMeta;
+  readonly interactiveMenu?: ObservedInteractiveMenu;
+  readonly now?: string;
+}
+
+export interface MediaQuotaConfig {
+  readonly maxBytesPerToken: number;
+  readonly maxFilesPerToken: number;
+  readonly maxStagesPerWindow: number;
+  readonly rateWindowMs: number;
+  readonly defaultTtlMs: number;
+}
+
+export interface StageMediaInput {
+  readonly tokenId: string;
+  readonly accountId: string;
+  readonly mimeType: AllowedMediaMimeType;
+  readonly fileName: string;
+  readonly bytes: Uint8Array;
+  readonly ttlMs?: number;
+  readonly skipQuotaCheck?: boolean;
+  readonly now?: Date;
+}
+
+export interface MediaRefRecord {
+  readonly mediaRef: string;
+  readonly sha256: string;
+  readonly tokenId: string;
+  readonly accountId: string;
+  readonly mimeType: AllowedMediaMimeType;
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly expiresAt: string;
+  readonly createdAt: string;
+}
+
+export interface MediaGcResult {
+  readonly expiredRefsRemoved: number;
+  readonly expiredRefsPreserved: number;
+  readonly blobsRemoved: number;
+}
+
+export interface OrphanSweepResult {
+  readonly tempFilesRemoved: number;
+  readonly orphanBlobsRemoved: number;
+}
+
+export type OutboxActionPayload =
+  | {
+      readonly action: 'send:text';
+      readonly text: string;
+      readonly quotedMessageId?: string;
+    }
+  | {
+      readonly action: 'send:media';
+      readonly mediaRef: string;
+      readonly mediaSha256: string;
+      readonly mimeType: AllowedMediaMimeType;
+      readonly fileName: string;
+      readonly caption?: string;
+    }
+  | {
+      readonly action: 'send:menu';
+      readonly targetMessageId: string;
+      readonly selectedOptionId: string;
+      readonly selectedText?: string;
+    };
+
+export interface OutboxRecord extends OutboxItem {
+  readonly payload: OutboxActionPayload;
+  readonly mediaRef: string | null;
+  readonly mediaSha256: string | null;
+  readonly budgetDebited: boolean;
+  readonly budgetRefunded: boolean;
+}
+
+export interface CreateOutboxInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly aliasId: string;
+  readonly tokenId: string;
+  readonly mandateId?: string | null;
+  readonly action: OutboxAction;
+  readonly initialStatus: 'pending_approval' | 'queued';
+  readonly idempotencyKey: string;
+  readonly payload: OutboxActionPayload;
+  readonly approvalReason?: OutboxApprovalReason;
+  readonly now?: string;
+}
+
+export interface OutboxRecoveryHooks {
+  readonly queryOutboxSeen: (
+    accountId: string,
+    outboxId: string,
+  ) => Promise<TransportOutboxSeenResult>;
+  readonly tombstoneOutbox: (
+    accountId: string,
+    outboxId: string,
+  ) => Promise<TransportTombstoneResult>;
+}
+
+export interface OutboxRecoveryReport {
+  readonly tombstonedToFailedPrewrite: readonly string[];
+  readonly transitionedToUncertain: readonly string[];
+}
+
+export interface ReconcileReceiptInput {
+  readonly accountId?: string;
+  readonly messageId: string;
+  readonly status: TransportReceiptStatus;
+  readonly serverErrorCode?: number;
+  readonly now?: string;
+  readonly onMisclassification?: (event: {
+    readonly outboxId: string;
+    readonly accountId: string;
+    readonly messageId: string;
+    readonly previousStatus: OutboxStatus;
+    readonly newStatus: OutboxStatus;
+    readonly auditEvent: AuditEventRecord;
+  }) => void;
+}
+
+export interface ReconcileReceiptResult {
+  readonly matched: boolean;
+  readonly updated: boolean;
+  readonly outboxId?: string;
+  readonly previousStatus?: OutboxStatus;
+  readonly status?: OutboxStatus;
+  readonly misclassified?: boolean;
+  readonly auditEvent?: AuditEventRecord;
+}
+
+export interface IdempotencyRecord<TResponse = unknown> {
+  readonly tokenId: string;
+  readonly toolName: string;
+  readonly idempotencyKey: string;
+  readonly payloadHash: string;
+  readonly response: TResponse;
+  readonly outboxId: string | null;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+export interface WaitForMessagesOptions {
+  readonly tokenId: string;
+  readonly accountId: string;
+  readonly aliasId?: string;
+  readonly cursor?: string;
+  readonly timeoutMs?: number;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+  /**
+   * Optional hook invoked strictly AFTER waiter subscription and BEFORE the initial
+   * database query. Primarily useful for deterministic race-condition tests.
+   */
+  readonly onBeforeInitialQuery?: () => void;
+}
+
+export interface WaitForMessagesResult {
+  readonly accountId: string;
+  readonly messages: readonly StoredMessageRecord[];
+  readonly cursor: string | null;
+  readonly timedOut: boolean;
+}
+
+export type OutboxReevalResult =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly errorCode?: ErrorCode; readonly reason?: string };
+
+export type CancelReasonInput = OutboxCancelReason;

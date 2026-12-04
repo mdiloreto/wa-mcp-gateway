@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runOwnerCli } from './cli.js';
+
+async function main(): Promise<void> {
+  const result = await runOwnerCli(process.argv.slice(2));
+  process.exitCode = result.exitCode;
+}
+
+function isDirectExecution(): boolean {
+  const entryArg = process.argv[1];
+  if (entryArg === undefined) {
+    return false;
+  }
+  return path.resolve(entryArg) === path.resolve(fileURLToPath(import.meta.url));
+}
+
+if (isDirectExecution()) {
+  main().catch((err: unknown) => {
+    const message = err instanceof Error ? err.message : 'Unexpected wa-owner error';
+    process.stderr.write(`Fatal: ${message}\n`);
+    process.exit(1);
+  });
+}

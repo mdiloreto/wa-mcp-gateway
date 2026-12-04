@@ -1,0 +1,216 @@
+import path from 'node:path';
+import {
+  openDurableStore,
+  type DurableStore,
+  type DurableStoreOptions,
+  type OutboxRecoveryReport,
+} from '@wa-mcp-gateway/durable-store';
+import type { DestinationStream, Logger } from 'pino';
+import { AgentHttpServer } from './agent-http-server.js';
+import { BrokerCore } from './broker-core.js';
+import { createBrokerLogger } from './logger.js';
+import {
+  DEFAULT_OWNER_SOCKET_PATH,
+  OwnerSocketServer,
+} from './owner-socket-server.js';
+import { SlidingWindowRateLimiter, type RateLimiterOptions } from './rate-limiter.js';
+import { SlotRpcServer, type SlotListenerConfig } from './slot-rpc-server.js';
+import { BrokerStepUpService } from './stepup-service.js';
+
+export interface BrokerDaemonOptions {
+  readonly dbPath: string;
+  readonly blobsDir: string;
+  readonly backupsDir: string;
+  readonly ownerSocketPath?: string;
+  readonly bootstrapSecretFilePath?: string;
+  readonly agentHttpHost?: string;
+  readonly agentHttpPort?: number;
+  readonly slots: readonly SlotListenerConfig[];
+  readonly mountGuard?: DurableStoreOptions['mountGuard'];
+  readonly mediaQuotas?: DurableStoreOptions['mediaQuotas'];
+  readonly waitBus?: DurableStoreOptions['waitBus'];
+  readonly rateLimiter?: RateLimiterOptions;
+  readonly handshakeTimeoutMs?: number;
+  readonly commandTimeoutMs?: number;
+  readonly dispatchPollIntervalMs?: number;
+  readonly gcIntervalMs?: number;
+  readonly runStartupRecovery?: boolean;
+  readonly logLevel?: string;
+  readonly logDestination?: DestinationStream;
+  readonly logger?: Logger;
+}
+
+const DEFAULT_DISPATCH_POLL_INTERVAL_MS = 1_000;
+const DEFAULT_GC_INTERVAL_MS = 60_000;
+
+/**
+ * Top-level Broker Daemon process orchestrator.
+ * Sole process opening `DurableStore` and executing `policy-guard`.
+ */
+export class BrokerDaemon {
+  public readonly store: DurableStore;
+  public readonly logger: Logger;
+  public readonly slotRpc: SlotRpcServer;
+  public readonly stepUp: BrokerStepUpService;
+  public readonly rateLimiter: SlidingWindowRateLimiter;
+  public readonly core: BrokerCore;
+  public readonly agentHttp: AgentHttpServer;
+  public readonly ownerSocket: OwnerSocketServer;
+  public readonly bootstrapSecretFilePath: string;
+
+  private readonly dispatchPollIntervalMs: number;
+  private readonly gcIntervalMs: number;
+  private readonly runStartupRecoveryOnStart: boolean;
+  private dispatchTimer: ReturnType<typeof setInterval> | null = null;
+  private gcTimer: ReturnType<typeof setInterval> | null = null;
+  private started = false;
+
+  public constructor(options: BrokerDaemonOptions) {
+    this.logger =
+      options.logger ??
+      createBrokerLogger({
+        ...(options.logLevel !== undefined ? { level: options.logLevel } : {}),
+        ...(options.logDestination !== undefined ? { destination: options.logDestination } : {}),
+      });
+
+    this.store = openDurableStore({
+      dbPath: options.dbPath,
+      blobsDir: options.blobsDir,
+      ...(options.mountGuard !== undefined ? { mountGuard: options.mountGuard } : {}),
+      ...(options.mediaQuotas !== undefined ? { mediaQuotas: options.mediaQuotas } : {}),
+      ...(options.waitBus !== undefined ? { waitBus: options.waitBus } : {}),
+    });
+
+    this.rateLimiter = new SlidingWindowRateLimiter(options.rateLimiter);
+    this.bootstrapSecretFilePath =
+      options.bootstrapSecretFilePath ??
+      path.join(path.dirname(path.resolve(options.dbPath)), 'bootstrap-secret');
+
+    let coreRef: BrokerCore | null = null;
+
+    this.slotRpc = new SlotRpcServer({
+      slots: options.slots,
+      logger: this.logger,
+      ...(options.handshakeTimeoutMs !== undefined
+        ? { handshakeTimeoutMs: options.handshakeTimeoutMs }
+        : {}),
+      ...(options.commandTimeoutMs !== undefined
+        ? { commandTimeoutMs: options.commandTimeoutMs }
+        : {}),
+      onEvent: (slotId, event) => {
+        coreRef?.handleTransportEvent(slotId, event);
+      },
+      onSlotOnline: () => {
+        coreRef?.triggerOutboxDispatch();
+      },
+      onSecurityViolation: (violation) => {
+        coreRef?.handleSlotSecurityViolation(violation);
+      },
+    });
+
+    this.stepUp = new BrokerStepUpService({
+      store: this.store,
+      slotRpc: this.slotRpc,
+      logger: this.logger,
+      bootstrapSecretFilePath: this.bootstrapSecretFilePath,
+    });
+
+    this.core = new BrokerCore({
+      store: this.store,
+      slotRpc: this.slotRpc,
+      stepUp: this.stepUp,
+      rateLimiter: this.rateLimiter,
+      logger: this.logger,
+      backupsDir: options.backupsDir,
+    });
+    coreRef = this.core;
+
+    this.agentHttp = new AgentHttpServer({
+      core: this.core,
+      ...(options.agentHttpHost !== undefined ? { host: options.agentHttpHost } : {}),
+      ...(options.agentHttpPort !== undefined ? { port: options.agentHttpPort } : {}),
+    });
+
+    this.ownerSocket = new OwnerSocketServer({
+      core: this.core,
+      socketPath: options.ownerSocketPath ?? DEFAULT_OWNER_SOCKET_PATH,
+    });
+
+    this.dispatchPollIntervalMs =
+      options.dispatchPollIntervalMs ?? DEFAULT_DISPATCH_POLL_INTERVAL_MS;
+    this.gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
+    this.runStartupRecoveryOnStart = options.runStartupRecovery ?? true;
+  }
+
+  public async start(): Promise<{ readonly recovery: OutboxRecoveryReport | null }> {
+    if (this.started) {
+      return { recovery: null };
+    }
+    this.started = true;
+
+    this.stepUp.ensureBootstrapInitialized();
+
+    await this.slotRpc.start();
+    await this.agentHttp.start();
+    await this.ownerSocket.start();
+
+    let recovery: OutboxRecoveryReport | null = null;
+    if (this.runStartupRecoveryOnStart) {
+      recovery = await this.core.recoverInFlightOutbox();
+    }
+
+    if (this.dispatchPollIntervalMs > 0) {
+      this.dispatchTimer = setInterval(() => {
+        this.core.triggerOutboxDispatch();
+      }, this.dispatchPollIntervalMs);
+      this.dispatchTimer.unref();
+    }
+
+    if (this.gcIntervalMs > 0) {
+      this.gcTimer = setInterval(() => {
+        try {
+          this.core.runMediaGc();
+          this.core.purgeExpiredIdempotency();
+        } catch (err) {
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : 'unknown' },
+            'Periodic broker maintenance GC failed',
+          );
+        }
+      }, this.gcIntervalMs);
+      this.gcTimer.unref();
+    }
+
+    this.logger.info(
+      {
+        ownerSocketPath: this.ownerSocket.socketPath,
+        agentHttp: this.agentHttp.getAddress().baseUrl,
+        configuredSlots: this.slotRpc.listConfiguredSlotIds(),
+      },
+      'Broker daemon started',
+    );
+
+    return { recovery };
+  }
+
+  public async stop(): Promise<void> {
+    if (this.dispatchTimer !== null) {
+      clearInterval(this.dispatchTimer);
+      this.dispatchTimer = null;
+    }
+    if (this.gcTimer !== null) {
+      clearInterval(this.gcTimer);
+      this.gcTimer = null;
+    }
+
+    await this.ownerSocket.stop();
+    await this.agentHttp.stop();
+    await this.slotRpc.stop();
+    this.store.close();
+    this.started = false;
+  }
+}
+
+export function createBrokerDaemon(options: BrokerDaemonOptions): BrokerDaemon {
+  return new BrokerDaemon(options);
+}

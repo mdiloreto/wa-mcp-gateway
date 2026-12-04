@@ -1,0 +1,266 @@
+import {
+  AccountStatusSchema,
+  GatewayError,
+  PolicyProfileSchema,
+  normalizeJid,
+  type AccountStatus,
+  type PolicyProfile,
+} from '@wa-mcp-gateway/core-contracts';
+import { randomUUID } from 'node:crypto';
+import type { DurableSqliteDatabase } from '../database.js';
+import type {
+  AccountRecord,
+  CreateAccountInput,
+  UpdateAccountInput,
+} from '../types.js';
+
+interface AccountRow {
+  readonly id: string;
+  readonly slot_id: string | null;
+  readonly display_name: string;
+  readonly status: string;
+  readonly self_pn_jid: string | null;
+  readonly self_lid_jid: string | null;
+  readonly disconnect_reason: string | null;
+  readonly linked_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly profiles_json: string | null;
+}
+
+function parsePolicyProfiles(profilesJson: string | null): PolicyProfile[] {
+  if (profilesJson === null) {
+    return ['read-only'];
+  }
+  const parsed: unknown = JSON.parse(profilesJson);
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return ['read-only'];
+  }
+  return parsed.map((entry) => PolicyProfileSchema.parse(entry));
+}
+
+function mapRowToAccount(row: AccountRow): AccountRecord {
+  const status: AccountStatus = AccountStatusSchema.parse(row.status);
+  return {
+    id: row.id,
+    slotId: row.slot_id,
+    displayName: row.display_name,
+    status,
+    policyProfiles: parsePolicyProfiles(row.profiles_json),
+    pnJid: row.self_pn_jid,
+    lidJid: row.self_lid_jid,
+    disconnectReason: row.disconnect_reason,
+    linkedAt: row.linked_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+const SELECT_ACCOUNT_BASE = `
+  SELECT
+    a.id,
+    a.slot_id,
+    a.display_name,
+    a.status,
+    a.self_pn_jid,
+    a.self_lid_jid,
+    a.disconnect_reason,
+    a.linked_at,
+    a.created_at,
+    a.updated_at,
+    p.profiles_json
+  FROM accounts a
+  LEFT JOIN policies p
+    ON p.account_id = a.id AND p.alias_id IS NULL
+`;
+
+export class AccountsRepository {
+  public constructor(private readonly database: DurableSqliteDatabase) {}
+
+  public create(input: CreateAccountInput): AccountRecord {
+    const now = input.now ?? new Date().toISOString();
+    const status: AccountStatus = AccountStatusSchema.parse(
+      input.status ?? (input.slotId ? 'disconnected' : 'unbound'),
+    );
+    const profiles: PolicyProfile[] = (input.policyProfiles ?? ['read-only']).map((p) =>
+      PolicyProfileSchema.parse(p),
+    );
+    if (profiles.length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'Account must have at least one policy profile');
+    }
+
+    const pnJid = input.pnJid ? normalizeJid(input.pnJid) : null;
+    const lidJid = input.lidJid ? normalizeJid(input.lidJid) : null;
+    const slotId = input.slotId ?? null;
+
+    return this.database.transaction(() => {
+      if (slotId !== null) {
+        const existingSlot = this.database.db
+          .prepare('SELECT id FROM accounts WHERE slot_id = ?')
+          .get(slotId) as { id: string } | undefined;
+        if (existingSlot !== undefined) {
+          throw new GatewayError(
+            'ERR_SLOT_UNAVAILABLE',
+            `Slot '${slotId}' is already bound to account '${existingSlot.id}'`,
+          );
+        }
+      }
+
+      const existingId = this.database.db
+        .prepare('SELECT id FROM accounts WHERE id = ?')
+        .get(input.id) as { id: string } | undefined;
+      if (existingId !== undefined) {
+        throw new GatewayError('ERR_VALIDATION', `Account '${input.id}' already exists`);
+      }
+
+      this.database.db
+        .prepare(
+          `INSERT INTO accounts (
+            id, slot_id, display_name, status, self_pn_jid, self_lid_jid,
+            disconnect_reason, linked_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          slotId,
+          input.displayName,
+          status,
+          pnJid,
+          lidJid,
+          input.linkedAt ?? null,
+          now,
+          now,
+        );
+
+      this.database.db
+        .prepare(
+          `INSERT INTO policies (
+            id, account_id, alias_id, profiles_json, approval_default, quotas_json, created_at, updated_at
+          ) VALUES (?, ?, NULL, ?, 'required', '{}', ?, ?)`,
+        )
+        .run(`pol_${randomUUID()}`, input.id, JSON.stringify(profiles), now, now);
+
+      const created = this.getById(input.id);
+      if (created === null) {
+        throw new Error(`Failed to reload created account '${input.id}'`);
+      }
+      return created;
+    });
+  }
+
+  public getById(accountId: string): AccountRecord | null {
+    const row = this.database.db
+      .prepare(`${SELECT_ACCOUNT_BASE} WHERE a.id = ?`)
+      .get(accountId) as AccountRow | undefined;
+    return row === undefined ? null : mapRowToAccount(row);
+  }
+
+  public getBySlotId(slotId: string): AccountRecord | null {
+    const row = this.database.db
+      .prepare(`${SELECT_ACCOUNT_BASE} WHERE a.slot_id = ?`)
+      .get(slotId) as AccountRow | undefined;
+    return row === undefined ? null : mapRowToAccount(row);
+  }
+
+  public list(): AccountRecord[] {
+    const rows = this.database.db
+      .prepare(`${SELECT_ACCOUNT_BASE} ORDER BY a.created_at ASC, a.id ASC`)
+      .all() as unknown as AccountRow[];
+    return rows.map(mapRowToAccount);
+  }
+
+  public listBoundSlotIds(): string[] {
+    const rows = this.database.db
+      .prepare('SELECT slot_id FROM accounts WHERE slot_id IS NOT NULL ORDER BY slot_id ASC')
+      .all() as { slot_id: string }[];
+    return rows.map((r) => r.slot_id);
+  }
+
+  public update(accountId: string, input: UpdateAccountInput): AccountRecord {
+    const now = input.now ?? new Date().toISOString();
+    return this.database.transaction(() => {
+      const current = this.getById(accountId);
+      if (current === null) {
+        throw new GatewayError('ERR_NOT_FOUND', `Account '${accountId}' not found`);
+      }
+
+      const nextSlotId = input.slotId !== undefined ? input.slotId : current.slotId;
+      if (nextSlotId !== null && nextSlotId !== current.slotId) {
+        const occupied = this.database.db
+          .prepare('SELECT id FROM accounts WHERE slot_id = ? AND id != ?')
+          .get(nextSlotId, accountId) as { id: string } | undefined;
+        if (occupied !== undefined) {
+          throw new GatewayError(
+            'ERR_SLOT_UNAVAILABLE',
+            `Slot '${nextSlotId}' is already bound to account '${occupied.id}'`,
+          );
+        }
+      }
+
+      const nextStatus =
+        input.status !== undefined ? AccountStatusSchema.parse(input.status) : current.status;
+      const nextPnJid =
+        input.pnJid !== undefined
+          ? input.pnJid
+            ? normalizeJid(input.pnJid)
+            : null
+          : current.pnJid;
+      const nextLidJid =
+        input.lidJid !== undefined
+          ? input.lidJid
+            ? normalizeJid(input.lidJid)
+            : null
+          : current.lidJid;
+
+      this.database.db
+        .prepare(
+          `UPDATE accounts SET
+            slot_id = ?,
+            display_name = ?,
+            status = ?,
+            self_pn_jid = ?,
+            self_lid_jid = ?,
+            disconnect_reason = ?,
+            linked_at = ?,
+            updated_at = ?
+          WHERE id = ?`,
+        )
+        .run(
+          nextSlotId,
+          input.displayName ?? current.displayName,
+          nextStatus,
+          nextPnJid,
+          nextLidJid,
+          input.disconnectReason !== undefined ? input.disconnectReason : current.disconnectReason,
+          input.linkedAt !== undefined ? input.linkedAt : current.linkedAt,
+          now,
+          accountId,
+        );
+
+      const updated = this.getById(accountId);
+      if (updated === null) {
+        throw new Error(`Failed to reload updated account '${accountId}'`);
+      }
+      return updated;
+    });
+  }
+
+  public bindSlot(accountId: string, slotId: string, now?: string): AccountRecord {
+    return this.update(accountId, {
+      slotId,
+      status: 'disconnected',
+      ...(now !== undefined ? { now } : {}),
+    });
+  }
+
+  public unbindSlot(accountId: string, now?: string): AccountRecord {
+    return this.update(accountId, {
+      slotId: null,
+      status: 'unlinked',
+      pnJid: null,
+      lidJid: null,
+      linkedAt: null,
+      ...(now !== undefined ? { now } : {}),
+    });
+  }
+}

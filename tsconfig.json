@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core-contracts" },
+    { "path": "packages/durable-store" },
+    { "path": "packages/policy-guard" },
+    { "path": "packages/transport-baileys" },
+    { "path": "apps/transport-worker" },
+    { "path": "apps/egress-proxy" },
+    { "path": "apps/broker" },
+    { "path": "apps/owner-cli" },
+    { "path": "apps/mcp-server" }
+  ]
+}

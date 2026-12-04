@@ -1,0 +1,17 @@
+# Docker Sandboxes (sbx v0.47+) microVM environment manifest for wa-mcp-gateway.
+# Validated with real `sbx env plan` on authenticated hosts and statically in CI via `npm run test:sandbox`.
+# Inside the microVM, the inner Docker daemon runs `deploy/sandbox/compose.yaml` with full container/network hardening.
+# Pair with host `sbx policy` rules mirroring `deploy/sandbox/sbx-egress-policy.yaml` (whatsapp.com, whatsapp.net, port 443).
+schemaVersion: "1"
+name: wa-mcp-gateway
+agent: shell
+sandboxOptions:
+  template: docker.io/local/wa-mcp-gateway-sandbox:local
+  pullPolicy: never
+  cpus: 2
+  memory: 2g
+  skills: "off"
+ports:
+  - sandbox: 8788
+    host: 8788
+    hostIP: 127.0.0.1

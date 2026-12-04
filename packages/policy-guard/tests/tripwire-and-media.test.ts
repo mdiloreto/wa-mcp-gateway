@@ -1,0 +1,379 @@
+import { GatewayError } from '@wa-mcp-gateway/core-contracts';
+import { describe, expect, it } from 'vitest';
+import {
+  MAX_AGENT_MEDIA_BYTES,
+  MAX_OWNER_MEDIA_BYTES,
+  assertNoOutboundSecrets,
+  decodeAndValidateBase64Media,
+  detectMediaMimeFromBytes,
+  isValidLuhnCardNumber,
+  scanOutboundText,
+  validateMediaBytes,
+} from '../src/index.js';
+
+function expectGatewayError(fn: () => unknown, code: string): GatewayError {
+  try {
+    fn();
+  } catch (err) {
+    expect(err).toBeInstanceOf(GatewayError);
+    const gw = err as GatewayError;
+    expect(gw.code).toBe(code);
+    return gw;
+  }
+  throw new Error(`Expected GatewayError('${code}') but no error was thrown`);
+}
+
+describe('Outbound Secret / PII Tripwire Scanner', () => {
+  const secretSamples: readonly { readonly name: string; readonly ruleId: string; readonly secret: string }[] = [
+    {
+      name: 'OpenAI API key (sk-...)',
+      ruleId: 'openai_api_key',
+      secret: 'sk-proj-AbCdEf1234567890GhIjKlMnOpQrStUvWxYz',
+    },
+    {
+      name: 'Anthropic API key (sk-ant-...)',
+      ruleId: 'anthropic_api_key',
+      secret: 'sk-ant-api03-AbCdEf1234567890GhIjKlMnOpQrSt',
+    },
+    {
+      name: 'GitHub classic PAT (ghp_)',
+      ruleId: 'github_token',
+      secret: 'ghp_1234567890abcdef1234567890abcdef1234',
+    },
+    {
+      name: 'GitHub fine-grained PAT (github_pat_)',
+      ruleId: 'github_token',
+      secret: 'github_pat_11ABCDEFG0123456789_abcdef1234567890ABCDEF',
+    },
+    {
+      name: 'GitHub OAuth token (gho_)',
+      ruleId: 'github_token',
+      secret: 'gho_1234567890abcdef1234567890abcdef1234',
+    },
+    {
+      name: 'GitHub server token (ghs_)',
+      ruleId: 'github_token',
+      secret: 'ghs_1234567890abcdef1234567890abcdef1234',
+    },
+    {
+      name: 'AWS Access Key ID (AKIA...)',
+      ruleId: 'aws_access_key_id',
+      secret: 'AKIAIOSFODNN7EXAMPLE',
+    },
+    {
+      name: 'Google API key (AIza...)',
+      ruleId: 'google_api_key',
+      secret: 'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe',
+    },
+    {
+      name: 'Slack bot token (xoxb-)',
+      ruleId: 'slack_token',
+      secret: 'xoxb-123456789012-123456789012-AbCdEfGhIjKlMnOpQrStUvWx',
+    },
+    {
+      name: 'Slack user token (xoxp-)',
+      ruleId: 'slack_token',
+      secret: 'xoxp-123456789012-123456789012-987654321098-abcdef123456',
+    },
+    {
+      name: 'JWT token (eyJ...)',
+      ruleId: 'jwt_token',
+      secret:
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    },
+    {
+      name: 'PEM private key header',
+      ruleId: 'pem_private_key',
+      secret: '-----BEGIN RSA PRIVATE KEY-----',
+    },
+    {
+      name: 'High-entropy Bearer token',
+      ruleId: 'bearer_token',
+      secret: 'Bearer 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b',
+    },
+    {
+      name: 'password= assignment',
+      ruleId: 'secret_assignment',
+      secret: 'password=SuperSecretValue99',
+    },
+    {
+      name: 'secret= assignment',
+      ruleId: 'secret_assignment',
+      secret: 'secret="top_secret_val_42"',
+    },
+    {
+      name: 'api_key= assignment',
+      ruleId: 'secret_assignment',
+      secret: 'api_key=live_key_987654321',
+    },
+    {
+      name: 'Luhn-valid 16-digit Visa payment card',
+      ruleId: 'payment_card_luhn',
+      secret: '4532-0151-1283-0366',
+    },
+    {
+      name: 'Luhn-valid 15-digit Amex payment card',
+      ruleId: 'payment_card_luhn',
+      secret: '3782 822463 10005',
+    },
+    {
+      name: 'Luhn-valid 13-digit card',
+      ruleId: 'payment_card_luhn',
+      secret: '4111111111119',
+    },
+    {
+      name: 'Luhn-valid 19-digit card',
+      ruleId: 'payment_card_luhn',
+      secret: '4000000000000000006',
+    },
+  ];
+
+  it('blocks every required secret/PII pattern and NEVER echoes matched secret values', () => {
+    for (const sample of secretSamples) {
+      const payload = `Here is the info: ${sample.secret} please check`;
+      const result = scanOutboundText(payload);
+
+      expect(result.blocked, `Expected ${sample.name} to be blocked`).toBe(true);
+      expect(result.ruleIds, `Expected ${sample.name} to match ${sample.ruleId}`).toContain(
+        sample.ruleId,
+      );
+
+      // Verify zero secret leakage in return object and GatewayError envelope
+      expect(JSON.stringify(result)).not.toContain(sample.secret);
+
+      const err = expectGatewayError(() => {
+        assertNoOutboundSecrets(payload);
+      }, 'ERR_SECRET_TRIPWIRE');
+      expect(JSON.stringify(err.toEnvelope())).not.toContain(sample.secret);
+      expect(err.details?.ruleIds).toContain(sample.ruleId);
+    }
+  });
+
+  it('scans caption and fileName as well as text', () => {
+    expectGatewayError(() => {
+      assertNoOutboundSecrets({
+        text: 'Normal greeting',
+        caption: 'Attached AKIAIOSFODNN7EXAMPLE',
+      });
+    }, 'ERR_SECRET_TRIPWIRE');
+
+    expectGatewayError(() => {
+      assertNoOutboundSecrets({
+        text: 'Normal greeting',
+        fileName: 'ghp_1234567890abcdef1234567890abcdef1234.pdf',
+      });
+    }, 'ERR_SECRET_TRIPWIRE');
+  });
+
+  it('validates Luhn accurately and avoids false positives on benign messages, invalid Luhn, and low-entropy strings', () => {
+    expect(isValidLuhnCardNumber('4532015112830366')).toBe(true);
+    expect(isValidLuhnCardNumber('4532015112830367')).toBe(false); // bad check digit
+    expect(isValidLuhnCardNumber('0000000000000000')).toBe(false); // degenerate all-zeros
+    expect(isValidLuhnCardNumber('123456789012')).toBe(false); // 12 digits (too short)
+    expect(isValidLuhnCardNumber('40000000000000000002')).toBe(false); // 20 digits (too long)
+
+    const benignMessages = [
+      'Hi Alice, can we move our meeting to 3:30 PM tomorrow?',
+      'Order reference #4532015112830367 is ready for pickup.', // invalid Luhn
+      'Tracking ID 0000000000000000 confirmed.', // degenerate zeros
+      'Bearer aaaaaaaaaaaaaaaaaaaaaaaa is not a real token.', // zero entropy
+      'Check out https://example.com/docs/getting-started',
+    ];
+
+    for (const msg of benignMessages) {
+      const result = scanOutboundText(msg);
+      expect(result, `Expected benign message to pass: ${msg}`).toEqual({
+        blocked: false,
+        ruleIds: [],
+      });
+      expect(() => {
+        assertNoOutboundSecrets(msg);
+      }).not.toThrow();
+    }
+  });
+});
+
+describe('Strict Media Magic-Byte, MIME Allowlist & Size Validator', () => {
+  const validFixtures: Readonly<Record<string, Uint8Array>> = {
+    'application/pdf': Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n', 'ascii'),
+    'image/png': Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]),
+    'image/jpeg': Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]),
+    'image/webp': Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+    ]),
+    'audio/ogg': Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]),
+  };
+
+  it('accepts all 5 allowlisted MIME types when magic bytes match', () => {
+    for (const [mime, bytes] of Object.entries(validFixtures)) {
+      expect(detectMediaMimeFromBytes(bytes)).toBe(mime);
+      const res = validateMediaBytes({
+        bytes,
+        declaredMimeType: mime,
+        actor: 'agent',
+      });
+      expect(res.valid).toBe(true);
+      expect(res.mimeType).toBe(mime);
+      expect(res.sizeBytes).toBe(bytes.byteLength);
+      expect(res.sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  it('rejects text/plain, unknown MIMEs, empty buffers, and spoofed magic bytes with ERR_MEDIA_INVALID', () => {
+    const plainBytes = Buffer.from('Hello plain text secret', 'utf8');
+
+    // text/plain rejected for both agent and owner
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: plainBytes,
+          declaredMimeType: 'text/plain',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: plainBytes,
+          declaredMimeType: 'text/plain',
+          actor: 'owner',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+
+    // Plaintext bytes spoofing application/pdf
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: plainBytes,
+          declaredMimeType: 'application/pdf',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+
+    // PNG bytes spoofing image/jpeg
+    const pngBytes = validFixtures['image/png'];
+    if (pngBytes === undefined) {
+      throw new Error('Missing png fixture');
+    }
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: pngBytes,
+          declaredMimeType: 'image/jpeg',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+
+    // RIFF+AVI spoofing image/webp
+    const fakeRiff = Buffer.from('RIFF\x24\x00\x00\x00AVI ', 'ascii');
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: fakeRiff,
+          declaredMimeType: 'image/webp',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+
+    // Empty payload
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: new Uint8Array(0),
+          declaredMimeType: 'application/pdf',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+  });
+
+  it('enforces exact 4 MiB agent cap and 64 MiB owner cap with ERR_MEDIA_TOO_LARGE', () => {
+    const pdfHeader = Buffer.from('%PDF-1.7\n', 'ascii');
+
+    // Exact 4 MiB succeeds for agent
+    const exact4MiB = Buffer.alloc(MAX_AGENT_MEDIA_BYTES, 0x20);
+    pdfHeader.copy(exact4MiB, 0);
+    expect(
+      validateMediaBytes({
+        bytes: exact4MiB,
+        declaredMimeType: 'application/pdf',
+        actor: 'agent',
+      }).sizeBytes,
+    ).toBe(MAX_AGENT_MEDIA_BYTES);
+
+    // 4 MiB + 1 byte fails for agent with ERR_MEDIA_TOO_LARGE
+    const over4MiB = Buffer.alloc(MAX_AGENT_MEDIA_BYTES + 1, 0x20);
+    pdfHeader.copy(over4MiB, 0);
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: over4MiB,
+          declaredMimeType: 'application/pdf',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_TOO_LARGE',
+    );
+
+    // 4 MiB + 1 byte succeeds for owner
+    expect(
+      validateMediaBytes({
+        bytes: over4MiB,
+        declaredMimeType: 'application/pdf',
+        actor: 'owner',
+      }).sizeBytes,
+    ).toBe(MAX_AGENT_MEDIA_BYTES + 1);
+
+    // Exact 64 MiB succeeds for owner
+    const exact64MiB = Buffer.alloc(MAX_OWNER_MEDIA_BYTES, 0x20);
+    pdfHeader.copy(exact64MiB, 0);
+    expect(
+      validateMediaBytes({
+        bytes: exact64MiB,
+        declaredMimeType: 'application/pdf',
+        actor: 'owner',
+      }).sizeBytes,
+    ).toBe(MAX_OWNER_MEDIA_BYTES);
+
+    // 64 MiB + 1 byte fails for owner with ERR_MEDIA_TOO_LARGE
+    const over64MiB = Buffer.alloc(MAX_OWNER_MEDIA_BYTES + 1, 0x20);
+    pdfHeader.copy(over64MiB, 0);
+    expectGatewayError(
+      () =>
+        validateMediaBytes({
+          bytes: over64MiB,
+          declaredMimeType: 'application/pdf',
+          actor: 'owner',
+        }),
+      'ERR_MEDIA_TOO_LARGE',
+    );
+  });
+
+  it('decodes and validates base64 media payloads strictly', () => {
+    const pdfBytes = validFixtures['application/pdf'];
+    if (pdfBytes === undefined) {
+      throw new Error('Missing pdf fixture');
+    }
+    const decoded = decodeAndValidateBase64Media({
+      contentBase64: Buffer.from(pdfBytes).toString('base64'),
+      declaredMimeType: 'application/pdf',
+      actor: 'agent',
+    });
+    expect(decoded.mimeType).toBe('application/pdf');
+    expect(decoded.bytes.byteLength).toBe(pdfBytes.byteLength);
+
+    expectGatewayError(
+      () =>
+        decodeAndValidateBase64Media({
+          contentBase64: '!!!not-valid-base64!!!',
+          declaredMimeType: 'application/pdf',
+          actor: 'agent',
+        }),
+      'ERR_MEDIA_INVALID',
+    );
+  });
+});
