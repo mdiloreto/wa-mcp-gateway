@@ -68,7 +68,7 @@ Key invariants:
 ./deploy/sandbox/generate-slot-secrets.sh --slots 3
 ```
 
-This creates `deploy/sandbox/secrets/slot-1.secret` .. `slot-3.secret` and `bootstrap.secret` with strict `0400` permissions inside a `0700` directory (already gitignored). Re-running the script without `--force` preserves existing secrets.
+This creates `deploy/sandbox/secrets/slot-1.secret` .. `slot-3.secret` with strict `0400` permissions inside a `0700` directory (already gitignored). Re-running the script without `--force` preserves existing secrets. The broker generates `/run/wa-gateway/bootstrap-secret` on first startup.
 
 ### Step 2: Build and Start the Stack (Profile `slot-1`)
 

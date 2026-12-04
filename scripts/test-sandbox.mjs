@@ -578,7 +578,7 @@ async function main() {
     await runStep('generate-slot-secrets.sh creates 0400 unique secrets without overwriting', () => {
       execCmd(SECRET_SCRIPT, ['--dir', secretsDir, '--slots', '3']);
       const seenValues = new Set();
-      for (const name of ['slot-1.secret', 'slot-2.secret', 'slot-3.secret', 'bootstrap.secret']) {
+      for (const name of ['slot-1.secret', 'slot-2.secret', 'slot-3.secret']) {
         const fullPath = path.join(secretsDir, name);
         const st = fs.statSync(fullPath);
         assert.equal(st.mode & 0o777, 0o400, `${name} must have mode 0400`);
@@ -587,6 +587,11 @@ async function main() {
         assert.ok(!seenValues.has(content), `${name} must be unique`);
         seenValues.add(content);
       }
+      assert.equal(
+        fs.existsSync(path.join(secretsDir, 'bootstrap.secret')),
+        false,
+        'generate-slot-secrets.sh must not create unused bootstrap.secret',
+      );
 
       const slot1Before = fs.readFileSync(path.join(secretsDir, 'slot-1.secret'), 'utf8');
       execCmd(SECRET_SCRIPT, ['--dir', secretsDir, '--slots', '3']);

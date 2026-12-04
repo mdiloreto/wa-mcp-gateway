@@ -370,6 +370,59 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
       }
     });
 
+    it('scope-filters tools/list to ONLY the 5 read tools for a read-only token and returns ERR_POLICY_DENIED for wa_send_text', async () => {
+      const client = await connectMcpClient(mcpUrl, TOKEN_READ_ONLY);
+      try {
+        const listed = await client.listTools();
+        const names = listed.tools.map((t) => t.name).sort();
+        expect(names).toEqual(
+          [
+            'wa_accounts_list',
+            'wa_aliases_list',
+            'wa_messages_list',
+            'wa_messages_wait',
+            'wa_outbox_status',
+          ].sort(),
+        );
+        expect(listed.tools).toHaveLength(5);
+
+        for (const forbidden of [
+          'wa_mandates_list',
+          'wa_send_text',
+          'wa_send_media',
+          'wa_menu_reply',
+          'wa_media_stage',
+          'wa_media_download',
+          'wa_outbox_cancel',
+        ]) {
+          expect(names).not.toContain(forbidden);
+        }
+
+        // Calling a valid canonical tool outside the token's scopes MUST fail closed with ERR_POLICY_DENIED
+        // without reaching the broker tool routes.
+        const deniedRes = await client.callTool({
+          name: 'wa_send_text',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            text: 'blocked by scope',
+            idempotencyKey: 'idem-ro-scope-1',
+          },
+        });
+        expect(parseToolErrorEnvelope(deniedRes as never).code).toBe('ERR_POLICY_DENIED');
+
+        // Calling an unknown tool name MUST still return ERR_VALIDATION.
+        const unknownRes = await client.callTool({
+          name: 'wa_nonexistent_tool',
+          arguments: {},
+        });
+        expect(parseToolErrorEnvelope(unknownRes as never).code).toBe('ERR_VALIDATION');
+        expect(fakeBroker.stats.toolApiCalls).toHaveLength(0);
+      } finally {
+        await client.close();
+      }
+    });
+
     it('rejects extra keys like rawJid, invalid timeoutSeconds > 45, missing idempotencyKey, and unknown tools with ERR_VALIDATION', async () => {
       const client = await connectMcpClient(mcpUrl, TOKEN_A);
       try {

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Generates cryptographically random 32-byte hex per-slot RPC secrets
-# (slot-1.secret .. slot-N.secret) and a one-time bootstrap.secret with strict
-# 0400 permissions. Never overwrites existing secret files unless --force is given.
+# (slot-1.secret .. slot-N.secret) with strict 0400 permissions.
+# Never overwrites existing secret files unless --force is given.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRETS_DIR="${WA_SECRETS_DIR:-${SCRIPT_DIR}/secrets}"
@@ -95,6 +95,5 @@ for (( i = 1; i <= SLOT_COUNT; i++ )); do
   write_secret_file "${SECRETS_DIR}/slot-${i}.secret"
 done
 
-write_secret_file "${SECRETS_DIR}/bootstrap.secret"
-
-echo "Secrets ready in ${SECRETS_DIR} (${SLOT_COUNT} slot secrets + bootstrap.secret, mode 0400)."
+echo "Secrets ready in ${SECRETS_DIR} (${SLOT_COUNT} slot secrets, mode 0400)."
+echo "Note: the broker generates /run/wa-gateway/bootstrap-secret on first start."

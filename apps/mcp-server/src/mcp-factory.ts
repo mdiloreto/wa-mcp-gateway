@@ -14,9 +14,11 @@ import {
   MCP_TOOL_NAMES,
   MCP_TOOL_OUTPUT_SCHEMAS,
   sanitizeUntrustedText,
+  TOKEN_SCOPE_TOOL_MAP,
   type AgentMessage,
   type McpToolName,
   type TokenIntrospectResponse,
+  type TokenScope,
   type UntrustedInboundFields,
   type UntrustedText,
 } from '@wa-mcp-gateway/core-contracts';
@@ -114,6 +116,19 @@ const MCP_TOOL_NAME_SET = new Set<string>(MCP_TOOL_NAMES);
 
 function isMcpToolName(name: string): name is McpToolName {
   return MCP_TOOL_NAME_SET.has(name);
+}
+
+function getAuthorizedTools(scopes: readonly TokenScope[]): ReadonlySet<McpToolName> {
+  const authorized = new Set<McpToolName>();
+  for (const scope of scopes) {
+    const tools = TOKEN_SCOPE_TOOL_MAP[scope] as readonly McpToolName[] | undefined;
+    if (tools !== undefined) {
+      for (const toolName of tools) {
+        authorized.add(toolName);
+      }
+    }
+  }
+  return authorized;
 }
 
 function formatToolError(error: GatewayError): CallToolResult {
@@ -376,10 +391,11 @@ async function executeCanonicalTool(
 /**
  * Instantiates a fresh, request-scoped `McpServer` bound strictly to one verified bearer token.
  *
- * Registers ONLY the exact 12 canonical `z.strictObject` tools from `@wa-mcp-gateway/core-contracts`
- * and overrides `tools/call` execution so strict validation failures and broker errors always return
- * canonical `ErrorEnvelope` JSON (`ERR_VALIDATION`, `ERR_MEDIA_TOO_LARGE`, `ERR_POLICY_DENIED`, etc.)
- * without silently stripping unknown properties such as `rawJid`.
+ * Registers ONLY the canonical `z.strictObject` tools authorized by `context.tokenInfo.scopes`
+ * (mapped via `TOKEN_SCOPE_TOOL_MAP` from `@wa-mcp-gateway/core-contracts`) and overrides
+ * `tools/call` execution so unauthorized canonical tools return `ERR_POLICY_DENIED`, unknown tools
+ * and strict validation failures return `ERR_VALIDATION`, and broker errors return canonical
+ * `ErrorEnvelope` JSON without silently stripping unknown properties such as `rawJid`.
  */
 export function createPerRequestMcpServer(context: RequestToolContext): McpServer {
   const mcpServer = new McpServer(
@@ -394,9 +410,14 @@ export function createPerRequestMcpServer(context: RequestToolContext): McpServe
     },
   );
 
-  // Register all 12 canonical tools with their exact pure z.strictObject schemas so `tools/list`
-  // exports JSON Schemas with `additionalProperties: false`.
+  const authorizedTools = getAuthorizedTools(context.tokenInfo.scopes);
+
+  // Register ONLY the canonical tools authorized by the introspected token's scopes so `tools/list`
+  // exports least-privilege JSON Schemas with `additionalProperties: false`.
   for (const toolName of MCP_TOOL_NAMES) {
+    if (!authorizedTools.has(toolName)) {
+      continue;
+    }
     const meta = TOOL_METADATA[toolName];
     mcpServer.registerTool(
       toolName,
@@ -414,12 +435,20 @@ export function createPerRequestMcpServer(context: RequestToolContext): McpServe
     );
   }
 
-  // Install canonical strict-validation CallTool handler.
+  // Install canonical fail-closed & strict-validation CallTool handler.
   mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const toolName = request.params.name;
     if (!isMcpToolName(toolName)) {
       return formatToolError(
         new GatewayError('ERR_VALIDATION', `Unknown tool: ${toolName}`, { tool: toolName }),
+      );
+    }
+
+    if (!authorizedTools.has(toolName)) {
+      return formatToolError(
+        new GatewayError('ERR_POLICY_DENIED', `Token lacks scope for tool: ${toolName}`, {
+          tool: toolName,
+        }),
       );
     }
 
