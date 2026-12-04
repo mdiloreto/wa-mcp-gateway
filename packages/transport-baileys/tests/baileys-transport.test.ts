@@ -467,12 +467,15 @@ describe('BaileysAccountTransport', () => {
     const emitClose = async (code?: number): Promise<void> => {
       const active = sockets.at(-1);
       expect(active).toBeDefined();
+      const eventsBefore = events.length;
       active?.emit('connection.update', {
         connection: 'close',
         lastDisconnect: { error: makeBoomError(code) },
       });
-      // Allow async close handler to complete
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Wait deterministically for the async close handler (including fsync/quarantine) to emit
+      for (let i = 0; i < 100 && events.length === eventsBefore; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     };
 
     await transport.connect();
