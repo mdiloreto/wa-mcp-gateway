@@ -542,8 +542,8 @@ async function main() {
       assert.equal(slot1After, slot1Before, 'Re-running without --force must preserve existing secrets');
     });
 
-    // 5. Build all 4 Docker targets
-    await runStep('Build all 4 hardened multi-stage Docker targets', () => {
+    // 5. Build all 4 Docker targets and verify zero native thumbnail addons (sharp/jimp) in transport-worker
+    await runStep('Build all 4 hardened multi-stage Docker targets & verify zero sharp/jimp in transport-worker', () => {
       for (const target of ['broker', 'transport-worker', 'egress-proxy', 'mcp-server']) {
         execCmd(
           'docker',
@@ -551,6 +551,24 @@ async function main() {
           { timeoutMs: 300_000 },
         );
       }
+
+      const addonCheck = execCmd(
+        'docker',
+        [
+          'run',
+          '--rm',
+          'wa-mcp-gateway/transport-worker:local',
+          'node',
+          '-e',
+          "const fs=require('node:fs');if(fs.existsSync('/app/node_modules/sharp')||fs.existsSync('/app/node_modules/jimp')){process.exit(1)}process.exit(0);",
+        ],
+        { timeoutMs: 30_000 },
+      );
+      assert.equal(
+        addonCheck.status,
+        0,
+        'wa-mcp-gateway/transport-worker:local MUST NOT contain /app/node_modules/sharp or /app/node_modules/jimp',
+      );
     });
 
     // 6. Launch isolated Compose stack
@@ -665,6 +683,7 @@ async function main() {
 
       assert.ok(netNames.length >= 4, `Expected at least 4 project networks, found ${netNames.length}`);
 
+      let checkedBrokerMcp = false;
       let checkedEgressWan = false;
       let checkedMcpIngress = false;
 
@@ -694,10 +713,14 @@ async function main() {
           assert.equal(containerKeys.length, 1, 'mcp-ingress must contain ONLY mcp-server');
           assert.equal(containerKeys[0], containerIds.mcpServer);
         } else {
+          if (shortName === 'broker-mcp') {
+            checkedBrokerMcp = true;
+          }
           assert.equal(netInfo.Internal, true, `Network '${shortName}' MUST have Internal: true`);
         }
       }
 
+      assert.ok(checkedBrokerMcp, 'broker-mcp network was not found');
       assert.ok(checkedEgressWan, 'egress-wan network was not found');
       assert.ok(checkedMcpIngress, 'mcp-ingress network was not found');
 

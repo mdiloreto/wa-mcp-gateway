@@ -18,7 +18,7 @@ WORKDIR /app
 # ---------------------------------------------------------------------------
 FROM base AS manifests
 
-COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
+COPY .npmrc package.json package-lock.json tsconfig.base.json tsconfig.json ./
 COPY packages/core-contracts/package.json packages/core-contracts/tsconfig.json ./packages/core-contracts/
 COPY packages/durable-store/package.json packages/durable-store/tsconfig.json ./packages/durable-store/
 COPY packages/policy-guard/package.json packages/policy-guard/tsconfig.json ./packages/policy-guard/

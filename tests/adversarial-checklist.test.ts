@@ -1009,48 +1009,62 @@ describe('Section 8.4 — Full End-to-End Stack & Enumerated Adversarial Securit
     if (slot2Endpoint === null) {
       throw new Error('Expected slot-2 endpoint');
     }
-    const spoofRejected = await new Promise<boolean>((resolve) => {
-      const sock = net.connect(slot2Endpoint.port, '127.0.0.1');
-      const decoder = new RpcFrameDecoder();
-      let done = false;
-      const finish = (val: boolean): void => {
-        if (!done) {
-          done = true;
-          sock.destroy();
-          resolve(val);
-        }
-      };
-      sock.setTimeout(3_000, () => {
-        finish(true);
-      });
-      sock.on('data', (chunk: Buffer) => {
-        for (const frame of decoder.push(chunk)) {
-          if (frame.kind !== 'control') continue;
-          const payload = frame.payload as { type?: string };
-          if (payload.type === 'handshake_challenge') {
-            const ch = RpcHandshakeChallengeSchema.parse(payload);
-            const hmac = computeHandshakeHmac(SLOT_1_SECRET, 'slot-1', ch.nonce);
-            sock.write(
-              encodeControlFrame({
-                type: 'handshake_response',
-                slotId: 'slot-1', // Spoofing slot-1 on slot-2's listener!
-                hmacHex: hmac,
-              }),
-            );
-          } else if (payload.type === 'handshake_result') {
-            const res = RpcHandshakeResultSchema.parse(payload);
-            finish(!res.ok);
+    const spoofResult = await new Promise<{ readonly ok: boolean; readonly errorCode?: string }>(
+      (resolve, reject) => {
+        const sock = net.connect(slot2Endpoint.port, '127.0.0.1');
+        const decoder = new RpcFrameDecoder();
+        let settled = false;
+        const finishOk = (value: { readonly ok: boolean; readonly errorCode?: string }): void => {
+          if (!settled) {
+            settled = true;
+            sock.destroy();
+            resolve(value);
           }
-        }
-      });
-      sock.on('close', () => {
-        finish(true);
-      });
-      sock.on('error', () => {
-        finish(true);
-      });
-    });
-    expect(spoofRejected).toBe(true);
+        };
+        const finishErr = (err: Error): void => {
+          if (!settled) {
+            settled = true;
+            sock.destroy();
+            reject(err);
+          }
+        };
+        sock.setTimeout(3_000, () => {
+          finishErr(new Error('Timed out waiting for broker auth.result rejection'));
+        });
+        sock.on('data', (chunk: Buffer) => {
+          for (const frame of decoder.push(chunk)) {
+            if (frame.kind !== 'control') continue;
+            const payload = frame.payload as { type?: string };
+            if (payload.type === 'auth.challenge') {
+              const ch = RpcHandshakeChallengeSchema.parse(payload);
+              const hmac = computeHandshakeHmac(SLOT_1_SECRET, 'slot-1', ch.nonce);
+              sock.write(
+                encodeControlFrame({
+                  type: 'auth.response',
+                  slotId: 'slot-1', // Spoofing slot-1 on slot-2's listener!
+                  nonce: ch.nonce,
+                  hmacHex: hmac,
+                }),
+              );
+            } else if (payload.type === 'auth.result') {
+              const res = RpcHandshakeResultSchema.parse(payload);
+              finishOk({
+                ok: res.ok,
+                ...(res.errorCode !== undefined ? { errorCode: res.errorCode } : {}),
+              });
+            }
+          }
+        });
+        sock.on('close', () => {
+          finishErr(new Error('Socket closed before receiving explicit auth.result frame'));
+        });
+        sock.on('error', (err: Error) => {
+          finishErr(err);
+        });
+      },
+    );
+    expect(spoofResult.ok).toBe(false);
+    expect(spoofResult.errorCode).toBe('ERR_UNAUTHORIZED');
 
     // 10b. Place auth artifacts in authDir2, unlink acct_beta, and verify wipeAuth clears auth-slot-2 & frees slot-2
     writeFileSync(path.join(authDir2, CREDS_FILENAME), JSON.stringify({ me: { id: 'test' } }));

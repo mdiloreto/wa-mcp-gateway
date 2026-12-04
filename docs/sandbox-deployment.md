@@ -46,9 +46,9 @@ All four runtime images are built from a single multi-stage [`Dockerfile`](../Do
 
 | Service | Target | Networks | Volumes / Mounts | Hardening Flags |
 | --- | --- | --- | --- | --- |
-| `broker` | `broker` | `internal` (`internal: true`), `rpc-slot-1..3` (`internal: true`) | `broker-data`, `broker-blobs`, `backups`, `/run/wa-gateway` bind, `0400` slot secrets | `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, `init`, `pids_limit`, `mem_limit`, `cpus` |
+| `broker` | `broker` | `broker-mcp` (`internal: true`), `rpc-slot-1..3` (`internal: true`) | `broker-data`, `broker-blobs`, `backups`, `/run/wa-gateway` bind, `0400` slot secrets | `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, `init`, `pids_limit`, `mem_limit`, `cpus` |
 | `egress-proxy` | `egress-proxy` | **`egress-wan`** *(sole member)*, `egress-slot-1..3` (`internal: true`) | None | Same |
-| `mcp-server` | `mcp-server` | `internal` (`internal: true`), `mcp-ingress` (`enable_ip_masquerade: false`, `127.0.0.1:8788:8788`) | None | Same |
+| `mcp-server` | `mcp-server` | `broker-mcp` (`internal: true`), `mcp-ingress` (`enable_ip_masquerade: false`, `127.0.0.1:8788:8788`) | None | Same |
 | `transport-slot-k` | `transport-worker` | `rpc-slot-k` (`internal: true`), `egress-slot-k` (`internal: true`) | `auth-slot-k`, `tmpfs /tmp` (`192m,noexec,nosuid,nodev`), `0400` `slot_k_secret` | Same |
 
 Key invariants:

@@ -27,7 +27,7 @@ A security-hardened, local-first **WhatsApp MCP Gateway** that lets AI agents (C
              │                                │ (stateless HTTP, zero creds, │
              │                                │  Origin/Host 403, 6 MiB cap) │
              │                                └──────────────┬───────────────┘
-             ▼                                               │ internal (internal: true)
+             ▼                                               │ broker-mcp (internal: true)
   ┌──────────────────────────────────────────────────────────▼───────────────┐
   │ broker (sole SQLite WAL/FULL + policy-guard owner, zero WAN egress)      │
   │   Volumes: broker-data | broker-blobs | backups                          │

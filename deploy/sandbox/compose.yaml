@@ -77,7 +77,7 @@ services:
       - backups:/var/lib/wa-gateway/backups
       - "${WA_OWNER_SOCK_DIR:-/run/wa-gateway}:/run/wa-gateway"
     networks:
-      - internal
+      - broker-mcp
       - rpc-slot-1
       - rpc-slot-2
       - rpc-slot-3
@@ -154,7 +154,7 @@ services:
       broker:
         condition: service_healthy
     networks:
-      - internal
+      - broker-mcp
       - mcp-ingress
     healthcheck:
       test:
@@ -249,7 +249,7 @@ volumes:
   auth-slot-3:
 
 networks:
-  internal:
+  broker-mcp:
     driver: bridge
     internal: true
     enable_ipv6: false
