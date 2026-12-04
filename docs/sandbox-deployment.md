@@ -219,7 +219,7 @@ docker run --rm \
 
 This workflow was verified on macOS with OrbStack and Docker 29.8.2. On macOS, Docker runs containers inside a Linux VM: the broker creates `owner.sock` on the bind-mounted socket directory and the file is visible on the host (`srw-------`), but a host `connect()` fails with `ECONNREFUSED`. Host-native `wa-owner` and its `doctor` therefore cannot reach the broker, while a sibling container that mounts the same directory can.
 
-macOS has no `/run`, so create a host socket directory and point Compose at it as your **owner OS user**:
+macOS has no `/run`, so after Step 1, from the repo root, create a host socket directory and point Compose at it as your **owner OS user**:
 
 ```bash
 install -d -m 0700 "$HOME/.local/state/wa-mcp-gateway/run"
@@ -230,7 +230,7 @@ WA_UID="$(id -u)" WA_GID="$(id -g)" \
   docker compose -f deploy/sandbox/compose.yaml --profile slot-1 up -d --build
 ```
 
-From the repo root, run owner commands in a short-lived container on that mount; `apps/owner-cli/dist` must exist on the host first (`npm ci` and `npm run build`):
+Still from the repo root, run owner commands in a short-lived container on that mount; `apps/owner-cli/dist` must exist on the host first (`npm ci` and `npm run build`):
 
 ```bash
 # Consume the one-time bootstrap secret for a passphrase factor
