@@ -1,9 +1,277 @@
+import { normalizeJid } from '@wa-mcp-gateway/core-contracts';
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
 export interface SqliteMigration {
   readonly version: number;
   readonly name: string;
   readonly upSql: string;
+  readonly upFn?: (db: DatabaseSync) => void;
+}
+
+const SEND_IDEMPOTENCY_TOOLS = new Set<string>([
+  'wa_send_text',
+  'wa_send_media',
+  'wa_menu_reply',
+]);
+
+function tryParseJsonRecord(json: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore malformed JSON payloads during legacy idempotency recovery.
+  }
+  return null;
+}
+
+function tryParseStringArray(json: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+    }
+  } catch {
+    // Ignore malformed JSON arrays.
+  }
+  return [];
+}
+
+function migrateV2UpFn(db: DatabaseSync): void {
+  const nowIso = new Date().toISOString();
+
+  // 1. M3: Backfill alias_jid_index using TS normalizeJid (rolling back on duplicate normalized JID).
+  const aliasRows = db
+    .prepare(
+      'SELECT alias_id, account_id, alias_name, jid, alt_jids_json FROM aliases ORDER BY alias_id ASC',
+    )
+    .all() as {
+    alias_id: string;
+    account_id: string;
+    alias_name: string;
+    jid: string;
+    alt_jids_json: string;
+  }[];
+
+  const seenJids = new Map<string, { readonly aliasId: string; readonly aliasName: string }>();
+  const updateAliasJid = db.prepare('UPDATE aliases SET jid = ? WHERE alias_id = ?');
+  const insertAliasJidIndex = db.prepare(
+    'INSERT INTO alias_jid_index (account_id, jid, alias_id) VALUES (?, ?, ?)',
+  );
+
+  for (const row of aliasRows) {
+    const normalizedPrimary = normalizeJid(row.jid);
+    if (normalizedPrimary !== row.jid) {
+      updateAliasJid.run(normalizedPrimary, row.alias_id);
+    }
+
+    const rawAlts = tryParseStringArray(row.alt_jids_json);
+    const allNormalized: string[] = [normalizedPrimary];
+    const perAliasSeen = new Set<string>([normalizedPrimary]);
+    for (const rawAlt of rawAlts) {
+      const normalizedAlt = normalizeJid(rawAlt);
+      if (!perAliasSeen.has(normalizedAlt)) {
+        perAliasSeen.add(normalizedAlt);
+        allNormalized.push(normalizedAlt);
+      }
+    }
+
+    for (const normJid of allNormalized) {
+      const key = `${row.account_id}\0${normJid}`;
+      const existing = seenJids.get(key);
+      if (existing !== undefined) {
+        throw new Error(
+          `Migration v2 failed: normalized JID collision for account '${row.account_id}' on '${normJid}' between alias '${existing.aliasId}' (${existing.aliasName}) and alias '${row.alias_id}' (${row.alias_name})`,
+        );
+      }
+      seenJids.set(key, { aliasId: row.alias_id, aliasName: row.alias_name });
+      insertAliasJidIndex.run(row.account_id, normJid, row.alias_id);
+    }
+  }
+
+  // 2. M2: Backfill min_retained_seq = last_seq + 1 for pre-existing pruned accounts.
+  const counterRows = db
+    .prepare('SELECT account_id, last_seq FROM account_message_counters')
+    .all() as { account_id: string; last_seq: number }[];
+  const countAccountMessages = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM messages WHERE account_id = ?',
+  );
+  const updateMinRetained = db.prepare(
+    'UPDATE account_message_counters SET min_retained_seq = ? WHERE account_id = ?',
+  );
+
+  for (const counter of counterRows) {
+    const countRow = countAccountMessages.get(counter.account_id) as { cnt: number } | undefined;
+    const retainedCount = countRow?.cnt ?? 0;
+    if (counter.last_seq > retainedCount) {
+      updateMinRetained.run(counter.last_seq + 1, counter.account_id);
+    }
+  }
+
+  // 3. M10: Backfill messages.origin = 'gateway' for previously gateway-sent echoes
+  //    (both same-account outbound echoes and cross-account observed echoes).
+  db.exec(`
+    UPDATE messages
+    SET origin = 'gateway'
+    WHERE EXISTS (
+      SELECT 1 FROM outbox o
+      WHERE o.message_id = messages.message_id
+        AND o.message_id IS NOT NULL
+        AND o.status IN ('claimed','dispatched','server_ack','delivered','read','uncertain')
+        AND (o.account_id != messages.account_id OR messages.direction = 'outbound')
+    );
+  `);
+
+  // 4. C1/C2: Rebuild idempotency_records with principal-scoped composite PK and audit dropped unrecoverable rows.
+  db.exec(`
+    CREATE TABLE idempotency_records_v2 (
+      principal_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      alias_id TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      token_id TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      outbox_id TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (principal_id, account_id, alias_id, tool_name, idempotency_key)
+    );
+  `);
+
+  const activeIdemRows = db
+    .prepare(
+      `SELECT token_id, tool_name, idempotency_key, payload_hash, response_json, outbox_id, created_at, expires_at
+       FROM idempotency_records
+       WHERE expires_at > ?
+       ORDER BY created_at ASC, token_id ASC, tool_name ASC, idempotency_key ASC`,
+    )
+    .all(nowIso) as {
+    token_id: string;
+    tool_name: string;
+    idempotency_key: string;
+    payload_hash: string;
+    response_json: string;
+    outbox_id: string | null;
+    created_at: string;
+    expires_at: string;
+  }[];
+
+  const selectToken = db.prepare(
+    'SELECT id, principal_id, account_ids_json FROM tokens WHERE id = ?',
+  );
+  const selectOutbox = db.prepare('SELECT account_id, alias_id FROM outbox WHERE id = ?');
+  const selectMediaRefAccount = db.prepare('SELECT account_id FROM media_refs WHERE media_ref = ?');
+  const insertIdemV2 = db.prepare(
+    `INSERT OR IGNORE INTO idempotency_records_v2 (
+      principal_id, account_id, alias_id, tool_name, idempotency_key,
+      token_id, payload_hash, response_json, outbox_id, created_at, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  let droppedUnrecoverableCount = 0;
+  let collidedCount = 0;
+
+  for (const row of activeIdemRows) {
+    const tokenRow = selectToken.get(row.token_id) as
+      | { id: string; principal_id: string | null; account_ids_json: string }
+      | undefined;
+    const principalId = tokenRow?.principal_id ?? tokenRow?.id ?? row.token_id;
+    const isSendTool = SEND_IDEMPOTENCY_TOOLS.has(row.tool_name);
+
+    let accountId: string | null = null;
+    let aliasId: string | null = null;
+
+    if (row.outbox_id !== null) {
+      const outboxRow = selectOutbox.get(row.outbox_id) as
+        | { account_id: string; alias_id: string }
+        | undefined;
+      if (outboxRow !== undefined) {
+        accountId = outboxRow.account_id;
+        aliasId = isSendTool ? outboxRow.alias_id : '';
+      }
+    }
+
+    if (accountId === null && !isSendTool) {
+      const parsedResp = tryParseJsonRecord(row.response_json);
+      if (
+        parsedResp !== null &&
+        typeof parsedResp.accountId === 'string' &&
+        parsedResp.accountId.length > 0
+      ) {
+        accountId = parsedResp.accountId;
+      } else if (
+        parsedResp !== null &&
+        typeof parsedResp.mediaRef === 'string' &&
+        parsedResp.mediaRef.length > 0
+      ) {
+        const mediaRefRow = selectMediaRefAccount.get(parsedResp.mediaRef) as
+          | { account_id: string }
+          | undefined;
+        if (mediaRefRow !== undefined) {
+          accountId = mediaRefRow.account_id;
+        }
+      }
+
+      if (accountId === null && tokenRow !== undefined) {
+        const tokenAccountIds = tryParseStringArray(tokenRow.account_ids_json);
+        if (tokenAccountIds.length === 1 && tokenAccountIds[0] !== undefined) {
+          accountId = tokenAccountIds[0];
+        }
+      }
+
+      if (accountId !== null) {
+        aliasId = '';
+      }
+    }
+
+    if (accountId === null || aliasId === null) {
+      droppedUnrecoverableCount += 1;
+      continue;
+    }
+
+    const res = insertIdemV2.run(
+      principalId,
+      accountId,
+      aliasId,
+      row.tool_name,
+      row.idempotency_key,
+      row.token_id,
+      row.payload_hash,
+      row.response_json,
+      row.outbox_id,
+      row.created_at,
+      row.expires_at,
+    );
+    if (Number(res.changes) === 0) {
+      collidedCount += 1;
+    }
+  }
+
+  db.exec(`
+    DROP TABLE idempotency_records;
+    ALTER TABLE idempotency_records_v2 RENAME TO idempotency_records;
+    CREATE INDEX idx_idempotency_expires ON idempotency_records (expires_at);
+  `);
+
+  if (droppedUnrecoverableCount > 0) {
+    db.prepare(
+      `INSERT INTO audit_events (
+        event_id, timestamp, severity, event_type, actor_type, actor_id,
+        account_id, alias_id, outbox_id, mandate_id, rule_id, payload_hash, metadata_json
+      ) VALUES (?, ?, 'warn', 'migration_v2_idempotency_dropped', 'broker', 'migration_v2', NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+    ).run(
+      `aud_${randomUUID()}`,
+      nowIso,
+      JSON.stringify({
+        droppedCount: droppedUnrecoverableCount,
+        ...(collidedCount > 0 ? { collidedCount } : {}),
+      }),
+    );
+  }
 }
 
 export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
@@ -266,6 +534,50 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       CREATE INDEX idx_idempotency_expires ON idempotency_records (expires_at);
     `,
   },
+  {
+    version: 2,
+    name: 'v2_agent_mesh_readiness',
+    upSql: `
+      ALTER TABLE tokens ADD COLUMN read_alias_ids_json TEXT NULL;
+      ALTER TABLE tokens ADD COLUMN identity_alias_ids_json TEXT NULL;
+      ALTER TABLE tokens ADD COLUMN principal_id TEXT NULL;
+      UPDATE tokens SET principal_id = id WHERE principal_id IS NULL;
+
+      ALTER TABLE aliases ADD COLUMN alt_jids_json TEXT NOT NULL DEFAULT '[]';
+      CREATE TABLE alias_jid_index (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        jid TEXT NOT NULL,
+        alias_id TEXT NOT NULL REFERENCES aliases(alias_id) ON DELETE CASCADE,
+        PRIMARY KEY (account_id, jid)
+      );
+      CREATE INDEX idx_alias_jid_index_alias ON alias_jid_index (alias_id);
+
+      ALTER TABLE messages ADD COLUMN participant_alias_id TEXT NULL;
+      ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'device' CHECK (origin IN ('device', 'gateway'));
+      ALTER TABLE messages ADD COLUMN quoted_message_id TEXT NULL;
+
+      ALTER TABLE account_message_counters ADD COLUMN min_retained_seq INTEGER NOT NULL DEFAULT 1 CHECK (min_retained_seq >= 1);
+
+      CREATE TABLE alias_prune_watermarks (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        alias_id TEXT NOT NULL,
+        max_pruned_seq INTEGER NOT NULL CHECK (max_pruned_seq >= 1),
+        PRIMARY KEY (account_id, alias_id)
+      );
+
+      ALTER TABLE outbox ADD COLUMN claimed_at TEXT NULL;
+      UPDATE outbox
+        SET claimed_at = COALESCE(dispatched_at, updated_at, created_at)
+        WHERE status IN ('claimed','dispatched','server_ack','delivered','read','failed','uncertain')
+          AND claimed_at IS NULL;
+      DROP INDEX IF EXISTS idx_outbox_mandate;
+      CREATE INDEX idx_outbox_mandate_window ON outbox (mandate_id, COALESCE(claimed_at, created_at));
+
+      ALTER TABLE mandates ADD COLUMN rate_limit_count INTEGER NULL CHECK (rate_limit_count IS NULL OR (rate_limit_count >= 1 AND rate_limit_count <= 10000));
+      ALTER TABLE mandates ADD COLUMN rate_limit_period_seconds INTEGER NULL CHECK (rate_limit_period_seconds IS NULL OR (rate_limit_period_seconds >= 60 AND rate_limit_period_seconds <= 7776000));
+    `,
+    upFn: migrateV2UpFn,
+  },
 ]);
 
 export function applyMigrations(
@@ -296,6 +608,9 @@ export function applyMigrations(
     db.exec('BEGIN IMMEDIATE');
     try {
       db.exec(migration.upSql);
+      if (migration.upFn !== undefined) {
+        migration.upFn(db);
+      }
       db.prepare(
         'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
       ).run(migration.version, migration.name, new Date().toISOString());

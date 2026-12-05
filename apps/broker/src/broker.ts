@@ -202,6 +202,7 @@ export class BrokerDaemon {
       clearInterval(this.gcTimer);
       this.gcTimer = null;
     }
+    this.core.stop();
 
     await this.ownerSocket.stop();
     await this.agentHttp.stop();

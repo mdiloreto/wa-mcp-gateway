@@ -26,10 +26,11 @@ Connecting an AI agent directly to WhatsApp creates a classic **lethal trifecta*
 
 - **Multi-Account Isolation**: Each WhatsApp account binds to a pre-provisioned Compose slot (`transport-slot-1..N`) with its own `auth-slot-k` volume, `rpc-slot-k` and `egress-slot-k` internal networks, and `0400` HMAC-SHA256 RPC secret. Unlinking waits for transport-acknowledged `wipeAuth` before freeing a slot. No container ever mounts `/var/run/docker.sock`.
 - **Security & Prompt-Injection Defense**:
-  - **Zero super-credentials**: `mcp-server` holds no broker service secret and forwards the caller's 256-bit capability token on every JSON-RPC request (including `initialize` and `tools/list`). Out-of-scope accounts return oracle-free `ERR_NOT_FOUND`.
-  - **Fail-closed policies & lethal-trifecta taint**: Accounts start `read-only`. Outbound sends require `mandate-scoped` (bound to `mandate.tokenIds[]`) and/or `group-allowlist`. Read-capable tokens start durably tainted (`tainted: true`); group, media, and tainted sends default to `pending_approval`.
-  - **Untrusted inbound framing & self-chat drop**: All 11 inbound text/metadata fields are wrapped with `untrusted: true` and stripped of bidi controls, zero-width characters, and Unicode Tags. Self-chat events across PN, LID, and `:N` device suffixes are dropped before SQLite, audit logs, and Agent APIs.
+  - **Zero super-credentials**: `mcp-server` holds no broker service secret and forwards the caller's 256-bit capability token on every JSON-RPC request (including `initialize` and `tools/list`). Out-of-scope accounts return oracle-free `ERR_NOT_FOUND`, and out-of-scope aliases, media, or cross-principal outbox queries return oracle-free `ERR_FORBIDDEN`.
+  - **Fail-closed policies, alias-scoped tokens & lethal-trifecta taint**: Accounts start `read-only`. Outbound sends require `mandate-scoped` (bound to `mandate.tokenIds[]`, with optional rolling rate limits and a 90-day create/renew expiry cap) and/or `group-allowlist`. Tokens can be pinned to `--read-aliases` (fail-closed per-alias reads) and `--identity-aliases` (group `participantAliasId` visibility without DM read), and rotated via `--replaces <tokenId>` preserving `principalId` idempotency lineage. Read-capable tokens start durably tainted (`tainted: true`); group, media, and tainted sends default to `pending_approval`.
+  - **Untrusted inbound framing, LID/PN unification & self-chat drop**: All 11 inbound text/metadata fields are wrapped with `untrusted: true` and stripped of bidi controls, zero-width characters, and Unicode Tags. DM aliases support `--alt-jid` LID/PN unification, group messages expose scoped `participantAliasId`, anti-forgery `origin` (`"device" | "gateway"`), and same-chat `quotedMessageId`, and self-chat events across PN, LID, `remoteJidAlt`, and `:N` device suffixes are dropped before SQLite, audit logs, and Agent APIs.
   - **Operation-bound owner step-up & outbound hygiene**: All 14 sensitive owner mutations bind to `sha256(op + RFC 8785 canonical params)` (5-minute TTL, 5-attempt lockout) using TOTP, passphrase, or WhatsApp self-chat OOB codes. Outbound text runs through a secret/PII tripwire (`ERR_SECRET_TRIPWIRE`), media uploads enforce magic-byte allowlists + JPEG/WebP EXIF/GPS stripping, and `audit_events` is append-only via SQLite `RAISE(ABORT)` triggers.
+- **Agent-Mesh Ready (V1.1, Pull-Only & Domain-Agnostic)**: Keeps the exact **12-tool** pull-only MCP surface (zero webhooks, push callbacks, routing tables, or domain schemas in the gateway) while adding `readAliasIds`/`identityAliasIds` token scoping, `principalId` rotation-safe idempotency, DM `--alt-jid` LID/PN unification, `participantAliasId`, anti-forgery `origin`, same-chat `quotedMessageId`, multi-alias `aliasIds` wait/list filtering, per-alias `cursorExpired` gap signals, rolling-rate mandates + lifecycle signals, canonical send `messageId`, and `gatewayCapabilities` advertisement on `wa_accounts_list`.
 - **Crash-Safe *At-Most-Once* Delivery**: Random 128-bit `messageId` persisted under SQLite `journal_mode=WAL` + `synchronous=FULL` (with `/proc/self/mountinfo` WAL-safety guard), `fsync`'d `seenOutboxIds` deduplication on `auth-slot-k`, startup `queryOutboxSeen`/`tombstoneOutbox` recovery, approve/claim policy re-evaluation with atomic budget refunds, and monotonic server-evidence receipt reconciliation (`server_ack < delivered < read`).
 - **Universal MCP Surface**: Stateless per-request **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) guarded by pre-SDK `Origin`/`Host` `403` middleware and a `6 MiB` raw body parser (for `4 MiB` decoded media), plus a thin `stdio` bridge (`wa-mcp-stdio`) for subprocess-only MCP clients.
 - **Pluggable `AccountTransport`**: V1 isolates `baileys@7.0.1` strictly inside `packages/transport-baileys` and `apps/transport-worker`. Alternative transports (`whatsmeow`, WAHA, official Meta Cloud API) plug into the `AccountTransport` contract without modifying `broker`, `policy-guard`, `durable-store`, or `mcp-server`.
@@ -85,17 +86,17 @@ Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`
 
 | Tool | Required `TokenScope` | Key Parameters | Purpose & Guardrails |
 | --- | --- | --- | --- |
-| `wa_accounts_list` | `read` | *(none)* | Lists accounts authorized for the caller token (opaque IDs and policy summaries only). |
-| `wa_aliases_list` | `read` | `accountId` | Lists registered DM and group aliases for an account. Never exposes raw JIDs. |
-| `wa_messages_list` | `read` | `accountId`, `aliasId?`, `cursor?`, `limit?` | Lists up to `100` recent messages wrapped in Unicode-sanitized `untrusted: true` envelopes. |
-| `wa_messages_wait` | `read` | `accountId`, `aliasId?`, `cursor?`, `timeoutSeconds?`, `limit?` | Long-polls for new messages after a monotonic cursor (`<= 45s`, `<= 100` messages). Empty timeouts add no new taint; client aborts release waiters immediately. |
-| `wa_outbox_status` | `read` | `accountId`, `outboxId` | Inspects the 11-state delivery lifecycle (`pending_approval` through `read` / `failed` / `cancelled`). |
-| `wa_mandates_list` | `mandates:read` | `accountId` | Lists active token-bound mandates, permitted actions, remaining budgets, and approval modes. |
-| `wa_send_text` | `send:text` | `accountId`, `aliasId`, `text`, `idempotencyKey`, `quotedMessageId?`, `mandateId?` | Submits an idempotent text message (`<= 4096` chars) through policy, secret tripwire, and durable outbox. |
-| `wa_send_media` | `send:media` | `accountId`, `aliasId`, `mediaRef`, `idempotencyKey`, `caption?`, `mandateId?` | Submits an idempotent media message referencing a caller-owned `mediaRef`. Defaults to `pending_approval`. |
-| `wa_menu_reply` | `send:menu` | `accountId`, `aliasId`, `targetMessageId`, `selectedOptionId`, `idempotencyKey`, `selectedText?`, `mandateId?` | Best-effort reply to an interactive menu message (`ERR_UNSUPPORTED_OPERATION` fallback if unsupported). |
+| `wa_accounts_list` | `read` | *(none)* | Lists accounts authorized for the caller token plus V1.1 `gatewayCapabilities`, `readAliasIds`, and `identityAliasIds`. |
+| `wa_aliases_list` | `read` | `accountId` | Lists registered DM and group aliases authorized by the caller's `readAliasIds` scope. Never exposes raw JIDs. |
+| `wa_messages_list` | `read` | `accountId`, `aliasId?` \| `aliasIds?`, `cursor?`, `limit?` | Lists up to `100` recent messages wrapped in Unicode-sanitized `untrusted: true` envelopes with `origin`, scoped `participantAliasId`, same-chat `quotedMessageId`, and per-alias `cursorExpired`. |
+| `wa_messages_wait` | `read` | `accountId`, `aliasId?` \| `aliasIds?`, `cursor?`, `timeoutSeconds?`, `limit?` | Long-polls for new messages after a monotonic cursor (`<= 45s`, `<= 100` messages) with server-side alias filtering and `cursorExpired` gap signaling. Empty timeouts add no new taint; client aborts release waiters immediately. |
+| `wa_outbox_status` | `read` | `accountId`, `outboxId` | Inspects the 11-state delivery lifecycle (`pending_approval` through `read` / `failed` / `cancelled`), scoped to caller principal or `readAliasIds` (oracle-free `ERR_FORBIDDEN`). |
+| `wa_mandates_list` | `mandates:read` | `accountId` | Lists active token-bound mandates, permitted actions, remaining budgets, rolling `rateLimit` / `rateUsedInWindow`, `expiringSoon`, `lowBudget`, and approval modes. |
+| `wa_send_text` | `send:text` | `accountId`, `aliasId`, `text`, `idempotencyKey`, `quotedMessageId?`, `mandateId?` | Submits an idempotent text message (`<= 4096` chars) through policy, rolling rate limit, secret tripwire, and durable outbox; returns canonical `messageId` once claimed/dispatched. |
+| `wa_send_media` | `send:media` | `accountId`, `aliasId`, `mediaRef`, `idempotencyKey`, `caption?`, `mandateId?` | Submits an idempotent media message referencing a caller-owned `mediaRef` (returns canonical `messageId` once claimed/dispatched). Defaults to `pending_approval`. |
+| `wa_menu_reply` | `send:menu` | `accountId`, `aliasId`, `targetMessageId`, `selectedOptionId`, `idempotencyKey`, `selectedText?`, `mandateId?` | Best-effort reply to an interactive menu message (`ERR_UNSUPPORTED_OPERATION` fallback if unsupported; returns canonical `messageId` once claimed/dispatched). |
 | `wa_media_stage` | `media:stage` | `accountId`, `mimeType`, `fileName`, `contentBase64` | Stages outbound media (`<= 4 MiB` decoded, safe MIME + magic-byte check, JPEG/WebP EXIF strip) into an opaque content-addressed `mediaRef`. |
-| `wa_media_download` | `media:download` | `accountId`, `messageId` | Downloads policy-authorized inbound media (`<= 4 MiB` decoded, magic-byte verified). Durably taints the caller token. |
+| `wa_media_download` | `media:download` | `accountId`, `messageId` | Downloads policy- and `readAliasIds`-authorized inbound media (`<= 4 MiB` decoded, magic-byte verified, oracle-free `ERR_FORBIDDEN`). Durably taints the caller token. |
 | `wa_outbox_cancel` | `outbox:cancel` | `accountId`, `outboxId` | Atomically cancels an outbox item if it is still `pending_approval` or `queued` (refunding mandate budget). |
 
 ---
@@ -171,16 +172,18 @@ wa-owner policy set \
   --account work --profiles mandate-scoped --approval-default required \
   --stepup-code <6-digit-totp> --json
 
-# 6. Issue a least-privilege capability token (token plaintext is printed once)
+# 6. Issue a least-privilege, alias-scoped capability token (token plaintext is printed once)
 wa-owner token issue \
   --name claude-agent --account work \
   --scope read,mandates:read,send:text,send:media,media:stage \
+  --read-aliases <aliasId> \
   --stepup-code <6-digit-totp> --json
 
-# 7. Create a token-bound, budgeted mandate for that token and alias
+# 7. Create a token-bound, budgeted, rolling-rate-limited mandate (max 90-day expiry)
 wa-owner mandate create \
   --account work --tokens <tokenId> --aliases <aliasId> \
   --actions send:text,send:media --budget 10 \
+  --rate-count 5 --rate-period-seconds 3600 \
   --expires 2026-12-31T00:00:00Z --approval-mode required \
   --stepup-code <6-digit-totp> --json
 ```
@@ -264,14 +267,14 @@ bearer_token_env_var = "WA_MCP_TOKEN"
 | [`docs/security-model.md`](docs/security-model.md) | Threat model, trust planes, fail-closed policy profiles, lethal-trifecta taint, self-chat drop, secret tripwire & honest PDF/DLP limitations, shared-OS-user `stdio` caveats |
 | [`docs/owner-cli.md`](docs/owner-cli.md) | Full `wa-owner` CLI reference (`init`, `stepup`, `account`, `alias`, `policy`, `mandate`, `token`, `outbox`, `media`, `audit`, `backup`, `doctor`) |
 | [`docs/mcp-clients.md`](docs/mcp-clients.md) | Copy-paste Streamable HTTP and `stdio` bridge configs for Claude Code, Codex CLI, OpenCode, and Hermes |
-| [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 27-code error registry, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
+| [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 28-code error registry, V1.1 agent-mesh contracts, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
 | [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, verified `sbx v0.47+` microVM end-to-end packaging, secret rotation, and `VACUUM INTO` backup/restore |
 
 ### Workspace Layout
 
 ```text
 packages/
-  core-contracts/      Pure Zod v4 schemas, 27 error codes, 11-state outbox FSM, RPC framing, AccountTransport
+  core-contracts/      Pure Zod v4 schemas, 28 error codes, 11-state outbox FSM, RPC framing, AccountTransport
   durable-store/       Single-writer node:sqlite WAL/FULL store, mount guard, EXIF stripper, WaitBus, blob GC
   policy-guard/        Pure fail-closed policy, taint, self-chat normalization, step-up/TOTP, secret tripwire
   transport-baileys/   Isolated Baileys v7 driver, dual proxy agents, SQLite exclusive lock, seenOutboxIds

@@ -212,6 +212,28 @@ export class AccountsRepository {
             : null
           : current.lidJid;
 
+      // Re-verify alias_jid_index whenever account self PN/LID identities are set/updated (M3).
+      const selfJidsToCheck = [nextPnJid, nextLidJid].filter(
+        (jid): jid is string => jid !== null && jid.length > 0,
+      );
+      if (selfJidsToCheck.length > 0) {
+        const placeholders = selfJidsToCheck.map(() => '?').join(', ');
+        const conflict = this.database.db
+          .prepare(
+            `SELECT alias_id, jid FROM alias_jid_index
+             WHERE account_id = ? AND jid IN (${placeholders})
+             LIMIT 1`,
+          )
+          .get(accountId, ...selfJidsToCheck) as { alias_id: string; jid: string } | undefined;
+        if (conflict !== undefined) {
+          throw new GatewayError(
+            'ERR_FORBIDDEN_SELF_CHAT',
+            `Account self JID '${conflict.jid}' conflicts with registered alias '${conflict.alias_id}'`,
+            { accountId, aliasId: conflict.alias_id, jid: conflict.jid },
+          );
+        }
+      }
+
       this.database.db
         .prepare(
           `UPDATE accounts SET

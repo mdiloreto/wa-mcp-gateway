@@ -1,8 +1,11 @@
 import {
   GatewayError,
+  MAX_MANDATE_TTL_DAYS,
   MandateActionSchema,
   MandateApprovalModeSchema,
+  MandateRateLimitSchema,
   type MandateAction,
+  type MandateRateLimit,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
@@ -11,6 +14,8 @@ import type {
   MandateRecord,
   RenewMandateInput,
 } from '../types.js';
+
+const MAX_MANDATE_TTL_MS = MAX_MANDATE_TTL_DAYS * 86_400_000;
 
 interface MandateRow {
   readonly id: string;
@@ -25,6 +30,8 @@ interface MandateRow {
   readonly expires_at: string;
   readonly revoked_at: string | null;
   readonly approval_mode: string;
+  readonly rate_limit_count: number | null;
+  readonly rate_limit_period_seconds: number | null;
   readonly created_at: string;
 }
 
@@ -40,6 +47,14 @@ function mapRowToMandate(row: MandateRow): MandateRecord {
   const actions: MandateAction[] = parseStringArray(row.actions_json).map((a) =>
     MandateActionSchema.parse(a),
   );
+  const rateLimit: MandateRateLimit | null =
+    row.rate_limit_count !== null && row.rate_limit_period_seconds !== null
+      ? {
+          count: row.rate_limit_count,
+          periodSeconds: row.rate_limit_period_seconds,
+        }
+      : null;
+
   return {
     id: row.id,
     version: row.version,
@@ -53,6 +68,7 @@ function mapRowToMandate(row: MandateRow): MandateRecord {
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
     approvalMode: MandateApprovalModeSchema.parse(row.approval_mode),
+    rateLimit,
     createdAt: row.created_at,
   };
 }
@@ -65,6 +81,45 @@ function assertNonEmptyUnique(values: readonly string[], field: string): string[
     });
   }
   return unique;
+}
+
+function assertValidMandateExpiry(expiresAt: string, nowIso: string): void {
+  const expiresMs = Date.parse(expiresAt);
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(expiresMs)) {
+    throw new GatewayError('ERR_VALIDATION', 'Mandate expiresAt must be a valid ISO-8601 timestamp', {
+      field: 'expiresAt',
+    });
+  }
+  if (!Number.isFinite(nowMs) || expiresMs <= nowMs) {
+    throw new GatewayError('ERR_VALIDATION', 'Mandate expiresAt must be in the future', {
+      field: 'expiresAt',
+    });
+  }
+  if (expiresMs - nowMs > MAX_MANDATE_TTL_MS) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Mandate expiresAt cannot exceed ${MAX_MANDATE_TTL_DAYS} days from creation or renewal`,
+      { field: 'expiresAt', maxDays: MAX_MANDATE_TTL_DAYS },
+    );
+  }
+}
+
+function normalizeRateLimit(
+  rateLimit: MandateRateLimit | null | undefined,
+): MandateRateLimit | null {
+  if (rateLimit === undefined || rateLimit === null) {
+    return null;
+  }
+  const parsed = MandateRateLimitSchema.safeParse(rateLimit);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Mandate rateLimit must specify integer count (1..10000) and periodSeconds (60..7776000)',
+      { field: 'rateLimit' },
+    );
+  }
+  return parsed.data;
 }
 
 export class MandatesRepository {
@@ -88,6 +143,8 @@ export class MandatesRepository {
         field: 'budgetTotal',
       });
     }
+    assertValidMandateExpiry(input.expiresAt, now);
+    const rateLimit = normalizeRateLimit(input.rateLimit);
     const approvalMode = MandateApprovalModeSchema.parse(input.approvalMode ?? 'required');
 
     return this.database.transaction(() => {
@@ -103,8 +160,9 @@ export class MandatesRepository {
           `INSERT INTO mandates (
             id, version, previous_mandate_id, account_id,
             token_ids_json, alias_ids_json, actions_json,
-            budget_total, budget_remaining, expires_at, revoked_at, approval_mode, created_at
-          ) VALUES (?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            budget_total, budget_remaining, expires_at, revoked_at, approval_mode,
+            rate_limit_count, rate_limit_period_seconds, created_at
+          ) VALUES (?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -116,6 +174,8 @@ export class MandatesRepository {
           input.budgetTotal,
           input.expiresAt,
           approvalMode,
+          rateLimit?.count ?? null,
+          rateLimit?.periodSeconds ?? null,
           now,
         );
 
@@ -130,10 +190,24 @@ export class MandatesRepository {
   /**
    * Renews a mandate by creating a new versioned row linked via `previous_mandate_id`.
    * Prior mandate rows are NEVER deleted, preserving complete version history.
+   * Enforces the 90-day expiry cap; preserves `prev.rateLimit` unless replaced or cleared via `clearRateLimit: true`.
    */
   public renew(input: RenewMandateInput): MandateRecord {
     const now = input.now ?? new Date().toISOString();
     const id = input.id ?? `mnd_${randomUUID()}`;
+
+    assertValidMandateExpiry(input.expiresAt, now);
+
+    if (input.clearRateLimit === true && input.rateLimit !== undefined) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot specify both rateLimit and clearRateLimit when renewing a mandate',
+        { fields: ['rateLimit', 'clearRateLimit'] },
+      );
+    }
+
+    const explicitRateLimit =
+      input.rateLimit !== undefined ? normalizeRateLimit(input.rateLimit) : undefined;
 
     return this.database.transaction(() => {
       const prev = this.getById(input.previousMandateId);
@@ -165,6 +239,12 @@ export class MandatesRepository {
       const approvalMode = MandateApprovalModeSchema.parse(
         input.approvalMode ?? prev.approvalMode,
       );
+      const nextRateLimit: MandateRateLimit | null =
+        input.clearRateLimit === true
+          ? null
+          : explicitRateLimit !== undefined
+            ? explicitRateLimit
+            : (prev.rateLimit ?? null);
 
       if (input.revokePrevious && prev.revokedAt === null) {
         this.database.db
@@ -177,8 +257,9 @@ export class MandatesRepository {
           `INSERT INTO mandates (
             id, version, previous_mandate_id, account_id,
             token_ids_json, alias_ids_json, actions_json,
-            budget_total, budget_remaining, expires_at, revoked_at, approval_mode, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            budget_total, budget_remaining, expires_at, revoked_at, approval_mode,
+            rate_limit_count, rate_limit_period_seconds, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -192,6 +273,8 @@ export class MandatesRepository {
           budgetTotal,
           input.expiresAt,
           approvalMode,
+          nextRateLimit?.count ?? null,
+          nextRateLimit?.periodSeconds ?? null,
           now,
         );
 
@@ -232,17 +315,41 @@ export class MandatesRepository {
 
   public listByAccount(
     accountId: string,
-    options?: { readonly includeInactive?: boolean; readonly now?: string },
+    options?: {
+      readonly includeInactive?: boolean;
+      readonly expiringWithinDays?: number;
+      readonly now?: string;
+    },
   ): MandateRecord[] {
     const rows = this.database.db
       .prepare('SELECT * FROM mandates WHERE account_id = ? ORDER BY created_at ASC, version ASC')
       .all(accountId) as unknown as MandateRow[];
-    const all = rows.map(mapRowToMandate);
-    if (options?.includeInactive ?? true) {
-      return all;
-    }
+    let result = rows.map(mapRowToMandate);
     const nowMs = Date.parse(options?.now ?? new Date().toISOString());
-    return all.filter((m) => m.revokedAt === null && Date.parse(m.expiresAt) > nowMs);
+
+    if (!(options?.includeInactive ?? true)) {
+      result = result.filter((m) => m.revokedAt === null && Date.parse(m.expiresAt) > nowMs);
+    }
+
+    if (options?.expiringWithinDays !== undefined) {
+      if (!Number.isFinite(options.expiringWithinDays) || options.expiringWithinDays <= 0) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'expiringWithinDays must be a positive number',
+          { field: 'expiringWithinDays' },
+        );
+      }
+      const thresholdMs = options.expiringWithinDays * 86_400_000;
+      result = result.filter((m) => {
+        if (m.revokedAt !== null) {
+          return false;
+        }
+        const expiresMs = Date.parse(m.expiresAt);
+        return expiresMs > nowMs && expiresMs - nowMs <= thresholdMs;
+      });
+    }
+
+    return result;
   }
 
   /**

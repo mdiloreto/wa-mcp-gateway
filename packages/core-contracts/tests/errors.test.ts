@@ -16,6 +16,7 @@ describe('canonical error code registry', () => {
       ERR_VALIDATION: { httpStatus: 400, retryable: false },
       ERR_MEDIA_INVALID: { httpStatus: 400, retryable: false },
       ERR_UNAUTHORIZED: { httpStatus: 401, retryable: false },
+      ERR_FORBIDDEN: { httpStatus: 403, retryable: false },
       ERR_POLICY_DENIED: { httpStatus: 403, retryable: false },
       ERR_FORBIDDEN_SELF_CHAT: { httpStatus: 403, retryable: false },
       ERR_MANDATE_EXPIRED: { httpStatus: 403, retryable: false },
@@ -42,10 +43,10 @@ describe('canonical error code registry', () => {
       ERR_TRANSPORT_DISCONNECTED: { httpStatus: 503, retryable: true },
     };
 
-  it('defines exactly 27 canonical error codes with deterministic HTTP status and retryable flags', () => {
-    expect(ERROR_CODES).toHaveLength(27);
-    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(27);
-    expect(Object.keys(expectedMappings)).toHaveLength(27);
+  it('defines exactly 28 canonical error codes with deterministic HTTP status and retryable flags', () => {
+    expect(ERROR_CODES).toHaveLength(28);
+    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(28);
+    expect(Object.keys(expectedMappings)).toHaveLength(28);
 
     for (const code of ERROR_CODES) {
       expect(ErrorCodeSchema.parse(code)).toBe(code);
@@ -54,6 +55,15 @@ describe('canonical error code registry', () => {
       expect(spec.retryable).toBe(expectedMappings[code].retryable);
       expect(spec.defaultMessage.length).toBeGreaterThan(0);
     }
+
+    const forbiddenErr = new GatewayError('ERR_FORBIDDEN');
+    expect(forbiddenErr.httpStatus).toBe(403);
+    expect(forbiddenErr.retryable).toBe(false);
+    expect(forbiddenErr.toEnvelope()).toEqual({
+      code: 'ERR_FORBIDDEN',
+      message: ERROR_REGISTRY.ERR_FORBIDDEN.defaultMessage,
+      retryable: false,
+    });
   });
 
   it('serializes GatewayError cleanly without leaking stack traces', () => {

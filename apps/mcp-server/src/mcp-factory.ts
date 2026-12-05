@@ -13,6 +13,7 @@ import {
   MCP_TOOL_INPUT_SCHEMAS,
   MCP_TOOL_NAMES,
   MCP_TOOL_OUTPUT_SCHEMAS,
+  resolveRequestedAliasFilter,
   sanitizeUntrustedText,
   TOKEN_SCOPE_TOOL_MAP,
   type AgentMessage,
@@ -41,7 +42,7 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_accounts_list: {
     title: 'List WhatsApp Accounts',
     description:
-      'List WhatsApp accounts visible to the caller capability token. Returns opaque account IDs and policy summaries.',
+      'List WhatsApp accounts visible to the caller capability token, along with gateway capabilities and token alias scopes.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_aliases_list: {
@@ -53,13 +54,13 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_messages_list: {
     title: 'List Messages',
     description:
-      'List recent messages for an authorized WhatsApp account (and optional alias) wrapped in Unicode-sanitized untrusted envelopes.',
+      'List recent messages for an authorized WhatsApp account (and optional aliasId or aliasIds) wrapped in Unicode-sanitized untrusted envelopes.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_messages_wait: {
     title: 'Wait for New Messages',
     description:
-      'Long-poll for new inbound messages after an opaque monotonic cursor (max 45s timeout, max 100 messages). Empty timeout does not add token taint.',
+      'Long-poll for new inbound messages after an opaque monotonic cursor (max 45s timeout, max 100 messages, optional aliasId or aliasIds). Empty timeout does not add token taint.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_outbox_status: {
@@ -71,7 +72,7 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_mandates_list: {
     title: 'List Active Mandates',
     description:
-      'List token-bound mandates, permitted actions, remaining budgets, and approval modes for an authorized account.',
+      'List token-bound mandates, permitted actions, remaining budgets, rolling rate limits, lifecycle signals, and approval modes for an authorized account.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_send_text: {
@@ -290,6 +291,7 @@ async function executeCanonicalTool(
       if (!parsed.success) {
         throw formatZodValidationError(toolName, parsed.error);
       }
+      resolveRequestedAliasFilter(parsed.data);
       const output = await brokerClient.listMessages(bearerToken, parsed.data, reqOpts);
       return {
         ...output,
@@ -301,6 +303,7 @@ async function executeCanonicalTool(
       if (!parsed.success) {
         throw formatZodValidationError(toolName, parsed.error);
       }
+      resolveRequestedAliasFilter(parsed.data);
       const output = await brokerClient.waitMessages(bearerToken, parsed.data, reqOpts);
       return {
         ...output,

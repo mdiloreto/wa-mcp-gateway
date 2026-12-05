@@ -39,6 +39,18 @@ export interface PolicyTokenRecord {
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
+  readonly readAliasIds?: readonly string[] | null;
+  readonly identityAliasIds?: readonly string[] | null;
+  readonly principalId?: string | null;
+}
+
+export type TokenPrincipalRef =
+  | Pick<PolicyTokenRecord, 'id' | 'principalId'>
+  | Pick<TokenIntrospectResponse, 'tokenId' | 'principalId'>;
+
+export interface ValidatedTokenAliasGrants {
+  readonly readAliasIds: readonly string[] | null;
+  readonly identityAliasIds: readonly string[] | null;
 }
 
 /**
@@ -185,6 +197,198 @@ export function assertTokenScopeForTool(
 }
 
 /**
+ * Resolves the effective principal identifier for a token: `COALESCE(principalId, tokenId)`.
+ */
+export function resolveTokenPrincipalId(token: TokenPrincipalRef): string {
+  if (typeof token.principalId === 'string' && token.principalId.length > 0) {
+    return token.principalId;
+  }
+  return 'id' in token ? token.id : token.tokenId;
+}
+
+/**
+ * Returns an oracle-free `ERR_FORBIDDEN` error with an identical message and no details
+ * so nonexistent and unauthorized aliases, media, and outbox items are indistinguishable.
+ */
+export function createOracleFreeForbiddenError(): GatewayError {
+  return new GatewayError('ERR_FORBIDDEN', 'Access to the requested resource is forbidden');
+}
+
+function normalizeOptionalAliasGrantList(
+  value: readonly string[] | null | undefined,
+  field: 'readAliasIds' | 'identityAliasIds',
+): readonly string[] | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (value.length === 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `${field} must contain at least one alias ID when provided (use null for unscoped)`,
+      { field },
+    );
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const id of value) {
+    if (id.trim().length === 0) {
+      throw new GatewayError('ERR_VALIDATION', `${field} entries must be non-empty strings`, {
+        field,
+      });
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Validates optional `readAliasIds` and `identityAliasIds` token grants fail-closed.
+ * Rejects empty arrays `[]` and blank entries with `ERR_VALIDATION`.
+ */
+export function validateTokenAliasGrants(
+  readAliasIds?: readonly string[] | null,
+  identityAliasIds?: readonly string[] | null,
+): ValidatedTokenAliasGrants {
+  return {
+    readAliasIds: normalizeOptionalAliasGrantList(readAliasIds, 'readAliasIds'),
+    identityAliasIds: normalizeOptionalAliasGrantList(identityAliasIds, 'identityAliasIds'),
+  };
+}
+
+/**
+ * Computes the per-account authorized read alias set implementing the H8 multi-account
+ * fail-closed rule:
+ * - If `accountId` is not in `token.accountIds`, returns `[]` (zero read access).
+ * - If `token.readAliasIds` is `null` or `undefined`, returns `null` (legacy account-wide).
+ * - Otherwise returns the intersection of `token.readAliasIds` with `accountAliasIds`
+ *   (empty `[]` means zero read access on that account, NEVER falling back to account-wide).
+ */
+export function resolveAuthorizedReadAliases(
+  token: Pick<PolicyTokenRecord, 'accountIds' | 'readAliasIds'>,
+  accountId: string,
+  accountAliasIds: Iterable<string>,
+): readonly string[] | null {
+  if (!token.accountIds.includes(accountId)) {
+    return [];
+  }
+  const readAliasIds = token.readAliasIds ?? null;
+  if (readAliasIds === null) {
+    return null;
+  }
+  const accountAliasSet = new Set(accountAliasIds);
+  const authorized: string[] = [];
+  const seen = new Set<string>();
+  for (const aliasId of readAliasIds) {
+    if (accountAliasSet.has(aliasId) && !seen.has(aliasId)) {
+      seen.add(aliasId);
+      authorized.push(aliasId);
+    }
+  }
+  return authorized;
+}
+
+/**
+ * Enforces fail-closed alias read authorization (`H8`).
+ * Throws an identical oracle-free `ERR_FORBIDDEN` whenever `token.readAliasIds !== null`
+ * and `aliasId` is not included in `token.readAliasIds`.
+ */
+export function assertAliasReadable(
+  token: Pick<PolicyTokenRecord, 'readAliasIds'>,
+  aliasId: string,
+): void {
+  const readAliasIds = token.readAliasIds ?? null;
+  if (readAliasIds !== null && !readAliasIds.includes(aliasId)) {
+    throw createOracleFreeForbiddenError();
+  }
+}
+
+/**
+ * Enforces fail-closed alias read authorization across an array of requested alias IDs
+ * (`wa_messages_list` / `wa_messages_wait` `aliasIds[]`) BEFORE querying storage.
+ */
+export function assertAliasesReadable(
+  token: Pick<PolicyTokenRecord, 'readAliasIds'>,
+  aliasIds: readonly string[],
+): void {
+  for (const aliasId of aliasIds) {
+    assertAliasReadable(token, aliasId);
+  }
+}
+
+/**
+ * Determines whether a token may view `participantAliasId` on group messages (`H5`):
+ * - If `token.identityAliasIds !== null`: allow iff `participantAliasId ∈ identityAliasIds`.
+ * - Else if `token.readAliasIds !== null`: allow iff `participantAliasId ∈ readAliasIds`.
+ * - Else: allow (legacy unscoped token).
+ */
+export function canProjectParticipantAlias(
+  token: Pick<PolicyTokenRecord, 'readAliasIds' | 'identityAliasIds'>,
+  participantAliasId: string | null | undefined,
+): boolean {
+  if (
+    participantAliasId === null ||
+    participantAliasId === undefined ||
+    participantAliasId.length === 0
+  ) {
+    return false;
+  }
+  const identityAliasIds = token.identityAliasIds ?? null;
+  if (identityAliasIds !== null) {
+    return identityAliasIds.includes(participantAliasId);
+  }
+  const readAliasIds = token.readAliasIds ?? null;
+  if (readAliasIds !== null) {
+    return readAliasIds.includes(participantAliasId);
+  }
+  return true;
+}
+
+/**
+ * Determines whether a caller token may inspect an outbox item (`H4`):
+ * permitted iff `itemOwnerPrincipalId === callerPrincipalId` OR `token.readAliasIds === null`
+ * OR `itemAliasId ∈ token.readAliasIds`.
+ */
+export function canAccessOutboxItem(
+  token: Pick<PolicyTokenRecord, 'id' | 'principalId' | 'readAliasIds'>,
+  itemOwnerPrincipalId: string,
+  itemAliasId: string,
+): boolean {
+  const callerPrincipalId = resolveTokenPrincipalId(token);
+  if (itemOwnerPrincipalId === callerPrincipalId) {
+    return true;
+  }
+  const readAliasIds = token.readAliasIds ?? null;
+  if (readAliasIds === null) {
+    return true;
+  }
+  return readAliasIds.includes(itemAliasId);
+}
+
+/**
+ * Enforces oracle-free outbox status authorization (`H4`):
+ * - For scoped tokens (`readAliasIds !== null`): throws identical `ERR_FORBIDDEN` whether the
+ *   outbox item does not exist OR is unauthorized.
+ * - For legacy unscoped tokens (`readAliasIds === null`): throws `ERR_NOT_FOUND` when missing.
+ */
+export function assertOutboxItemAccessible(
+  token: Pick<PolicyTokenRecord, 'id' | 'principalId' | 'readAliasIds'>,
+  item: { readonly ownerPrincipalId: string; readonly aliasId: string } | null | undefined,
+): void {
+  const isScoped = (token.readAliasIds ?? null) !== null;
+  if (item === null || item === undefined) {
+    throw isScoped
+      ? createOracleFreeForbiddenError()
+      : new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+  }
+  if (!canAccessOutboxItem(token, item.ownerPrincipalId, item.aliasId)) {
+    throw createOracleFreeForbiddenError();
+  }
+}
+
+/**
  * Produces the Broker `/v1/token/introspect` payload after constant-time verification.
  */
 export function introspectCapabilityToken(
@@ -193,6 +397,7 @@ export function introspectCapabilityToken(
   now?: Date | string,
 ): TokenIntrospectResponse {
   const verified = verifyCapabilityToken(presentedToken, record, now);
+  const grants = validateTokenAliasGrants(verified.readAliasIds, verified.identityAliasIds);
   return {
     active: true,
     tokenId: verified.id,
@@ -200,5 +405,8 @@ export function introspectCapabilityToken(
     scopes: [...verified.scopes],
     tainted: isTokenEffectivelyTainted(verified),
     expiresAt: verified.expiresAt,
+    readAliasIds: grants.readAliasIds !== null ? [...grants.readAliasIds] : null,
+    identityAliasIds: grants.identityAliasIds !== null ? [...grants.identityAliasIds] : null,
+    principalId: resolveTokenPrincipalId(verified),
   };
 }

@@ -1,9 +1,14 @@
 import { statSync } from 'node:fs';
 import {
+  GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
   MAX_AGENT_MEDIA_BYTES,
+  QUOTED_MESSAGE_ID_REGEX,
+  computeMandateExpiringSoon,
+  computeMandateLowBudget,
   normalizeE164Digits,
   normalizeJid,
+  resolveRequestedAliasFilter,
   type Account,
   type AgentAccountSummary,
   type AgentAlias,
@@ -14,6 +19,9 @@ import {
   type Mandate,
   type MandateAction,
   type MandateApprovalMode,
+  type MandateRateLimit,
+  type MessageOrigin,
+  type OutboxApprovalReason,
   type OutboxStatus,
   type OutboxStatusView,
   type PolicyProfile,
@@ -28,6 +36,7 @@ import {
   type WaMediaStageOutput,
   type WaMenuReplyInput,
   type WaMenuReplyOutput,
+  type WaMessagesListInput,
   type WaMessagesListOutput,
   type WaMessagesWaitInput,
   type WaMessagesWaitOutput,
@@ -40,11 +49,14 @@ import {
   isGatewayError,
 } from '@wa-mcp-gateway/core-contracts';
 import {
+  decodeMessageCursor,
+  formatSameChatQuoteKey,
   validateBackupFilename,
   type AuditEventRecord,
   type AuditSeverity,
   type BackupResult,
   type DurableStore,
+  type GatewayOriginCandidate,
   type MediaGcResult,
   type OutboxRecord,
   type OutboxRecoveryReport,
@@ -55,9 +67,14 @@ import {
   type TokenRecord,
 } from '@wa-mcp-gateway/durable-store';
 import {
+  assertAliasReadable,
+  assertAliasesReadable,
   assertNoOutboundSecrets,
-  assertNotSelfChat,
+  assertNotSelfChatJids,
+  assertOutboxItemAccessible,
   authorizeAgentToolCall,
+  canProjectParticipantAlias,
+  createOracleFreeForbiddenError,
   decodeAndValidateBase64Media,
   evaluateMediaDownloadPolicy,
   evaluateMediaStagePolicy,
@@ -66,10 +83,16 @@ import {
   hashCapabilityToken,
   introspectCapabilityToken,
   isSelfChatEvent,
+  isSelfChatTarget,
   reevaluateOutboxAuthorization,
+  resolveAuthorizedReadAliases,
+  resolveTokenPrincipalId,
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
+  validateAndNormalizeAliasJids,
+  validateMandateCreateOrRenewInput,
   validateMediaBytes,
+  validateTokenAliasGrants,
   verifyCapabilityToken,
   type StepUpChallengeMode,
   type StepUpFactorEnrollmentInput,
@@ -111,6 +134,9 @@ export interface RedactedTokenView {
   readonly name: string;
   readonly scopes: readonly TokenScope[];
   readonly accountIds: readonly string[];
+  readonly readAliasIds: readonly string[] | null;
+  readonly identityAliasIds: readonly string[] | null;
+  readonly principalId: string;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
@@ -127,12 +153,20 @@ export interface BrokerCoreOptions {
   readonly backupsDir: string;
 }
 
+const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
+const DEFERRED_DISPATCH_MIN_DELAY_MS = 50;
+const DEFERRED_DISPATCH_MAX_DELAY_MS = 60_000;
+const DEFERRED_DISPATCH_WINDOW_CUSHION_MS = 25;
+
 function toRedactedTokenView(record: TokenRecord): RedactedTokenView {
   return {
     id: record.id,
     name: record.name,
     scopes: [...record.scopes],
     accountIds: [...record.accountIds],
+    readAliasIds: record.readAliasIds !== null ? [...record.readAliasIds] : null,
+    identityAliasIds: record.identityAliasIds !== null ? [...record.identityAliasIds] : null,
+    principalId: record.principalId,
     tainted: record.tainted,
     expiresAt: record.expiresAt,
     revokedAt: record.revokedAt,
@@ -141,18 +175,64 @@ function toRedactedTokenView(record: TokenRecord): RedactedTokenView {
   };
 }
 
-function toAgentMessage(record: StoredMessageRecord): AgentMessage {
-  return {
-    messageId: record.messageId,
-    accountId: record.accountId,
-    aliasId: record.aliasId,
-    direction: record.direction,
-    timestamp: record.timestamp,
-    cursor: record.cursor,
-    untrusted: true,
-    fields: record.fields,
-    ...(record.media !== undefined ? { media: record.media } : {}),
+function normalizeAltJidsForCanonicalParams(
+  altJids: readonly string[],
+  excludePrimaryJid?: string,
+): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>(
+    excludePrimaryJid !== undefined ? [excludePrimaryJid.toLowerCase()] : [],
+  );
+  for (const raw of altJids) {
+    const normalized = normalizeJid(raw);
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(normalized);
+    }
+  }
+  return deduped;
+}
+
+function matchesSendingAccountIdentity(
+  candidate: GatewayOriginCandidate,
+  observingAccountId: string,
+  aliasType: AliasType,
+  payload: {
+    readonly fromMe: boolean;
+    readonly remoteJid: string;
+    readonly remoteJidAlt?: string;
+    readonly participantJid?: string;
+    readonly participantAltJid?: string;
+  },
+): boolean {
+  if (payload.fromMe && candidate.accountId === observingAccountId) {
+    return true;
+  }
+
+  const sendingIdentities = {
+    pnJid: candidate.selfPnJid,
+    lidJid: candidate.selfLidJid,
   };
+  const senderJids =
+    aliasType === 'group'
+      ? [payload.participantJid, payload.participantAltJid]
+      : [payload.remoteJid, payload.remoteJidAlt];
+
+  for (const jid of senderJids) {
+    if (typeof jid !== 'string' || jid.trim().length === 0) {
+      continue;
+    }
+    try {
+      if (isSelfChatTarget(jid, sendingIdentities)) {
+        return true;
+      }
+    } catch {
+      // Ignore malformed JIDs; fail closed to 'device'.
+    }
+  }
+
+  return false;
 }
 
 function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
@@ -207,6 +287,9 @@ export class BrokerCore {
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
   private dispatchRunning = false;
   private dispatchPending = false;
+  private deferredDispatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private deferredDispatchDueAtMs: number | null = null;
+  private stopped = false;
 
   public constructor(options: BrokerCoreOptions) {
     this.store = options.store;
@@ -215,6 +298,23 @@ export class BrokerCore {
     this.rateLimiter = options.rateLimiter;
     this.logger = options.logger;
     this.backupsDir = options.backupsDir;
+  }
+
+  public stop(): void {
+    this.stopped = true;
+    this.clearDeferredDispatchTimer();
+  }
+
+  private isStopped(): boolean {
+    return this.stopped;
+  }
+
+  private clearDeferredDispatchTimer(): void {
+    if (this.deferredDispatchTimer !== null) {
+      clearTimeout(this.deferredDispatchTimer);
+      this.deferredDispatchTimer = null;
+      this.deferredDispatchDueAtMs = null;
+    }
   }
 
   // ==========================================================================
@@ -270,23 +370,81 @@ export class BrokerCore {
         return;
       }
       case 'inboundMessage': {
-        // Task 6.4: Drop ALL self-chat inbound and `fromMe` events across PN, LID, and :N device suffixes
+        // Drop ALL self-chat inbound and `fromMe` events across PN, LID, remoteJidAlt, and :N device suffixes
         // strictly BEFORE storage, audit, and Agent APIs!
         if (isSelfChatEvent(event.payload, selfIdentities)) {
           return;
         }
 
-        const alias = this.store.aliases.getByJid(account.id, event.payload.remoteJid);
-        if (alias === null) {
+        const chatResolution = this.store.aliases.resolveByJids(account.id, [
+          event.payload.remoteJid,
+          event.payload.remoteJidAlt,
+        ]);
+        if (chatResolution.status === 'conflict') {
+          this.logger.warn(
+            {
+              accountId: account.id,
+              messageId: event.payload.messageId,
+              conflictingAliasIds: chatResolution.aliases.map((a) => a.id),
+            },
+            'Dropping inbound message whose chat JIDs resolved to conflicting aliases',
+          );
+          return;
+        }
+        if (chatResolution.status !== 'matched') {
           // Unregistered JIDs are never exposed to agents.
           return;
         }
+        const alias = chatResolution.alias;
+
+        let participantAliasId: string | undefined;
+        if (alias.type === 'group') {
+          const participantResolution = this.store.aliases.resolveByJids(account.id, [
+            event.payload.participantJid,
+            event.payload.participantAltJid,
+          ]);
+          if (participantResolution.status === 'matched') {
+            participantAliasId = participantResolution.alias.id;
+          } else if (participantResolution.status === 'conflict') {
+            this.logger.warn(
+              {
+                accountId: account.id,
+                aliasId: alias.id,
+                messageId: event.payload.messageId,
+                conflictingAliasIds: participantResolution.aliases.map((a) => a.id),
+              },
+              'Omitting group participantAliasId due to conflicting alias JID resolution',
+            );
+          }
+        }
+
+        // Anti-forgery cross-account origin tagging (H1): tag 'gateway' ONLY when outbox matches
+        // a transmitted status AND normalized inbound sender matches sending account PN/LID (or fromMe on same account).
+        let origin: MessageOrigin = 'device';
+        const originCandidate = this.store.outbox.findGatewayOriginCandidate(
+          event.payload.messageId,
+        );
+        if (
+          originCandidate !== null &&
+          matchesSendingAccountIdentity(originCandidate, account.id, alias.type, event.payload)
+        ) {
+          origin = 'gateway';
+        }
+
+        const quotedMessageId =
+          event.payload.quotedMessageId !== undefined &&
+          QUOTED_MESSAGE_ID_REGEX.test(event.payload.quotedMessageId)
+            ? event.payload.quotedMessageId
+            : undefined;
 
         this.store.messages.append({
           accountId: account.id,
           aliasId: alias.id,
           messageId: event.payload.messageId,
           direction: event.payload.fromMe ? 'outbound' : 'inbound',
+          origin,
+          ...(participantAliasId !== undefined ? { participantAliasId } : {}),
+          ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
           timestamp: event.payload.timestamp,
           fields: event.payload.fields,
           ...(event.payload.hasMedia
@@ -424,12 +582,29 @@ export class BrokerCore {
   // Outbox Re-Evaluation, Crash Recovery & Single-Shot Dispatch Loop (Task 6.1)
   // ==========================================================================
 
-  public reevaluateOutboxRow(phase: 'approve' | 'claim', item: OutboxRecord): OutboxReevalResult {
+  public reevaluateOutboxRow(
+    phase: 'approve' | 'claim',
+    item: OutboxRecord,
+    now?: string,
+  ): OutboxReevalResult {
     const token = this.store.tokens.getById(item.tokenId);
     const account = this.store.accounts.getById(item.accountId);
     const alias = this.store.aliases.getById(item.aliasId);
     const policy = this.store.policies.getEffectivePolicy(item.accountId, item.aliasId);
     const mandate = item.mandateId !== null ? this.store.mandates.getById(item.mandateId) : null;
+
+    let mandateRateUsedInWindow: number | undefined;
+    if (phase === 'claim' && mandate?.rateLimit !== null && mandate?.rateLimit !== undefined) {
+      const nowMs = now !== undefined ? Date.parse(now) : Date.now();
+      const windowStartIso = new Date(
+        nowMs - mandate.rateLimit.periodSeconds * 1000,
+      ).toISOString();
+      mandateRateUsedInWindow = this.store.outbox.countMandateUsageInWindow(
+        mandate.id,
+        windowStartIso,
+        item.id,
+      );
+    }
 
     const result = reevaluateOutboxAuthorization({
       phase,
@@ -439,9 +614,19 @@ export class BrokerCore {
       alias,
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandate,
+      ...(mandateRateUsedInWindow !== undefined ? { mandateRateUsedInWindow } : {}),
+      ...(now !== undefined ? { now } : {}),
     });
 
     if (!result.allowed) {
+      if (result.claimAction === 'skip') {
+        return {
+          allowed: false,
+          defer: true,
+          errorCode: result.errorCode,
+          reason: result.reason,
+        };
+      }
       return {
         allowed: false,
         errorCode: result.errorCode,
@@ -491,6 +676,9 @@ export class BrokerCore {
   }
 
   public triggerOutboxDispatch(): void {
+    if (this.stopped) {
+      return;
+    }
     void this.dispatchQueuedOutbox().catch((err: unknown) => {
       this.logger.error(
         { err: err instanceof Error ? err.message : 'unknown' },
@@ -500,6 +688,9 @@ export class BrokerCore {
   }
 
   public async dispatchQueuedOutbox(): Promise<number> {
+    if (this.stopped) {
+      return 0;
+    }
     if (this.dispatchRunning) {
       this.dispatchPending = true;
       return 0;
@@ -512,88 +703,164 @@ export class BrokerCore {
       do {
         this.dispatchPending = false;
         const queuedItems = this.store.outbox.list({ status: 'queued' });
+        const queuedAccountIds = new Set<string>(queuedItems.map((item) => item.accountId));
+        const skippedRateLimitedIds = new Set<string>();
 
-        for (const item of queuedItems) {
-          const account = this.store.accounts.getById(item.accountId);
+        for (const accountId of queuedAccountIds) {
+          if (this.isStopped()) {
+            break;
+          }
+          const account = this.store.accounts.getById(accountId);
           if (!account?.slotId || !this.slotRpc.isSlotOnline(account.slotId)) {
             continue;
           }
 
-          let claimed: OutboxRecord;
-          try {
-            claimed = this.store.outbox.claim(item.id, {
+          while (!this.isStopped()) {
+            const claimResult = this.store.outbox.claimNext({
+              accountId,
               reevaluate: (row) => this.reevaluateOutboxRow('claim', row),
             });
-          } catch (err) {
-            // Item may have been concurrently cancelled before claim.
-            this.logger.warn(
-              { outboxId: item.id, err: err instanceof Error ? err.message : 'unknown' },
-              'Skipping outbox item that could not be claimed',
+
+            for (const cancelled of claimResult.cancelled) {
+              processed += 1;
+              this.store.audit.append({
+                severity: 'warn',
+                eventType: 'outbox_cancelled_policy_reeval',
+                actorType: 'broker',
+                actorId: 'broker',
+                accountId: cancelled.accountId,
+                aliasId: cancelled.aliasId,
+                outboxId: cancelled.id,
+                mandateId: cancelled.mandateId,
+                metadata: {
+                  phase: 'claim',
+                  errorCode: cancelled.errorCode ?? 'ERR_POLICY_DENIED',
+                },
+              });
+            }
+
+            for (const skippedId of claimResult.skippedRateLimitedIds) {
+              skippedRateLimitedIds.add(skippedId);
+            }
+
+            const claimed = claimResult.claimed;
+            if (claimed === null) {
+              break;
+            }
+
+            processed += 1;
+
+            const messageId = claimed.messageId;
+            if (messageId === null) {
+              throw new Error(`Claimed outbox item '${claimed.id}' is missing persisted messageId`);
+            }
+
+            const alias = this.store.aliases.getById(claimed.aliasId);
+            if (alias === null) {
+              this.store.outbox.recordDispatchOutcome(claimed.id, {
+                outcome: 'failed_prewrite',
+                errorCode: 'ERR_NOT_FOUND',
+              });
+              continue;
+            }
+
+            // Single-shot dispatch with ZERO retries!
+            const outcome = await this.dispatchClaimedOnce(
+              account.slotId,
+              claimed,
+              messageId,
+              alias,
             );
-            continue;
-          }
+            const updated = this.store.outbox.recordDispatchOutcome(claimed.id, outcome);
 
-          processed += 1;
-
-          if (claimed.status === 'cancelled') {
             this.store.audit.append({
-              severity: 'warn',
-              eventType: 'outbox_cancelled_policy_reeval',
+              severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
+              eventType: `outbox_${updated.status}`,
               actorType: 'broker',
               actorId: 'broker',
-              accountId: claimed.accountId,
-              aliasId: claimed.aliasId,
-              outboxId: claimed.id,
-              mandateId: claimed.mandateId,
+              accountId: updated.accountId,
+              aliasId: updated.aliasId,
+              outboxId: updated.id,
+              mandateId: updated.mandateId,
               metadata: {
-                phase: 'claim',
-                errorCode: claimed.errorCode ?? 'ERR_POLICY_DENIED',
+                action: updated.action,
+                status: updated.status,
+                messageId: updated.messageId,
+                ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
               },
             });
-            continue;
           }
-
-          const messageId = claimed.messageId;
-          if (messageId === null) {
-            throw new Error(`Claimed outbox item '${claimed.id}' is missing persisted messageId`);
-          }
-
-          const alias = this.store.aliases.getById(claimed.aliasId);
-          if (alias === null) {
-            this.store.outbox.recordDispatchOutcome(claimed.id, {
-              outcome: 'failed_prewrite',
-              errorCode: 'ERR_NOT_FOUND',
-            });
-            continue;
-          }
-
-          // Single-shot dispatch with ZERO retries!
-          const outcome = await this.dispatchClaimedOnce(account.slotId, claimed, messageId, alias);
-          const updated = this.store.outbox.recordDispatchOutcome(claimed.id, outcome);
-
-          this.store.audit.append({
-            severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
-            eventType: `outbox_${updated.status}`,
-            actorType: 'broker',
-            actorId: 'broker',
-            accountId: updated.accountId,
-            aliasId: updated.aliasId,
-            outboxId: updated.id,
-            mandateId: updated.mandateId,
-            metadata: {
-              action: updated.action,
-              status: updated.status,
-              messageId: updated.messageId,
-              ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
-            },
-          });
         }
-      } while (this.hasPendingDispatch());
+
+        if (skippedRateLimitedIds.size > 0 && !this.isStopped()) {
+          this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds);
+        }
+      } while (this.hasPendingDispatch() && !this.isStopped());
     } finally {
       this.dispatchRunning = false;
     }
 
     return processed;
+  }
+
+  private scheduleDeferredDispatchForSkipped(skippedOutboxIds: Iterable<string>): void {
+    const nowMs = Date.now();
+    let earliestDelayMs: number | null = null;
+
+    for (const outboxId of skippedOutboxIds) {
+      const item = this.store.outbox.getById(outboxId);
+      if (item?.status !== 'queued' || item.mandateId === null) {
+        continue;
+      }
+      const mandate = this.store.mandates.getById(item.mandateId);
+      if (mandate?.rateLimit === null || mandate?.rateLimit === undefined) {
+        continue;
+      }
+      const windowStartIso = new Date(
+        nowMs - mandate.rateLimit.periodSeconds * 1000,
+      ).toISOString();
+      const oldestAt = this.store.outbox.getOldestActiveWindowEntryTime(mandate.id, windowStartIso);
+      if (oldestAt === null) {
+        earliestDelayMs =
+          earliestDelayMs === null
+            ? DEFERRED_DISPATCH_FALLBACK_DELAY_MS
+            : Math.min(earliestDelayMs, DEFERRED_DISPATCH_FALLBACK_DELAY_MS);
+        continue;
+      }
+      const oldestMs = Date.parse(oldestAt);
+      if (!Number.isFinite(oldestMs)) {
+        continue;
+      }
+      const expiresAtMs = oldestMs + mandate.rateLimit.periodSeconds * 1000;
+      const candidateDelay = Math.min(
+        DEFERRED_DISPATCH_MAX_DELAY_MS,
+        Math.max(
+          DEFERRED_DISPATCH_MIN_DELAY_MS,
+          expiresAtMs - nowMs + DEFERRED_DISPATCH_WINDOW_CUSHION_MS,
+        ),
+      );
+      earliestDelayMs =
+        earliestDelayMs === null ? candidateDelay : Math.min(earliestDelayMs, candidateDelay);
+    }
+
+    const delayMs = earliestDelayMs ?? DEFERRED_DISPATCH_FALLBACK_DELAY_MS;
+    const dueAtMs = nowMs + delayMs;
+    if (
+      this.deferredDispatchTimer !== null &&
+      this.deferredDispatchDueAtMs !== null &&
+      this.deferredDispatchDueAtMs <= dueAtMs
+    ) {
+      return;
+    }
+
+    this.clearDeferredDispatchTimer();
+    this.deferredDispatchDueAtMs = dueAtMs;
+    this.deferredDispatchTimer = setTimeout(() => {
+      this.deferredDispatchTimer = null;
+      this.deferredDispatchDueAtMs = null;
+      this.triggerOutboxDispatch();
+    }, delayMs);
+    this.deferredDispatchTimer.unref();
   }
 
   private hasPendingDispatch(): boolean {
@@ -916,13 +1183,18 @@ export class BrokerCore {
     readonly accountId: string;
     readonly alias: string;
     readonly jid: string;
+    readonly altJids?: readonly string[];
     readonly type: AliasType;
     readonly displayName: string;
     readonly allowlisted: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): Alias {
     const normalizedJid = normalizeJid(input.jid);
-    const canonicalParams = {
+    const normalizedAltJids =
+      input.altJids !== undefined
+        ? normalizeAltJidsForCanonicalParams(input.altJids, normalizedJid)
+        : undefined;
+    const canonicalParams: Record<string, unknown> = {
       accountId: input.accountId,
       alias: input.alias,
       jid: normalizedJid,
@@ -930,6 +1202,9 @@ export class BrokerCore {
       displayName: input.displayName,
       allowlisted: input.allowlisted,
     };
+    if (normalizedAltJids !== undefined) {
+      canonicalParams.altJids = normalizedAltJids;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'alias:add',
@@ -941,16 +1216,18 @@ export class BrokerCore {
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
     }
-    assertNotSelfChat(
-      normalizedJid,
-      { pnJid: account.pnJid, lidJid: account.lidJid },
-      'owner alias add',
-    );
+    const validatedJids = validateAndNormalizeAliasJids({
+      type: input.type,
+      jid: normalizedJid,
+      ...(normalizedAltJids !== undefined ? { altJids: normalizedAltJids } : {}),
+      selfIdentities: { pnJid: account.pnJid, lidJid: account.lidJid },
+    });
 
     const created = this.store.aliases.create({
       accountId: input.accountId,
       alias: input.alias,
-      jid: normalizedJid,
+      jid: validatedJids.jid,
+      ...(validatedJids.altJids.length > 0 ? { altJids: validatedJids.altJids } : {}),
       type: input.type,
       displayName: input.displayName,
       allowlisted: input.allowlisted,
@@ -963,7 +1240,12 @@ export class BrokerCore {
       actorId: 'owner',
       accountId: created.accountId,
       aliasId: created.id,
-      metadata: { alias: created.alias, type: created.type, allowlisted: created.allowlisted },
+      metadata: {
+        alias: created.alias,
+        type: created.type,
+        allowlisted: created.allowlisted,
+        altJidCount: created.altJids?.length ?? 0,
+      },
     });
 
     return created;
@@ -973,18 +1255,26 @@ export class BrokerCore {
     readonly aliasId: string;
     readonly alias?: string;
     readonly jid?: string;
+    readonly altJids?: readonly string[];
     readonly type?: AliasType;
     readonly displayName?: string;
     readonly allowlisted?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): Alias {
     const normalizedJid = input.jid !== undefined ? normalizeJid(input.jid) : undefined;
+    const normalizedAltJids =
+      input.altJids !== undefined
+        ? normalizeAltJidsForCanonicalParams(input.altJids, normalizedJid)
+        : undefined;
     const canonicalParams: Record<string, unknown> = { aliasId: input.aliasId };
     if (input.alias !== undefined) {
       canonicalParams.alias = input.alias;
     }
     if (normalizedJid !== undefined) {
       canonicalParams.jid = normalizedJid;
+    }
+    if (normalizedAltJids !== undefined) {
+      canonicalParams.altJids = normalizedAltJids;
     }
     if (input.type !== undefined) {
       canonicalParams.type = input.type;
@@ -1007,17 +1297,27 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', `Alias '${input.aliasId}' not found`);
     }
     const account = this.store.accounts.getById(existing.accountId);
-    if (account !== null && normalizedJid !== undefined) {
-      assertNotSelfChat(
-        normalizedJid,
-        { pnJid: account.pnJid, lidJid: account.lidJid },
-        'owner alias update',
-      );
+    const effectiveType = input.type ?? existing.type;
+    const effectiveJid = normalizedJid ?? existing.jid;
+    const effectiveAltJids = normalizedAltJids ?? existing.altJids ?? [];
+
+    let validatedAltJids: readonly string[] | undefined = normalizedAltJids;
+    if (account !== null) {
+      const validated = validateAndNormalizeAliasJids({
+        type: effectiveType,
+        jid: effectiveJid,
+        altJids: effectiveAltJids,
+        selfIdentities: { pnJid: account.pnJid, lidJid: account.lidJid },
+      });
+      if (normalizedAltJids !== undefined) {
+        validatedAltJids = validated.altJids;
+      }
     }
 
     const updated = this.store.aliases.update(input.aliasId, {
       ...(input.alias !== undefined ? { alias: input.alias } : {}),
       ...(normalizedJid !== undefined ? { jid: normalizedJid } : {}),
+      ...(validatedAltJids !== undefined ? { altJids: validatedAltJids } : {}),
       ...(input.type !== undefined ? { type: input.type } : {}),
       ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
       ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
@@ -1030,7 +1330,12 @@ export class BrokerCore {
       actorId: 'owner',
       accountId: updated.accountId,
       aliasId: updated.id,
-      metadata: { alias: updated.alias, type: updated.type, allowlisted: updated.allowlisted },
+      metadata: {
+        alias: updated.alias,
+        type: updated.type,
+        allowlisted: updated.allowlisted,
+        altJidCount: updated.altJids?.length ?? 0,
+      },
     });
 
     return updated;
@@ -1140,10 +1445,11 @@ export class BrokerCore {
     readonly budgetTotal: number;
     readonly expiresAt: string;
     readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): Mandate {
     const approvalMode = input.approvalMode ?? 'required';
-    const canonicalParams = {
+    const canonicalParams: Record<string, unknown> = {
       accountId: input.accountId,
       tokenIds: [...input.tokenIds],
       aliasIds: [...input.aliasIds],
@@ -1152,11 +1458,19 @@ export class BrokerCore {
       expiresAt: input.expiresAt,
       approvalMode,
     };
+    if (input.rateLimit !== undefined) {
+      canonicalParams.rateLimit = input.rateLimit;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'mandate:create',
       params: canonicalParams,
       stepUp: input.stepUp,
+    });
+
+    const validated = validateMandateCreateOrRenewInput({
+      expiresAt: input.expiresAt,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
     });
 
     const account = this.store.accounts.getById(input.accountId);
@@ -1172,8 +1486,8 @@ export class BrokerCore {
           `Alias '${aliasId}' does not exist on account '${account.id}'`,
         );
       }
-      assertNotSelfChat(
-        alias.jid,
+      assertNotSelfChatJids(
+        [alias.jid, ...(alias.altJids ?? [])],
         { pnJid: account.pnJid, lidJid: account.lidJid },
         'mandate target alias',
       );
@@ -1185,8 +1499,9 @@ export class BrokerCore {
       aliasIds: input.aliasIds,
       actions: input.actions,
       budgetTotal: input.budgetTotal,
-      expiresAt: input.expiresAt,
+      expiresAt: validated.expiresAt,
       approvalMode,
+      ...(validated.rateLimit !== undefined ? { rateLimit: validated.rateLimit } : {}),
     });
 
     this.store.audit.append({
@@ -1201,10 +1516,11 @@ export class BrokerCore {
         budgetTotal: mandate.budgetTotal,
         approvalMode: mandate.approvalMode,
         expiresAt: mandate.expiresAt,
+        rateLimit: mandate.rateLimit ?? null,
       },
     });
 
-    return mandate;
+    return this.enrichMandateLifecycle(mandate);
   }
 
   public ownerRenewMandate(input: {
@@ -1215,6 +1531,8 @@ export class BrokerCore {
     readonly budgetTotal?: number;
     readonly expiresAt: string;
     readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
+    readonly clearRateLimit?: boolean;
     readonly revokePrevious?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): Mandate {
@@ -1237,6 +1555,12 @@ export class BrokerCore {
     if (input.approvalMode !== undefined) {
       canonicalParams.approvalMode = input.approvalMode;
     }
+    if (input.rateLimit !== undefined) {
+      canonicalParams.rateLimit = input.rateLimit;
+    }
+    if (input.clearRateLimit !== undefined) {
+      canonicalParams.clearRateLimit = input.clearRateLimit;
+    }
     if (input.revokePrevious !== undefined) {
       canonicalParams.revokePrevious = input.revokePrevious;
     }
@@ -1247,14 +1571,34 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    if (input.clearRateLimit === true && input.rateLimit !== undefined) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot specify both rateLimit and clearRateLimit when renewing a mandate',
+        { fields: ['rateLimit', 'clearRateLimit'] },
+      );
+    }
+
+    const validated = validateMandateCreateOrRenewInput({
+      expiresAt: input.expiresAt,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+      ...(input.clearRateLimit !== undefined ? { clearRateLimit: input.clearRateLimit } : {}),
+    });
+
+    const clearRateLimit = input.clearRateLimit === true || validated.rateLimit === null;
     const mandate = this.store.mandates.renew({
       previousMandateId: input.previousMandateId,
       ...(input.tokenIds !== undefined ? { tokenIds: input.tokenIds } : {}),
       ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
       ...(input.actions !== undefined ? { actions: input.actions } : {}),
       ...(input.budgetTotal !== undefined ? { budgetTotal: input.budgetTotal } : {}),
-      expiresAt: input.expiresAt,
+      expiresAt: validated.expiresAt,
       ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+      ...(clearRateLimit
+        ? { clearRateLimit: true }
+        : validated.rateLimit !== undefined
+          ? { rateLimit: validated.rateLimit }
+          : {}),
       ...(input.revokePrevious !== undefined ? { revokePrevious: input.revokePrevious } : {}),
     });
 
@@ -1269,10 +1613,11 @@ export class BrokerCore {
         previousMandateId: input.previousMandateId,
         version: mandate.version,
         budgetTotal: mandate.budgetTotal,
+        rateLimit: mandate.rateLimit ?? null,
       },
     });
 
-    return mandate;
+    return this.enrichMandateLifecycle(mandate);
   }
 
   public ownerRevokeMandate(mandateId: string): Mandate {
@@ -1286,15 +1631,34 @@ export class BrokerCore {
       mandateId: revoked.id,
       metadata: { version: revoked.version },
     });
-    return revoked;
+    return this.enrichMandateLifecycle(revoked);
   }
 
-  public ownerListMandates(accountId: string, includeInactive = true): Mandate[] {
+  public ownerListMandates(
+    accountId: string,
+    options?:
+      | boolean
+      | {
+          readonly includeInactive?: boolean;
+          readonly expiringWithinDays?: number;
+        },
+  ): Mandate[] {
     const account = this.store.accounts.getById(accountId);
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${accountId}' not found`);
     }
-    return this.store.mandates.listByAccount(accountId, { includeInactive });
+    const resolved =
+      typeof options === 'boolean' ? { includeInactive: options } : (options ?? {});
+    const nowMs = Date.now();
+    return this.store.mandates
+      .listByAccount(accountId, {
+        includeInactive: resolved.includeInactive ?? true,
+        ...(resolved.expiringWithinDays !== undefined
+          ? { expiringWithinDays: resolved.expiringWithinDays }
+          : {}),
+        now: new Date(nowMs).toISOString(),
+      })
+      .map((m) => this.enrichMandateLifecycle(m, nowMs));
   }
 
   public ownerIssueToken(input: {
@@ -1302,14 +1666,29 @@ export class BrokerCore {
     readonly accountIds: readonly string[];
     readonly scopes: readonly TokenScope[];
     readonly expiresAt?: string | null;
+    readonly readAliasIds?: readonly string[] | null;
+    readonly identityAliasIds?: readonly string[] | null;
+    readonly replacesTokenId?: string;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): { readonly token: string; readonly record: RedactedTokenView } {
-    const canonicalParams = {
+    const grants = validateTokenAliasGrants(input.readAliasIds, input.identityAliasIds);
+    const canonicalParams: Record<string, unknown> = {
       name: input.name,
       accountIds: [...input.accountIds],
       scopes: [...input.scopes],
       expiresAt: input.expiresAt ?? null,
     };
+    if (input.readAliasIds !== undefined) {
+      canonicalParams.readAliasIds =
+        grants.readAliasIds !== null ? [...grants.readAliasIds] : null;
+    }
+    if (input.identityAliasIds !== undefined) {
+      canonicalParams.identityAliasIds =
+        grants.identityAliasIds !== null ? [...grants.identityAliasIds] : null;
+    }
+    if (input.replacesTokenId !== undefined) {
+      canonicalParams.replacesTokenId = input.replacesTokenId;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'token:issue',
@@ -1317,12 +1696,28 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    if (input.replacesTokenId !== undefined) {
+      const replaced = this.store.tokens.getById(input.replacesTokenId);
+      if (replaced === null) {
+        throw new GatewayError(
+          'ERR_NOT_FOUND',
+          `Replaced token '${input.replacesTokenId}' not found`,
+          { field: 'replacesTokenId' },
+        );
+      }
+    }
+
     const generated = generateCapabilityToken();
     let created = this.store.tokens.create({
       name: input.name,
       tokenHash: generated.tokenHash,
       scopes: input.scopes,
       accountIds: input.accountIds,
+      ...(input.readAliasIds !== undefined ? { readAliasIds: grants.readAliasIds } : {}),
+      ...(input.identityAliasIds !== undefined
+        ? { identityAliasIds: grants.identityAliasIds }
+        : {}),
+      ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
       expiresAt: input.expiresAt ?? null,
     });
 
@@ -1341,6 +1736,10 @@ export class BrokerCore {
         name: created.name,
         scopes: created.scopes,
         accountIds: created.accountIds,
+        readAliasIds: created.readAliasIds,
+        identityAliasIds: created.identityAliasIds,
+        principalId: created.principalId,
+        ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
         tainted: created.tainted,
       },
     });
@@ -1579,24 +1978,33 @@ export class BrokerCore {
       .list()
       .filter((a) => scopedSet.has(a.id))
       .map(toAgentAccountSummary);
-    return { accounts };
+    return {
+      accounts,
+      gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+      readAliasIds: token.readAliasIds !== null ? [...token.readAliasIds] : null,
+      identityAliasIds: token.identityAliasIds !== null ? [...token.identityAliasIds] : null,
+    };
   }
 
   public agentListAliases(token: TokenRecord, accountId: string): WaAliasesListOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_aliases_list', accountId, account });
-    const aliases = this.store.aliases.listByAccount(accountId).map(toAgentAlias);
-    return { accountId, aliases };
+    const accountAliases = this.store.aliases.listByAccount(accountId);
+    const authorizedAliasIds = resolveAuthorizedReadAliases(
+      token,
+      accountId,
+      accountAliases.map((a) => a.id),
+    );
+    const filtered =
+      authorizedAliasIds === null
+        ? accountAliases
+        : accountAliases.filter((a) => authorizedAliasIds.includes(a.id));
+    return { accountId, aliases: filtered.map(toAgentAlias) };
   }
 
   public agentListMessages(
     token: TokenRecord,
-    input: {
-      readonly accountId: string;
-      readonly aliasId?: string;
-      readonly cursor?: string;
-      readonly limit?: number;
-    },
+    input: WaMessagesListInput,
   ): WaMessagesListOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
@@ -1606,15 +2014,64 @@ export class BrokerCore {
       account,
     });
 
+    const requestedAliasIds = resolveRequestedAliasFilter(input);
+    // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
+    if (requestedAliasIds !== undefined) {
+      assertAliasesReadable(token, requestedAliasIds);
+    }
+
+    let effectiveAllowedAliasIds: readonly string[] | null = null;
+    if (token.readAliasIds !== null) {
+      const accountAliases = this.store.aliases.listByAccount(input.accountId);
+      effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
+        token,
+        input.accountId,
+        accountAliases.map((a) => a.id),
+      );
+      if (effectiveAllowedAliasIds !== null) {
+        if (requestedAliasIds !== undefined) {
+          const allowedSet = new Set(effectiveAllowedAliasIds);
+          for (const id of requestedAliasIds) {
+            if (!allowedSet.has(id)) {
+              throw createOracleFreeForbiddenError();
+            }
+          }
+        }
+        if (effectiveAllowedAliasIds.length === 0) {
+          if (input.cursor !== undefined) {
+            decodeMessageCursor(input.cursor, input.accountId);
+          }
+          if (shouldTaintOnToolCall('wa_messages_list') && !token.tainted) {
+            this.store.tokens.markTainted(token.id);
+          }
+          return {
+            accountId: input.accountId,
+            messages: [],
+            nextCursor: input.cursor ?? null,
+            cursorExpired: false,
+          };
+        }
+      }
+    }
+
     if (shouldTaintOnToolCall('wa_messages_list') && !token.tainted) {
       this.store.tokens.markTainted(token.id);
     }
 
-    const result = this.store.messages.list(input);
+    const result = this.store.messages.list({
+      accountId: input.accountId,
+      ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
+      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+
     return {
       accountId: input.accountId,
-      messages: result.messages.map(toAgentMessage),
+      messages: this.projectAgentMessages(token, input.accountId, result.messages),
       nextCursor: result.nextCursor,
+      cursorExpired: result.cursorExpired,
     };
   }
 
@@ -1631,10 +2088,50 @@ export class BrokerCore {
       account,
     });
 
+    const requestedAliasIds = resolveRequestedAliasFilter(input);
+    // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
+    if (requestedAliasIds !== undefined) {
+      assertAliasesReadable(token, requestedAliasIds);
+    }
+
+    let effectiveAllowedAliasIds: readonly string[] | null = null;
+    if (token.readAliasIds !== null) {
+      const accountAliases = this.store.aliases.listByAccount(input.accountId);
+      effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
+        token,
+        input.accountId,
+        accountAliases.map((a) => a.id),
+      );
+      if (effectiveAllowedAliasIds !== null) {
+        if (requestedAliasIds !== undefined) {
+          const allowedSet = new Set(effectiveAllowedAliasIds);
+          for (const id of requestedAliasIds) {
+            if (!allowedSet.has(id)) {
+              throw createOracleFreeForbiddenError();
+            }
+          }
+        }
+        if (effectiveAllowedAliasIds.length === 0) {
+          if (input.cursor !== undefined) {
+            decodeMessageCursor(input.cursor, input.accountId);
+          }
+          return {
+            accountId: input.accountId,
+            messages: [],
+            cursor: input.cursor ?? null,
+            timedOut: false,
+            cursorExpired: false,
+          };
+        }
+      }
+    }
+
     const result = await this.store.waitBus.waitForMessages({
       tokenId: token.id,
       accountId: input.accountId,
       ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
       ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       ...(input.timeoutSeconds !== undefined ? { timeoutMs: input.timeoutSeconds * 1000 } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
@@ -1648,9 +2145,10 @@ export class BrokerCore {
 
     return {
       accountId: result.accountId,
-      messages: result.messages.map(toAgentMessage),
+      messages: this.projectAgentMessages(token, result.accountId, result.messages),
       cursor: result.cursor,
       timedOut: result.timedOut,
+      cursorExpired: result.cursorExpired,
     };
   }
 
@@ -1658,14 +2156,21 @@ export class BrokerCore {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_send_text', accountId: input.accountId, account });
 
+    const principalId = resolveTokenPrincipalId(token);
     const idemCheck = this.store.idempotency.check<WaSendTextOutput>({
-      tokenId: token.id,
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       toolName: 'wa_send_text',
       idempotencyKey: input.idempotencyKey,
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return { ...idemCheck.record.response, replayed: true };
+      return this.enrichSendResponseWithMessageId(
+        idemCheck.record.response,
+        idemCheck.record.outboxId,
+        true,
+      );
     }
 
     this.checkOutboundSecretsWithAudit({
@@ -1680,6 +2185,7 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
       accountId: input.accountId,
@@ -1689,9 +2195,13 @@ export class BrokerCore {
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
+      getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       tokenId: token.id,
       toolName: 'wa_send_text',
       idempotencyKey: input.idempotencyKey,
@@ -1720,6 +2230,7 @@ export class BrokerCore {
         const response: WaSendTextOutput = {
           outboxId: outbox.id,
           status: outbox.status,
+          ...(outbox.messageId !== null ? { messageId: outbox.messageId } : {}),
           ...(outbox.approvalReason !== undefined ? { approvalReason: outbox.approvalReason } : {}),
           replayed: false,
         };
@@ -1750,7 +2261,11 @@ export class BrokerCore {
       }
     }
 
-    return { ...executed.response, replayed: executed.replayed };
+    return this.enrichSendResponseWithMessageId(
+      executed.response,
+      executed.record.outboxId,
+      executed.replayed,
+    );
   }
 
   public agentSendMedia(token: TokenRecord, input: WaSendMediaInput): WaSendMediaOutput {
@@ -1762,14 +2277,21 @@ export class BrokerCore {
       account,
     });
 
+    const principalId = resolveTokenPrincipalId(token);
     const idemCheck = this.store.idempotency.check<WaSendMediaOutput>({
-      tokenId: token.id,
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       toolName: 'wa_send_media',
       idempotencyKey: input.idempotencyKey,
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return { ...idemCheck.record.response, replayed: true };
+      return this.enrichSendResponseWithMessageId(
+        idemCheck.record.response,
+        idemCheck.record.outboxId,
+        true,
+      );
     }
 
     // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
@@ -1801,6 +2323,7 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
       accountId: input.accountId,
@@ -1810,9 +2333,13 @@ export class BrokerCore {
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
+      getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendMediaOutput>({
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       tokenId: token.id,
       toolName: 'wa_send_media',
       idempotencyKey: input.idempotencyKey,
@@ -1842,6 +2369,7 @@ export class BrokerCore {
         const response: WaSendMediaOutput = {
           outboxId: outbox.id,
           status: outbox.status,
+          ...(outbox.messageId !== null ? { messageId: outbox.messageId } : {}),
           ...(outbox.approvalReason !== undefined ? { approvalReason: outbox.approvalReason } : {}),
           replayed: false,
         };
@@ -1872,7 +2400,11 @@ export class BrokerCore {
       }
     }
 
-    return { ...executed.response, replayed: executed.replayed };
+    return this.enrichSendResponseWithMessageId(
+      executed.response,
+      executed.record.outboxId,
+      executed.replayed,
+    );
   }
 
   public agentSendMenuReply(token: TokenRecord, input: WaMenuReplyInput): WaMenuReplyOutput {
@@ -1884,14 +2416,21 @@ export class BrokerCore {
       account,
     });
 
+    const principalId = resolveTokenPrincipalId(token);
     const idemCheck = this.store.idempotency.check<WaMenuReplyOutput>({
-      tokenId: token.id,
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       toolName: 'wa_menu_reply',
       idempotencyKey: input.idempotencyKey,
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return { ...idemCheck.record.response, replayed: true };
+      return this.enrichSendResponseWithMessageId(
+        idemCheck.record.response,
+        idemCheck.record.outboxId,
+        true,
+      );
     }
 
     if (input.selectedText !== undefined) {
@@ -1908,6 +2447,7 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
       accountId: input.accountId,
@@ -1917,9 +2457,13 @@ export class BrokerCore {
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
+      getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaMenuReplyOutput>({
+      principalId,
+      accountId: input.accountId,
+      aliasId: input.aliasId,
       tokenId: token.id,
       toolName: 'wa_menu_reply',
       idempotencyKey: input.idempotencyKey,
@@ -1947,6 +2491,7 @@ export class BrokerCore {
         const response: WaMenuReplyOutput = {
           outboxId: outbox.id,
           status: outbox.status,
+          ...(outbox.messageId !== null ? { messageId: outbox.messageId } : {}),
           ...(outbox.approvalReason !== undefined ? { approvalReason: outbox.approvalReason } : {}),
           replayed: false,
         };
@@ -1974,7 +2519,11 @@ export class BrokerCore {
       }
     }
 
-    return { ...executed.response, replayed: executed.replayed };
+    return this.enrichSendResponseWithMessageId(
+      executed.response,
+      executed.record.outboxId,
+      executed.replayed,
+    );
   }
 
   public agentGetOutboxStatus(
@@ -1986,8 +2535,16 @@ export class BrokerCore {
     authorizeAgentToolCall({ token, toolName: 'wa_outbox_status', accountId, account });
     const item = this.store.outbox.getById(outboxId, accountId);
     if (item === null) {
+      assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
+    const ownerToken = this.store.tokens.getById(item.tokenId);
+    const ownerPrincipalId =
+      ownerToken !== null ? resolveTokenPrincipalId(ownerToken) : item.tokenId;
+    assertOutboxItemAccessible(token, {
+      ownerPrincipalId,
+      aliasId: item.aliasId,
+    });
     return { item: toOutboxStatusView(item) };
   }
 
@@ -2025,9 +2582,11 @@ export class BrokerCore {
   public agentListMandates(token: TokenRecord, accountId: string): WaMandatesListOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_mandates_list', accountId, account });
+    const nowMs = Date.now();
     const mandates = this.store.mandates
       .listByAccount(accountId)
-      .filter((m) => m.tokenIds.includes(token.id));
+      .filter((m) => m.tokenIds.includes(token.id))
+      .map((m) => this.enrichMandateLifecycle(m, nowMs));
     return { accountId, mandates };
   }
 
@@ -2109,14 +2668,23 @@ export class BrokerCore {
       account,
     });
 
+    const isScoped = token.readAliasIds !== null;
     const message = this.store.messages.getByMessageId(input.accountId, input.messageId);
     if (!message?.media?.hasMedia) {
-      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+      throw isScoped
+        ? createOracleFreeForbiddenError()
+        : new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
+    if (isScoped) {
+      assertAliasReadable(token, message.aliasId);
     }
 
     const alias = this.store.aliases.getById(message.aliasId);
     if (alias === null) {
-      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+      throw isScoped
+        ? createOracleFreeForbiddenError()
+        : new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
     const policy = this.store.policies.getEffectivePolicy(input.accountId, alias.id);
@@ -2177,6 +2745,115 @@ export class BrokerCore {
       sizeBytes: validated.sizeBytes,
       fileName: downloaded.fileName,
       contentBase64: downloaded.bytes.toString('base64'),
+    };
+  }
+
+  private projectAgentMessages(
+    token: TokenRecord,
+    accountId: string,
+    records: readonly StoredMessageRecord[],
+  ): AgentMessage[] {
+    if (records.length === 0) {
+      return [];
+    }
+
+    const candidateParticipantIds: string[] = [];
+    const quoteRefs: { readonly aliasId: string; readonly quotedMessageId: string }[] = [];
+
+    for (const record of records) {
+      if (
+        record.participantAliasId !== undefined &&
+        canProjectParticipantAlias(token, record.participantAliasId)
+      ) {
+        candidateParticipantIds.push(record.participantAliasId);
+      }
+      if (record.quotedMessageId !== undefined) {
+        quoteRefs.push({
+          aliasId: record.aliasId,
+          quotedMessageId: record.quotedMessageId,
+        });
+      }
+    }
+
+    const existingParticipantIds =
+      candidateParticipantIds.length > 0
+        ? this.store.aliases.getExistingIds(accountId, candidateParticipantIds)
+        : new Set<string>();
+
+    const verifiedQuotes =
+      quoteRefs.length > 0
+        ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
+        : new Set<string>();
+
+    return records.map((record) => {
+      const participantAliasId =
+        record.participantAliasId !== undefined &&
+        canProjectParticipantAlias(token, record.participantAliasId) &&
+        existingParticipantIds.has(record.participantAliasId)
+          ? record.participantAliasId
+          : undefined;
+
+      const quotedMessageId =
+        record.quotedMessageId !== undefined &&
+        verifiedQuotes.has(formatSameChatQuoteKey(record.aliasId, record.quotedMessageId))
+          ? record.quotedMessageId
+          : undefined;
+
+      return {
+        messageId: record.messageId,
+        accountId: record.accountId,
+        aliasId: record.aliasId,
+        direction: record.direction,
+        origin: record.origin,
+        ...(participantAliasId !== undefined ? { participantAliasId } : {}),
+        ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
+        timestamp: record.timestamp,
+        cursor: record.cursor,
+        untrusted: true,
+        fields: record.fields,
+        ...(record.media !== undefined ? { media: record.media } : {}),
+      };
+    });
+  }
+
+  private getMandateRateUsedInWindow(mandate: Mandate, nowMs: number): number {
+    const rateLimit = mandate.rateLimit ?? null;
+    if (rateLimit === null) {
+      return 0;
+    }
+    const windowStartIso = new Date(nowMs - rateLimit.periodSeconds * 1000).toISOString();
+    return this.store.outbox.countMandateUsageInWindow(mandate.id, windowStartIso);
+  }
+
+  private enrichMandateLifecycle(mandate: Mandate, nowMs: number = Date.now()): Mandate {
+    const rateLimit = mandate.rateLimit ?? null;
+    const rateUsedInWindow =
+      rateLimit !== null ? this.getMandateRateUsedInWindow(mandate, nowMs) : null;
+    return {
+      ...mandate,
+      rateLimit,
+      rateUsedInWindow,
+      expiringSoon: computeMandateExpiringSoon(mandate, nowMs),
+      lowBudget: computeMandateLowBudget(mandate),
+    };
+  }
+
+  private enrichSendResponseWithMessageId<
+    T extends {
+      readonly outboxId: string;
+      readonly status: OutboxStatus;
+      readonly messageId?: string;
+      readonly approvalReason?: OutboxApprovalReason;
+      readonly replayed: boolean;
+    },
+  >(response: T, outboxId: string | null, replayed: boolean): T {
+    const targetOutboxId = outboxId ?? response.outboxId;
+    const latestOutbox = this.store.outbox.getById(targetOutboxId);
+    const messageId = latestOutbox?.messageId ?? response.messageId;
+    return {
+      ...response,
+      ...(messageId !== undefined ? { messageId } : {}),
+      replayed,
     };
   }
 

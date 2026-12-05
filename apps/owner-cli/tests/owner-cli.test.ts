@@ -637,4 +637,873 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(errChunks.join('')).toContain('ERR_VALIDATION');
     expect(errChunks.join('')).toContain('--bogus');
   });
+
+  it('documents all V1.1 flags in wa-owner --help and rejects invalid V1.1 CLI flag combinations before calling broker', async () => {
+    const dummySocket = '/tmp/wa-cli-never-connected.sock';
+
+    const helpRun = await execCli(dummySocket, ['--help']);
+    expect(helpRun.result.exitCode).toBe(0);
+    for (const flag of [
+      '--alt-jid',
+      '--read-aliases',
+      '--identity-aliases',
+      '--replaces',
+      '--rate-count',
+      '--rate-period-seconds',
+      '--clear-rate-limit',
+      '--expiring-within-days',
+    ]) {
+      expect(helpRun.stdout, `help should document ${flag}`).toContain(flag);
+    }
+
+    const soonIso = new Date(Date.now() + 86_400_000).toISOString();
+    const invalidCases: readonly { readonly desc: string; readonly args: readonly string[] }[] = [
+      {
+        desc: 'empty --read-aliases value',
+        args: ['token', 'issue', '--name', 't1', '--account', 'bot', '--scope', 'read', '--read-aliases', '', '--json'],
+      },
+      {
+        desc: 'comma-only --read-aliases value',
+        args: ['token', 'issue', '--name', 't1', '--account', 'bot', '--scope', 'read', '--read-aliases', ' , ', '--json'],
+      },
+      {
+        desc: 'empty --identity-aliases value',
+        args: ['token', 'issue', '--name', 't1', '--account', 'bot', '--scope', 'read', '--identity-aliases', '', '--json'],
+      },
+      {
+        desc: 'empty --replaces value',
+        args: ['token', 'issue', '--name', 't1', '--account', 'bot', '--scope', 'read', '--replaces', '   ', '--json'],
+      },
+      {
+        desc: 'empty --alt-jid value on alias add',
+        args: [
+          'alias',
+          'add',
+          '--account',
+          'bot',
+          '--alias',
+          'flor',
+          '--jid',
+          '5491112345678@s.whatsapp.net',
+          '--type',
+          'dm',
+          '--alt-jid',
+          '',
+          '--json',
+        ],
+      },
+      {
+        desc: 'unpaired --rate-count on mandate create',
+        args: [
+          'mandate',
+          'create',
+          '--account',
+          'bot',
+          '--tokens',
+          'tok_1',
+          '--aliases',
+          'als_1',
+          '--actions',
+          'send:text',
+          '--budget',
+          '10',
+          '--expires',
+          soonIso,
+          '--rate-count',
+          '5',
+          '--json',
+        ],
+      },
+      {
+        desc: 'unpaired --rate-period-seconds on mandate create',
+        args: [
+          'mandate',
+          'create',
+          '--account',
+          'bot',
+          '--tokens',
+          'tok_1',
+          '--aliases',
+          'als_1',
+          '--actions',
+          'send:text',
+          '--budget',
+          '10',
+          '--expires',
+          soonIso,
+          '--rate-period-seconds',
+          '3600',
+          '--json',
+        ],
+      },
+      {
+        desc: 'out-of-bounds --rate-count 0 on mandate create',
+        args: [
+          'mandate',
+          'create',
+          '--account',
+          'bot',
+          '--tokens',
+          'tok_1',
+          '--aliases',
+          'als_1',
+          '--actions',
+          'send:text',
+          '--budget',
+          '10',
+          '--expires',
+          soonIso,
+          '--rate-count',
+          '0',
+          '--rate-period-seconds',
+          '3600',
+          '--json',
+        ],
+      },
+      {
+        desc: 'out-of-bounds --rate-period-seconds 59 on mandate create',
+        args: [
+          'mandate',
+          'create',
+          '--account',
+          'bot',
+          '--tokens',
+          'tok_1',
+          '--aliases',
+          'als_1',
+          '--actions',
+          'send:text',
+          '--budget',
+          '10',
+          '--expires',
+          soonIso,
+          '--rate-count',
+          '5',
+          '--rate-period-seconds',
+          '59',
+          '--json',
+        ],
+      },
+      {
+        desc: '--clear-rate-limit rejected on mandate create',
+        args: [
+          'mandate',
+          'create',
+          '--account',
+          'bot',
+          '--tokens',
+          'tok_1',
+          '--aliases',
+          'als_1',
+          '--actions',
+          'send:text',
+          '--budget',
+          '10',
+          '--expires',
+          soonIso,
+          '--clear-rate-limit',
+          '--json',
+        ],
+      },
+      {
+        desc: '--clear-rate-limit combined with --rate-count on mandate renew',
+        args: [
+          'mandate',
+          'renew',
+          '--id',
+          'mnd_1',
+          '--expires',
+          soonIso,
+          '--clear-rate-limit',
+          '--rate-count',
+          '5',
+          '--rate-period-seconds',
+          '3600',
+          '--json',
+        ],
+      },
+      {
+        desc: 'unpaired --rate-count on mandate renew',
+        args: [
+          'mandate',
+          'renew',
+          '--id',
+          'mnd_1',
+          '--expires',
+          soonIso,
+          '--rate-count',
+          '5',
+          '--json',
+        ],
+      },
+      {
+        desc: 'non-positive --expiring-within-days 0 on mandate list',
+        args: ['mandate', 'list', '--account', 'bot', '--expiring-within-days', '0', '--json'],
+      },
+      {
+        desc: 'negative --expiring-within-days on mandate list',
+        args: ['mandate', 'list', '--account', 'bot', '--expiring-within-days', '-3', '--json'],
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const res = await execCli(dummySocket, tc.args);
+      expect(res.result.exitCode, tc.desc).toBe(1);
+      expect((res.json as { error: { code: string } }).error.code, tc.desc).toBe('ERR_VALIDATION');
+    }
+  });
+
+  it('supports V1.1 token scoping/rotation/warnings, DM-only --alt-jid, rolling-rate mandates, and mandate list lifecycle rendering end-to-end', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-v11-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+
+    const slotSecret1 = 'cli-v11-slot-secret-1-0123456789abcd';
+    const slotSecret2 = 'cli-v11-slot-secret-2-0123456789abcd';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [
+        { slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret1 },
+        { slotId: 'slot-2', host: '127.0.0.1', port: 0, secret: slotSecret2 },
+      ],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep1 = broker.slotRpc.getSlotEndpoint('slot-1');
+    const ep2 = broker.slotRpc.getSlotEndpoint('slot-2');
+    if (ep1 === null || ep2 === null) {
+      throw new Error('slot endpoints missing');
+    }
+    const slot1 = await connectFakeSlot(ep1.host, ep1.port, 'slot-1', slotSecret1);
+    const slot2 = await connectFakeSlot(ep2.host, ep2.port, 'slot-2', slotSecret2);
+
+    cleanups.push(async () => {
+      await slot1.close();
+      await slot2.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    // Bootstrap owner step-up factor
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'ops-v11',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    // Account with unknown self-LID initially
+    const acctUnlinkedLid = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'no-lid',
+      '--name',
+      'No LID Yet',
+      '--pn-jid',
+      '5491100001111@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctUnlinkedLid.result.exitCode).toBe(0);
+
+    // Account with known PN + LID
+    const acctBot = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'bot',
+      '--name',
+      'Bot Account',
+      '--pn-jid',
+      '5491100002222@s.whatsapp.net',
+      '--lid-jid',
+      '111222333@lid',
+      '--json',
+    ]);
+    expect(acctBot.result.exitCode).toBe(0);
+
+    // --- 1. alias add / update with --alt-jid ---
+    // Fail-closed: @lid alt-JID when account self-LID is unknown
+    const unknownLidRes = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'no-lid',
+      '--alias',
+      'flor',
+      '--type',
+      'dm',
+      '--name',
+      'Flor',
+      '--jid',
+      '5491112345678@s.whatsapp.net',
+      '--alt-jid',
+      '987654321@lid',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(unknownLidRes.result.exitCode).toBe(1);
+    expect((unknownLidRes.json as { error: { code: string } }).error.code).toBe(
+      'ERR_ACCOUNT_NOT_LINKED',
+    );
+
+    // Fail-closed: group alias with --alt-jid rejected with ERR_VALIDATION
+    const groupAltRes = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'bot',
+      '--alias',
+      'expenses',
+      '--type',
+      'group',
+      '--name',
+      'Expenses',
+      '--jid',
+      '120363000000000001@g.us',
+      '--alt-jid',
+      '987654321@lid',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(groupAltRes.result.exitCode).toBe(1);
+    expect((groupAltRes.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Valid group alias (no --alt-jid)
+    const groupAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'bot',
+      '--alias',
+      'expenses',
+      '--type',
+      'group',
+      '--name',
+      'Expenses',
+      '--jid',
+      '120363000000000001@g.us',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(groupAdd.result.exitCode).toBe(0);
+    const groupAliasId = (groupAdd.json as { alias: { id: string } }).alias.id;
+
+    // Updating group alias with --alt-jid fails with ERR_VALIDATION
+    const groupUpdateAlt = await execCli(socketPath, [
+      'alias',
+      'update',
+      '--id',
+      groupAliasId,
+      '--alt-jid',
+      '987654321@lid',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(groupUpdateAlt.result.exitCode).toBe(1);
+    expect((groupUpdateAlt.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Fail-closed: self-chat --alt-jid rejected with ERR_FORBIDDEN_SELF_CHAT
+    const selfChatAltRes = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'bot',
+      '--alias',
+      'spoof-self',
+      '--type',
+      'dm',
+      '--name',
+      'Spoof Self',
+      '--jid',
+      '5491112345679@s.whatsapp.net',
+      '--alt-jid',
+      '111222333@lid',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(selfChatAltRes.result.exitCode).toBe(1);
+    expect((selfChatAltRes.json as { error: { code: string } }).error.code).toBe(
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+
+    // Valid DM alias with repeatable & comma-separated --alt-jid (including device suffix normalization)
+    const dmAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'bot',
+      '--alias',
+      'flor',
+      '--type',
+      'dm',
+      '--name',
+      'Flor',
+      '--jid',
+      '5491112345678:1@s.whatsapp.net',
+      '--alt-jid',
+      '987654321:3@lid,5491199998888@s.whatsapp.net',
+      '--alt-jid',
+      '987654321@lid',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(dmAdd.result.exitCode).toBe(0);
+    const dmAlias = (dmAdd.json as { alias: { id: string; jid: string; altJids: string[] } }).alias;
+    expect(dmAlias.jid).toBe('5491112345678@s.whatsapp.net');
+    expect(dmAlias.altJids).toEqual(['987654321@lid', '5491199998888@s.whatsapp.net']);
+
+    // Update DM alias --alt-jid under step-up
+    const dmUpdate = await execCli(socketPath, [
+      'alias',
+      'update',
+      '--id',
+      dmAlias.id,
+      '--alt-jid',
+      '987654321@lid',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(dmUpdate.result.exitCode).toBe(0);
+    expect((dmUpdate.json as { alias: { altJids: string[] } }).alias.altJids).toEqual([
+      '987654321@lid',
+    ]);
+
+    // --- 2. token issue with --read-aliases, --identity-aliases, --replaces, and unscoped warning ---
+    // Unscoped read token warns on stderr AND includes warnings[] in --json output
+    const unscopedRead = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'legacy-ro',
+      '--account',
+      'bot',
+      '--scope',
+      'read',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(unscopedRead.result.exitCode).toBe(0);
+    expect(unscopedRead.stderr).toContain('Warning:');
+    expect(unscopedRead.stderr).toContain('--read-aliases');
+    const unscopedReadJson = unscopedRead.json as {
+      record: { id: string; readAliasIds: string[] | null };
+      warnings: string[];
+    };
+    expect(unscopedReadJson.record.readAliasIds).toBeNull();
+    expect(unscopedReadJson.warnings).toHaveLength(1);
+    expect(unscopedReadJson.warnings[0]).toContain('--read-aliases');
+
+    // Unscoped read token in human mode ALSO warns on stderr
+    const unscopedHuman = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'legacy-human',
+      '--account',
+      'bot',
+      '--scope',
+      'read',
+      '--stepup-passphrase',
+      PASSPHRASE,
+    ]);
+    expect(unscopedHuman.result.exitCode).toBe(0);
+    expect(unscopedHuman.stderr).toContain('Warning:');
+    expect(unscopedHuman.stderr).toContain('--read-aliases');
+
+    // Unscoped media:download token ALSO warns
+    const unscopedMedia = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'legacy-media',
+      '--account',
+      'bot',
+      '--scope',
+      'media:download',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(unscopedMedia.result.exitCode).toBe(0);
+    expect(unscopedMedia.stderr).toContain('Warning:');
+    expect((unscopedMedia.json as { warnings: string[] }).warnings).toHaveLength(1);
+
+    // Send-only token without --read-aliases emits NO warning
+    const sendOnlyTok = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'sender-only',
+      '--account',
+      'bot',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(sendOnlyTok.result.exitCode).toBe(0);
+    expect(sendOnlyTok.stderr).toBe('');
+    expect((sendOnlyTok.json as { warnings: string[] }).warnings).toEqual([]);
+
+    // Scoped token with repeatable/comma-separated --read-aliases and --identity-aliases: NO warning
+    const scopedV1 = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'expense-v1',
+      '--account',
+      'bot',
+      '--scope',
+      'read,send:text',
+      '--read-aliases',
+      groupAliasId,
+      '--identity-aliases',
+      `${dmAlias.id},${groupAliasId}`,
+      '--identity-aliases',
+      dmAlias.id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(scopedV1.result.exitCode).toBe(0);
+    expect(scopedV1.stderr).toBe('');
+    const scopedV1Json = scopedV1.json as {
+      record: {
+        id: string;
+        principalId: string;
+        readAliasIds: string[];
+        identityAliasIds: string[];
+      };
+      warnings: string[];
+    };
+    expect(scopedV1Json.warnings).toEqual([]);
+    expect(scopedV1Json.record.readAliasIds).toEqual([groupAliasId]);
+    expect(scopedV1Json.record.identityAliasIds).toEqual([dmAlias.id, groupAliasId]);
+
+    // Rotate token with --replaces <tokenId>: preserves principalId lineage!
+    const scopedV2 = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'expense-v2',
+      '--account',
+      'bot',
+      '--scope',
+      'read,send:text',
+      '--read-aliases',
+      groupAliasId,
+      '--identity-aliases',
+      dmAlias.id,
+      '--replaces',
+      scopedV1Json.record.id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(scopedV2.result.exitCode).toBe(0);
+    expect(scopedV2.stderr).toBe('');
+    const scopedV2Json = scopedV2.json as {
+      record: {
+        id: string;
+        principalId: string;
+        readAliasIds: string[];
+        identityAliasIds: string[];
+      };
+      warnings: string[];
+    };
+    expect(scopedV2Json.record.id).not.toBe(scopedV1Json.record.id);
+    expect(scopedV2Json.record.principalId).toBe(scopedV1Json.record.principalId);
+    expect(scopedV2Json.record.readAliasIds).toEqual([groupAliasId]);
+    expect(scopedV2Json.record.identityAliasIds).toEqual([dmAlias.id]);
+
+    // --replaces nonexistent token fails with ERR_NOT_FOUND
+    const badReplaces = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'bad-rot',
+      '--account',
+      'bot',
+      '--scope',
+      'read',
+      '--read-aliases',
+      groupAliasId,
+      '--replaces',
+      'tok_nonexistent',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(badReplaces.result.exitCode).toBe(1);
+    expect((badReplaces.json as { error: { code: string } }).error.code).toBe('ERR_NOT_FOUND');
+
+    // --- 3. mandate create / renew with rolling rate limits, --clear-rate-limit, and >90-day cap ---
+    const over90Days = new Date(Date.now() + 91 * 86_400_000).toISOString();
+    const tooLongCreate = await execCli(socketPath, [
+      'mandate',
+      'create',
+      '--account',
+      'bot',
+      '--tokens',
+      scopedV2Json.record.id,
+      '--aliases',
+      groupAliasId,
+      '--actions',
+      'send:text',
+      '--budget',
+      '10',
+      '--expires',
+      over90Days,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tooLongCreate.result.exitCode).toBe(1);
+    expect((tooLongCreate.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Create soon-expiring rate-limited mandate (expires in 2 days)
+    const in2Days = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const mRateCreate = await execCli(socketPath, [
+      'mandate',
+      'create',
+      '--account',
+      'bot',
+      '--tokens',
+      scopedV2Json.record.id,
+      '--aliases',
+      groupAliasId,
+      '--actions',
+      'send:text',
+      '--budget',
+      '10',
+      '--expires',
+      in2Days,
+      '--approval-mode',
+      'auto',
+      '--rate-count',
+      '5',
+      '--rate-period-seconds',
+      '3600',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(mRateCreate.result.exitCode).toBe(0);
+    const m1 = (
+      mRateCreate.json as {
+        mandate: {
+          id: string;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          rateUsedInWindow: number | null;
+          expiringSoon: boolean;
+          lowBudget: boolean;
+        };
+      }
+    ).mandate;
+    expect(m1.rateLimit).toEqual({ count: 5, periodSeconds: 3600 });
+    expect(m1.rateUsedInWindow).toBe(0);
+    expect(m1.expiringSoon).toBe(true);
+    expect(m1.lowBudget).toBe(false);
+
+    // Renew with >90-day expiry fails with ERR_VALIDATION
+    const tooLongRenew = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      m1.id,
+      '--expires',
+      over90Days,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tooLongRenew.result.exitCode).toBe(1);
+    expect((tooLongRenew.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Renew without rate flags inherits existing rateLimit (expires in 30 days)
+    const in30Days = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const mRenewKeep = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      m1.id,
+      '--expires',
+      in30Days,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(mRenewKeep.result.exitCode).toBe(0);
+    const m2 = (
+      mRenewKeep.json as {
+        mandate: {
+          id: string;
+          version: number;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          expiringSoon: boolean;
+        };
+      }
+    ).mandate;
+    expect(m2.version).toBe(2);
+    expect(m2.rateLimit).toEqual({ count: 5, periodSeconds: 3600 });
+    expect(m2.expiringSoon).toBe(false);
+
+    // Renew with updated --rate-count + --rate-period-seconds and low budget (budget=1 -> lowBudget=true)
+    const in35Days = new Date(Date.now() + 35 * 86_400_000).toISOString();
+    const mRenewUpdateRate = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      m2.id,
+      '--budget',
+      '1',
+      '--expires',
+      in35Days,
+      '--rate-count',
+      '12',
+      '--rate-period-seconds',
+      '7200',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(mRenewUpdateRate.result.exitCode).toBe(0);
+    const m2b = (
+      mRenewUpdateRate.json as {
+        mandate: {
+          id: string;
+          version: number;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          lowBudget: boolean;
+        };
+      }
+    ).mandate;
+    expect(m2b.version).toBe(3);
+    expect(m2b.rateLimit).toEqual({ count: 12, periodSeconds: 7200 });
+    expect(m2b.lowBudget).toBe(true);
+
+    // Renew with --clear-rate-limit clears rateLimit to null
+    const in45Days = new Date(Date.now() + 45 * 86_400_000).toISOString();
+    const mRenewClear = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      m2b.id,
+      '--expires',
+      in45Days,
+      '--clear-rate-limit',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(mRenewClear.result.exitCode).toBe(0);
+    const m3 = (
+      mRenewClear.json as {
+        mandate: {
+          id: string;
+          version: number;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          rateUsedInWindow: number | null;
+        };
+      }
+    ).mandate;
+    expect(m3.version).toBe(4);
+    expect(m3.rateLimit).toBeNull();
+    expect(m3.rateUsedInWindow).toBeNull();
+
+    // Record one outbox usage against m1 so rateUsedInWindow === 1
+    broker.store.outbox.create({
+      accountId: 'bot',
+      aliasId: groupAliasId,
+      tokenId: scopedV2Json.record.id,
+      mandateId: m1.id,
+      action: 'send:text',
+      initialStatus: 'queued',
+      idempotencyKey: 'v11-cli-rate-1',
+      payload: { action: 'send:text', text: 'hello' },
+    });
+
+    // --- 4. mandate list --expiring-within-days + human & JSON lifecycle rendering ---
+    const expiringJson = await execCli(socketPath, [
+      'mandate',
+      'list',
+      '--account',
+      'bot',
+      '--expiring-within-days',
+      '7',
+      '--json',
+    ]);
+    expect(expiringJson.result.exitCode).toBe(0);
+    const expiringMandates = (
+      expiringJson.json as {
+        mandates: {
+          id: string;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          rateUsedInWindow: number | null;
+          expiringSoon: boolean;
+          lowBudget: boolean;
+        }[];
+      }
+    ).mandates;
+    expect(expiringMandates.map((m) => m.id)).toEqual([m1.id]);
+    expect(expiringMandates[0]).toMatchObject({
+      id: m1.id,
+      rateLimit: { count: 5, periodSeconds: 3600 },
+      rateUsedInWindow: 1,
+      expiringSoon: true,
+      lowBudget: false,
+    });
+
+    // Human-readable output renders rateLimit, rateUsedInWindow, expiringSoon, lowBudget
+    const allHuman = await execCli(socketPath, ['mandate', 'list', '--account', 'bot']);
+    expect(allHuman.result.exitCode).toBe(0);
+    expect(allHuman.stdout).toContain(`Mandates for account 'bot' (4):`);
+    expect(allHuman.stdout).toContain(m1.id);
+    expect(allHuman.stdout).toContain('rateLimit=5/3600s');
+    expect(allHuman.stdout).toContain('rateUsedInWindow=1');
+    expect(allHuman.stdout).toContain('expiringSoon=true');
+    expect(allHuman.stdout).toContain('lowBudget=false');
+    expect(allHuman.stdout).toContain(m2b.id);
+    expect(allHuman.stdout).toContain('rateLimit=12/7200s');
+    expect(allHuman.stdout).toContain('lowBudget=true');
+    expect(allHuman.stdout).toContain(m3.id);
+    expect(allHuman.stdout).toContain('rateLimit=none');
+    expect(allHuman.stdout).toContain('rateUsedInWindow=n/a');
+  });
 });

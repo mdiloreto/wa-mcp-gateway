@@ -20,15 +20,21 @@
 
 ## 1. Issue a Scoped Capability Token
 
-As the host **owner** user, issue a least-privilege token bound to the specific account(s) and scope(s) the agent needs:
+As the host **owner** user, issue a least-privilege token bound to the specific account(s), scope(s), and alias(es) the agent needs (`--read-aliases` restricts read/media access fail-closed; `--identity-aliases` enables group `participantAliasId` visibility without granting DM read access; omit `--read-aliases` only for legacy account-wide read, which prints an explicit operator warning):
 
 ```bash
 wa-owner token issue \
   --name claude-agent \
   --account acct_main \
   --scope read,mandates:read,send:text \
+  --read-aliases <groupAliasId> \
+  --identity-aliases <memberDmAliasId> \
   --stepup-code <6-digit-totp>
 ```
+
+When rotating a token for a running agent or agent-mesh worker, pass `--replaces <oldTokenId>` so the replacement token inherits the same `principalId` and in-flight idempotency keys deduplicate cleanly across rotation.
+
+> **Pull-Only, Domain-Agnostic Integration & Startup Capability Check**: `wa-mcp-gateway` is strictly pull-only (no webhooks, push callbacks, routing tables, or domain schemas). Downstream agent-mesh SDKs should call `wa_accounts_list` at startup to verify `gatewayCapabilities` (all 8 V1.1 capability strings) plus their own `readAliasIds` and `identityAliasIds`, failing closed if required capabilities or alias scopes are missing.
 
 Store the one-time printed token inside the target **agent OS user's** private directory with mode `0600`:
 
@@ -196,15 +202,15 @@ mcp_servers:
 
 | Tool | Required `TokenScope` | Key Constraints |
 | --- | --- | --- |
-| `wa_accounts_list` | `read` | Returns only accounts in caller's token scope. |
-| `wa_aliases_list` | `read` | Returns opaque aliases only; never exposes raw JIDs. |
-| `wa_messages_list` | `read` | Max 100 items; all inbound fields wrapped with `untrusted: true` and Unicode-sanitized. |
-| `wa_messages_wait` | `read` | Opaque monotonic `cursor`; `timeoutSeconds` ≤ 45; empty timeout does not add token taint; client abort releases broker waiter immediately. |
-| `wa_outbox_status` | `read` | Inspects 11-state outbox item status for an authorized account. |
-| `wa_mandates_list` | `mandates:read` | Lists token-bound mandates, budgets, actions, and approval modes. |
-| `wa_send_text` | `send:text` | Requires `idempotencyKey`; rejects extra fields (e.g. `rawJid`) with `ERR_VALIDATION`. |
-| `wa_send_media` | `send:media` | Requires `idempotencyKey` and a caller-owned `mediaRef`; defaults to `pending_approval`. |
-| `wa_menu_reply` | `send:menu` | Requires `idempotencyKey`; best-effort with `ERR_UNSUPPORTED_OPERATION` fallback. |
+| `wa_accounts_list` | `read` | Returns accounts in caller's token scope plus V1.1 `gatewayCapabilities`, `readAliasIds`, and `identityAliasIds`. |
+| `wa_aliases_list` | `read` | Returns opaque aliases permitted by `readAliasIds` only; never exposes raw JIDs. |
+| `wa_messages_list` | `read` | Max 100 items; accepts optional `aliasId` or `aliasIds` (`1..64`, mutually exclusive); returns `origin`, scoped `participantAliasId`, same-chat `quotedMessageId`, per-alias `cursorExpired`, and `untrusted: true` Unicode-sanitized fields. |
+| `wa_messages_wait` | `read` | Opaque monotonic `cursor`; `timeoutSeconds` ≤ 45; accepts optional `aliasId` or `aliasIds` (`1..64`, mutually exclusive) with server-side waiter filtering; returns `cursorExpired` with advanced cursor on expiration; empty timeout does not add token taint; client abort releases broker waiter immediately. |
+| `wa_outbox_status` | `read` | Inspects 11-state outbox item status for an authorized account; scoped to caller principal or `readAliasIds` (oracle-free `ERR_FORBIDDEN`). |
+| `wa_mandates_list` | `mandates:read` | Lists token-bound mandates, budgets, actions, approval modes, rolling `rateLimit` / `rateUsedInWindow`, `expiringSoon`, and `lowBudget`. |
+| `wa_send_text` | `send:text` | Requires `idempotencyKey` (principal-scoped across `--replaces` rotation); returns canonical `messageId` once claimed/dispatched; rejects extra fields (e.g. `rawJid`) with `ERR_VALIDATION`. |
+| `wa_send_media` | `send:media` | Requires `idempotencyKey` and a caller-owned `mediaRef`; returns canonical `messageId` once claimed/dispatched; defaults to `pending_approval`. |
+| `wa_menu_reply` | `send:menu` | Requires `idempotencyKey`; returns canonical `messageId` once claimed/dispatched; best-effort with `ERR_UNSUPPORTED_OPERATION` fallback. |
 | `wa_media_stage` | `media:stage` | Max `4 MiB` decoded (`ERR_MEDIA_TOO_LARGE` / `HTTP 422`); safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`). |
-| `wa_media_download` | `media:download` | Policy-gated; magic-byte verified; max `4 MiB` decoded; durably taints token. |
+| `wa_media_download` | `media:download` | Policy- and `readAliasIds`-gated (oracle-free `ERR_FORBIDDEN`); magic-byte verified; max `4 MiB` decoded; durably taints token. |
 | `wa_outbox_cancel` | `outbox:cancel` | Atomically cancels only `pending_approval` or `queued` outbox items. |

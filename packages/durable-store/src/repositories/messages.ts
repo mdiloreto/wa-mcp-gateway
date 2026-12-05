@@ -2,6 +2,7 @@ import {
   AgentMessageMediaMetaSchema,
   GatewayError,
   MAX_WAIT_MESSAGES,
+  MessageOriginSchema,
   UntrustedInboundFieldsSchema,
   type UntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
@@ -11,10 +12,54 @@ import type {
   AgentMessageMediaMeta,
   AppendMessageInput,
   ObservedInteractiveMenu,
+  SameChatQuoteRef,
   StoredMessageRecord,
 } from '../types.js';
 
 export const DEFAULT_MAX_MESSAGES_PER_CHAT = 500;
+
+export function formatSameChatQuoteKey(aliasId: string, quotedMessageId: string): string {
+  return `${aliasId}\0${quotedMessageId}`;
+}
+
+export interface AliasScopeFilterOptions {
+  readonly aliasId?: string;
+  readonly aliasIds?: readonly string[];
+  readonly allowedAliasIds?: readonly string[];
+}
+
+/**
+ * Combines explicit `aliasId` / `aliasIds` filters with an optional caller `allowedAliasIds`
+ * scope. Returns `null` only when both explicit filter and caller scope are unscoped.
+ * Returns an empty array `[]` when the caller has zero authorized aliases (fail-closed).
+ */
+export function resolveEffectiveAliasIds(
+  options?: AliasScopeFilterOptions,
+): readonly string[] | null {
+  if (options?.aliasId !== undefined && options.aliasIds !== undefined) {
+    throw new GatewayError('ERR_VALIDATION', 'Cannot specify both aliasId and aliasIds', {
+      fields: ['aliasId', 'aliasIds'],
+    });
+  }
+
+  let requested: string[] | null = null;
+  if (options?.aliasId !== undefined) {
+    requested = [options.aliasId];
+  } else if (options?.aliasIds !== undefined) {
+    requested = [...new Set(options.aliasIds)];
+  }
+
+  const allowed =
+    options?.allowedAliasIds !== undefined ? new Set(options.allowedAliasIds) : null;
+
+  if (requested === null) {
+    return allowed === null ? null : [...allowed];
+  }
+  if (allowed === null) {
+    return requested;
+  }
+  return requested.filter((id) => allowed.has(id));
+}
 
 interface DecodedCursorPayload {
   readonly v: 1;
@@ -82,6 +127,9 @@ interface MessageRow {
   readonly message_id: string;
   readonly account_seq: number;
   readonly direction: string;
+  readonly origin: string;
+  readonly participant_alias_id: string | null;
+  readonly quoted_message_id: string | null;
   readonly timestamp: string;
   readonly fields_json: string;
   readonly media_meta_json: string | null;
@@ -108,6 +156,9 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
     accountId: row.account_id,
     aliasId: row.alias_id,
     direction: row.direction === 'outbound' ? 'outbound' : 'inbound',
+    origin: MessageOriginSchema.parse(row.origin),
+    ...(row.participant_alias_id !== null ? { participantAliasId: row.participant_alias_id } : {}),
+    ...(row.quoted_message_id !== null ? { quotedMessageId: row.quoted_message_id } : {}),
     timestamp: row.timestamp,
     cursor: encodeMessageCursor(row.account_id, row.account_seq),
     untrusted: true,
@@ -122,6 +173,11 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
 export interface MessagesRepositoryOptions {
   readonly maxMessagesPerChat?: number;
   readonly onMessageCommitted?: (record: StoredMessageRecord) => void;
+}
+
+export interface CursorExpirationEvaluation {
+  readonly cursorExpired: boolean;
+  readonly effectiveMaxPrunedSeq: number;
 }
 
 export class MessagesRepository {
@@ -143,8 +199,53 @@ export class MessagesRepository {
   }
 
   /**
+   * Advances both per-alias prune watermarks (`alias_prune_watermarks`) and account-level
+   * `min_retained_seq` inside the active SQLite transaction whenever messages are deleted.
+   */
+  private recordPrunedWatermarks(
+    prunedGroups: readonly {
+      readonly accountId: string;
+      readonly aliasId: string;
+      readonly maxSeq: number;
+    }[],
+  ): void {
+    if (prunedGroups.length === 0) {
+      return;
+    }
+
+    const upsertWatermark = this.database.db.prepare(
+      `INSERT INTO alias_prune_watermarks (account_id, alias_id, max_pruned_seq)
+       VALUES (?, ?, ?)
+       ON CONFLICT(account_id, alias_id) DO UPDATE SET
+         max_pruned_seq = MAX(max_pruned_seq, excluded.max_pruned_seq)`,
+    );
+    const updateMinRetained = this.database.db.prepare(
+      `UPDATE account_message_counters
+       SET min_retained_seq = MAX(min_retained_seq, ?)
+       WHERE account_id = ?`,
+    );
+
+    const maxByAccount = new Map<string, number>();
+    for (const group of prunedGroups) {
+      if (group.maxSeq < 1) {
+        continue;
+      }
+      upsertWatermark.run(group.accountId, group.aliasId, group.maxSeq);
+      const prev = maxByAccount.get(group.accountId) ?? 0;
+      if (group.maxSeq > prev) {
+        maxByAccount.set(group.accountId, group.maxSeq);
+      }
+    }
+
+    for (const [accountId, maxSeq] of maxByAccount.entries()) {
+      updateMinRetained.run(maxSeq + 1, accountId);
+    }
+  }
+
+  /**
    * Appends a sanitized message with a strictly monotonic per-account sequence number,
-   * enforces the bounded per-chat retention cap, and notifies reactive waiters AFTER commit.
+   * enforces the bounded per-chat retention cap (updating prune watermarks + min_retained_seq),
+   * and notifies reactive waiters AFTER commit.
    */
   public append(input: AppendMessageInput): {
     readonly record: StoredMessageRecord;
@@ -153,6 +254,9 @@ export class MessagesRepository {
     const validatedFields = UntrustedInboundFieldsSchema.parse(input.fields);
     const validatedMedia =
       input.media !== undefined ? AgentMessageMediaMetaSchema.parse(input.media) : null;
+    const validatedOrigin = MessageOriginSchema.parse(input.origin ?? 'device');
+    const participantAliasId = input.participantAliasId ?? null;
+    const quotedMessageId = input.quotedMessageId ?? null;
     const now = input.now ?? new Date().toISOString();
 
     const outcome = this.database.transaction(() => {
@@ -197,8 +301,9 @@ export class MessagesRepository {
         .prepare(
           `INSERT INTO messages (
             id, account_id, alias_id, message_id, account_seq, direction,
+            origin, participant_alias_id, quoted_message_id,
             timestamp, fields_json, media_meta_json, interactive_menu_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           rowId,
@@ -207,6 +312,9 @@ export class MessagesRepository {
           input.messageId,
           nextSeq,
           input.direction,
+          validatedOrigin,
+          participantAliasId,
+          quotedMessageId,
           input.timestamp,
           JSON.stringify(validatedFields),
           validatedMedia !== null ? JSON.stringify(validatedMedia) : null,
@@ -214,10 +322,12 @@ export class MessagesRepository {
           now,
         );
 
-      // Enforce bounded per-chat message retention while keeping account_seq strictly monotonic.
-      this.database.db
+      // Enforce bounded per-chat message retention while keeping account_seq strictly monotonic
+      // and advancing per-alias prune watermarks + min_retained_seq atomically.
+      const prunedMaxRow = this.database.db
         .prepare(
-          `DELETE FROM messages
+          `SELECT MAX(account_seq) AS max_seq
+           FROM messages
            WHERE account_id = ?
              AND alias_id = ?
              AND id NOT IN (
@@ -227,13 +337,30 @@ export class MessagesRepository {
                LIMIT ?
              )`,
         )
-        .run(
+        .get(
           input.accountId,
           input.aliasId,
           input.accountId,
           input.aliasId,
           this.maxMessagesPerChat,
-        );
+        ) as { max_seq: number | null } | undefined;
+
+      if (prunedMaxRow !== undefined && prunedMaxRow.max_seq !== null) {
+        this.database.db
+          .prepare(
+            `DELETE FROM messages
+             WHERE account_id = ? AND alias_id = ? AND account_seq <= ?`,
+          )
+          .run(input.accountId, input.aliasId, prunedMaxRow.max_seq);
+
+        this.recordPrunedWatermarks([
+          {
+            accountId: input.accountId,
+            aliasId: input.aliasId,
+            maxSeq: prunedMaxRow.max_seq,
+          },
+        ]);
+      }
 
       const created = this.database.db
         .prepare('SELECT * FROM messages WHERE id = ?')
@@ -256,11 +383,71 @@ export class MessagesRepository {
     return outcome;
   }
 
+  /**
+   * TTL purge path: deletes stored messages with `created_at < beforeIso` (optionally scoped
+   * to a single account) and atomically advances `alias_prune_watermarks` + `min_retained_seq`.
+   */
+  public purgeOlderThan(beforeIso: string, accountId?: string): number {
+    return this.database.transaction(() => {
+      const grouped = this.database.db
+        .prepare(
+          `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+           FROM messages
+           WHERE created_at < ?
+             AND (? IS NULL OR account_id = ?)
+           GROUP BY account_id, alias_id`,
+        )
+        .all(beforeIso, accountId ?? null, accountId ?? null) as {
+        account_id: string;
+        alias_id: string;
+        max_seq: number;
+      }[];
+
+      if (grouped.length === 0) {
+        return 0;
+      }
+
+      const result = this.database.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE created_at < ?
+             AND (? IS NULL OR account_id = ?)`,
+        )
+        .run(beforeIso, accountId ?? null, accountId ?? null);
+
+      this.recordPrunedWatermarks(
+        grouped.map((g) => ({
+          accountId: g.account_id,
+          aliasId: g.alias_id,
+          maxSeq: g.max_seq,
+        })),
+      );
+
+      return Number(result.changes);
+    });
+  }
+
   public getLastSeq(accountId: string): number {
     const row = this.database.db
       .prepare('SELECT last_seq FROM account_message_counters WHERE account_id = ?')
       .get(accountId) as { last_seq: number } | undefined;
     return row?.last_seq ?? 0;
+  }
+
+  public getMinRetainedSeq(accountId: string): number {
+    const row = this.database.db
+      .prepare('SELECT min_retained_seq FROM account_message_counters WHERE account_id = ?')
+      .get(accountId) as { min_retained_seq: number } | undefined;
+    return row?.min_retained_seq ?? 1;
+  }
+
+  public getAliasPruneWatermark(accountId: string, aliasId: string): number {
+    const row = this.database.db
+      .prepare(
+        'SELECT max_pruned_seq FROM alias_prune_watermarks WHERE account_id = ? AND alias_id = ?',
+      )
+      .get(accountId, aliasId) as { max_pruned_seq: number } | undefined;
+    return row?.max_pruned_seq ?? 0;
   }
 
   public getCurrentCursor(accountId: string): string {
@@ -274,23 +461,68 @@ export class MessagesRepository {
     return row === undefined ? null : mapRowToMessage(row);
   }
 
+  /**
+   * Evaluates whether a caller's cursor sequence has fallen behind retention/TTL pruning.
+   * - Scoped/filtered queries (`effectiveAliasIds !== null`) inspect ONLY `alias_prune_watermarks`
+   *   for the effective alias set (zero cross-alias noise or side channel).
+   * - Legacy unscoped queries (`effectiveAliasIds === null`) inspect `min_retained_seq`.
+   */
+  public evaluateCursorExpiration(
+    accountId: string,
+    afterSeq: number,
+    effectiveAliasIds: readonly string[] | null,
+  ): CursorExpirationEvaluation {
+    if (effectiveAliasIds !== null) {
+      if (effectiveAliasIds.length === 0) {
+        return { cursorExpired: false, effectiveMaxPrunedSeq: 0 };
+      }
+      const placeholders = effectiveAliasIds.map(() => '?').join(', ');
+      const row = this.database.db
+        .prepare(
+          `SELECT MAX(max_pruned_seq) AS max_pruned
+           FROM alias_prune_watermarks
+           WHERE account_id = ? AND alias_id IN (${placeholders})`,
+        )
+        .get(accountId, ...effectiveAliasIds) as { max_pruned: number | null } | undefined;
+      const effectiveMaxPrunedSeq = row?.max_pruned ?? 0;
+      return {
+        cursorExpired: afterSeq > 0 && effectiveMaxPrunedSeq > afterSeq,
+        effectiveMaxPrunedSeq,
+      };
+    }
+
+    const minRetainedSeq = this.getMinRetainedSeq(accountId);
+    const effectiveMaxPrunedSeq = Math.max(0, minRetainedSeq - 1);
+    return {
+      cursorExpired: afterSeq > 0 && minRetainedSeq > afterSeq + 1,
+      effectiveMaxPrunedSeq,
+    };
+  }
+
   public listAfterSeq(
     accountId: string,
     afterSeq: number,
-    options?: { readonly aliasId?: string; readonly limit?: number },
+    options?: AliasScopeFilterOptions & { readonly limit?: number },
   ): StoredMessageRecord[] {
     const limit = Math.min(Math.max(options?.limit ?? MAX_WAIT_MESSAGES, 1), MAX_WAIT_MESSAGES);
+    const effectiveAliasIds = resolveEffectiveAliasIds(options);
+
+    if (effectiveAliasIds !== null && effectiveAliasIds.length === 0) {
+      return [];
+    }
 
     const rows = (
-      options?.aliasId !== undefined
+      effectiveAliasIds !== null
         ? this.database.db
             .prepare(
               `SELECT * FROM messages
-               WHERE account_id = ? AND alias_id = ? AND account_seq > ?
+               WHERE account_id = ?
+                 AND alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})
+                 AND account_seq > ?
                ORDER BY account_seq ASC
                LIMIT ?`,
             )
-            .all(accountId, options.aliasId, afterSeq, limit)
+            .all(accountId, ...effectiveAliasIds, afterSeq, limit)
         : this.database.db
             .prepare(
               `SELECT * FROM messages
@@ -304,29 +536,132 @@ export class MessagesRepository {
     return rows.map(mapRowToMessage);
   }
 
-  public list(options: {
-    readonly accountId: string;
-    readonly aliasId?: string;
-    readonly cursor?: string;
-    readonly limit?: number;
-  }): { readonly messages: StoredMessageRecord[]; readonly nextCursor: string | null } {
+  public list(
+    options: AliasScopeFilterOptions & {
+      readonly accountId: string;
+      readonly cursor?: string;
+      readonly limit?: number;
+    },
+  ): {
+    readonly messages: StoredMessageRecord[];
+    readonly nextCursor: string | null;
+    readonly cursorExpired: boolean;
+  } {
+    const effectiveAliasIds = resolveEffectiveAliasIds(options);
     const afterSeq =
       options.cursor !== undefined ? decodeMessageCursor(options.cursor, options.accountId) : 0;
 
+    const { cursorExpired, effectiveMaxPrunedSeq } = this.evaluateCursorExpiration(
+      options.accountId,
+      afterSeq,
+      effectiveAliasIds,
+    );
+
     const messages = this.listAfterSeq(options.accountId, afterSeq, {
       ...(options.aliasId !== undefined ? { aliasId: options.aliasId } : {}),
+      ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
+      ...(options.allowedAliasIds !== undefined
+        ? { allowedAliasIds: options.allowedAliasIds }
+        : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     });
 
     const lastMessage = messages[messages.length - 1];
-    const nextCursor =
-      lastMessage !== undefined
-        ? lastMessage.cursor
-        : options.cursor ?? (this.getLastSeq(options.accountId) > 0 ? this.getCurrentCursor(options.accountId) : null);
+    let nextCursor: string | null;
+    if (cursorExpired) {
+      const advancedSeq = Math.max(afterSeq, effectiveMaxPrunedSeq, lastMessage?.seq ?? 0);
+      nextCursor = encodeMessageCursor(options.accountId, advancedSeq);
+    } else if (lastMessage !== undefined) {
+      nextCursor = lastMessage.cursor;
+    } else if (effectiveAliasIds !== null && effectiveAliasIds.length === 0) {
+      nextCursor = options.cursor ?? null;
+    } else {
+      nextCursor =
+        options.cursor ??
+        (this.getLastSeq(options.accountId) > 0 ? this.getCurrentCursor(options.accountId) : null);
+    }
 
     return {
       messages,
       nextCursor,
+      cursorExpired,
     };
+  }
+
+  /**
+   * Batched same-chat quote verification across both `messages` and `outbox` on
+   * `(account_id, alias_id, message_id)`. Returns a `Set<string>` of verified keys
+   * formatted via `formatSameChatQuoteKey(aliasId, quotedMessageId)`.
+   */
+  public verifySameChatQuotedMessageIds(
+    accountId: string,
+    pairs: readonly SameChatQuoteRef[],
+  ): Set<string> {
+    const verified = new Set<string>();
+    if (pairs.length === 0) {
+      return verified;
+    }
+
+    const dedupedPairs: SameChatQuoteRef[] = [];
+    const seen = new Set<string>();
+    for (const pair of pairs) {
+      if (pair.aliasId.length === 0 || pair.quotedMessageId.length === 0) {
+        continue;
+      }
+      const key = formatSameChatQuoteKey(pair.aliasId, pair.quotedMessageId);
+      if (!seen.has(key)) {
+        seen.add(key);
+        dedupedPairs.push(pair);
+      }
+    }
+
+    if (dedupedPairs.length === 0) {
+      return verified;
+    }
+
+    // Chunk at 200 pairs per query so parameter count stays well below SQLite's bind limit.
+    const CHUNK_SIZE = 200;
+    for (let offset = 0; offset < dedupedPairs.length; offset += CHUNK_SIZE) {
+      const chunk = dedupedPairs.slice(offset, offset + CHUNK_SIZE);
+      const byAlias = new Map<string, string[]>();
+      for (const pair of chunk) {
+        const list = byAlias.get(pair.aliasId);
+        if (list !== undefined) {
+          list.push(pair.quotedMessageId);
+        } else {
+          byAlias.set(pair.aliasId, [pair.quotedMessageId]);
+        }
+      }
+
+      const aliasPredicates: string[] = [];
+      const predicateParams: string[] = [];
+      for (const [aliasId, messageIds] of byAlias.entries()) {
+        const placeholders = messageIds.map(() => '?').join(', ');
+        aliasPredicates.push(`(alias_id = ? AND message_id IN (${placeholders}))`);
+        predicateParams.push(aliasId, ...messageIds);
+      }
+
+      const conditionSql = aliasPredicates.join(' OR ');
+      const sql = `
+        SELECT alias_id, message_id FROM messages
+        WHERE account_id = ? AND (${conditionSql})
+        UNION
+        SELECT alias_id, message_id FROM outbox
+        WHERE account_id = ? AND (${conditionSql})
+      `;
+
+      const rows = this.database.db
+        .prepare(sql)
+        .all(accountId, ...predicateParams, accountId, ...predicateParams) as {
+        alias_id: string;
+        message_id: string;
+      }[];
+
+      for (const row of rows) {
+        verified.add(formatSameChatQuoteKey(row.alias_id, row.message_id));
+      }
+    }
+
+    return verified;
   }
 }

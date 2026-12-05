@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import { AGENT_API_V1_PATHS, sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
+import {
+  AGENT_API_V1_PATHS,
+  GATEWAY_V1_1_CAPABILITIES,
+  sanitizeUntrustedInboundFields,
+} from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createStepUpCred,
@@ -607,5 +611,598 @@ describe('Broker Agent HTTP API v1', () => {
     expect(dlBody.mimeType).toBe('image/png');
     expect(dlBody.sha256).toBe(createHash('sha256').update(pngBytes).digest('hex'));
     expect(Buffer.from(dlBody.contentBase64, 'base64').equals(pngBytes)).toBe(true);
+  });
+
+  it('enforces V1.1 fail-closed readAliasIds, multi-account zero-read, oracle-free ERR_FORBIDDEN (alias/media/outbox), identityAliasIds group projection, cross-chat quote stripping, and per-alias cursorExpired', async () => {
+    const { harness: h, slot1, aliasId: aliceAliasId, fullToken, pngBytes } = await setupAgentWorld();
+
+    // Register extra aliases on acct-1 (bob DM + expenses group) and acct-2 (secret DM)
+    const addAlias = async (
+      accountId: string,
+      alias: string,
+      jid: string,
+      type: 'dm' | 'group',
+    ) => {
+      const params = {
+        accountId,
+        alias,
+        jid,
+        type,
+        displayName: alias,
+        allowlisted: true,
+      };
+      return h.broker.core.ownerAddAlias({
+        ...params,
+        stepUp: await createStepUpCred(h.socketPath, 'alias:add', params),
+      });
+    };
+
+    const bobAlias = await addAlias('acct-1', 'bob', '15553334444@s.whatsapp.net', 'dm');
+    const expensesGroup = await addAlias('acct-1', 'expenses', '120363888001@g.us', 'group');
+    const acct2Secret = await addAlias('acct-2', 'secret-dm', '15554445555@s.whatsapp.net', 'dm');
+
+    // Persist a message on acct-2 so we can verify zero-read on multi-account scoped token
+    h.broker.store.messages.append({
+      accountId: 'acct-2',
+      aliasId: acct2Secret.id,
+      messageId: 'acct2-msg-1',
+      direction: 'inbound',
+      origin: 'device',
+      timestamp: new Date().toISOString(),
+      fields: sanitizeUntrustedInboundFields({ text: 'Hidden on acct-2' }),
+    });
+
+    // Issue a multi-account scoped token:
+    // - accountIds: ['acct-1', 'acct-2']
+    // - readAliasIds: [expensesGroup.id] (ZERO aliases on acct-2!)
+    // - identityAliasIds: [aliceAliasId] (can see Alice as group participant, CANNOT read Alice DM!)
+    const scopedTokParams = {
+      name: 'expense-scoped',
+      accountIds: ['acct-1', 'acct-2'],
+      scopes: ['read' as const, 'media:download' as const, 'mandates:read' as const],
+      expiresAt: null,
+      readAliasIds: [expensesGroup.id],
+      identityAliasIds: [aliceAliasId],
+    };
+    const scopedTok = h.broker.core.ownerIssueToken({
+      ...scopedTokParams,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', scopedTokParams),
+    });
+
+    // Grant media:download mandate covering expensesGroup for scopedTok
+    const mParams = {
+      accountId: 'acct-1',
+      tokenIds: [scopedTok.record.id],
+      aliasIds: [expensesGroup.id],
+      actions: ['media:download' as const],
+      budgetTotal: 10,
+      expiresAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+      approvalMode: 'auto' as const,
+      rateLimit: { count: 5, periodSeconds: 300 },
+    };
+    h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+
+    // 1. /v1/accounts exposes readAliasIds, identityAliasIds, and all 8 V1.1 gatewayCapabilities
+    const acctsRes = await agentFetch(h.baseUrl, 'GET', AGENT_API_V1_PATHS.accountsList, scopedTok.token);
+    expect(acctsRes.status).toBe(200);
+    expect(acctsRes.body).toMatchObject({
+      gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+      readAliasIds: [expensesGroup.id],
+      identityAliasIds: [aliceAliasId],
+    });
+
+    // /v1/token/introspect exposes readAliasIds, identityAliasIds, principalId
+    const introRes = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.tokenIntrospect,
+      scopedTok.token,
+      {},
+    );
+    expect(introRes.status).toBe(200);
+    expect(introRes.body).toMatchObject({
+      tokenId: scopedTok.record.id,
+      readAliasIds: [expensesGroup.id],
+      identityAliasIds: [aliceAliasId],
+      principalId: scopedTok.record.principalId,
+    });
+
+    // 2. /v1/aliases returns ONLY [expensesGroup] on acct-1 and [] (zero-read!) on acct-2
+    const acct1Aliases = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.aliasesList}?accountId=acct-1`,
+      scopedTok.token,
+    );
+    expect(acct1Aliases.status).toBe(200);
+    expect((acct1Aliases.body as { aliases: { id: string }[] }).aliases.map((a) => a.id)).toEqual([
+      expensesGroup.id,
+    ]);
+
+    const acct2Aliases = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.aliasesList}?accountId=acct-2`,
+      scopedTok.token,
+    );
+    expect(acct2Aliases.status).toBe(200);
+    expect((acct2Aliases.body as { aliases: unknown[] }).aliases).toEqual([]);
+
+    // Multi-account zero-read on /v1/messages & /v1/messages/wait for acct-2 (never falls back to account-wide!)
+    const acct2Msgs = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-2`,
+      scopedTok.token,
+    );
+    expect(acct2Msgs.status).toBe(200);
+    expect(acct2Msgs.body).toMatchObject({
+      accountId: 'acct-2',
+      messages: [],
+      cursorExpired: false,
+    });
+
+    const acct2Wait = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.messagesWait,
+      scopedTok.token,
+      { accountId: 'acct-2', timeoutSeconds: 10 },
+    );
+    expect(acct2Wait.status).toBe(200);
+    expect(acct2Wait.body).toMatchObject({
+      accountId: 'acct-2',
+      messages: [],
+      cursorExpired: false,
+    });
+
+    // Explicit alias on acct-2 returns 403 ERR_FORBIDDEN
+    const acct2Explicit = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-2&aliasId=${acct2Secret.id}`,
+      scopedTok.token,
+    );
+    expect(acct2Explicit.status).toBe(403);
+    expect((acct2Explicit.body as { code: string }).code).toBe('ERR_FORBIDDEN');
+
+    // 3. Oracle-free alias read check: existing unauthorized alias (alice) vs nonexistent alias return byte-for-byte identical 403 ERR_FORBIDDEN!
+    const unauthMsg = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&aliasId=${aliceAliasId}`,
+      scopedTok.token,
+    );
+    const missingMsg = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&aliasId=als_does_not_exist`,
+      scopedTok.token,
+    );
+    expect(unauthMsg.status).toBe(403);
+    expect(missingMsg.status).toBe(403);
+    expect(unauthMsg.body).toEqual(missingMsg.body);
+    expect((unauthMsg.body as { code: string }).code).toBe('ERR_FORBIDDEN');
+
+    // Mutual exclusivity of aliasId vs aliasIds on both GET /v1/messages and POST /v1/messages/wait
+    const bothList = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&aliasId=${expensesGroup.id}&aliasIds=${expensesGroup.id}`,
+      scopedTok.token,
+    );
+    expect(bothList.status).toBe(400);
+    expect((bothList.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    const bothWait = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.messagesWait,
+      scopedTok.token,
+      {
+        accountId: 'acct-1',
+        aliasId: expensesGroup.id,
+        aliasIds: [expensesGroup.id],
+        timeoutSeconds: 5,
+      },
+    );
+    expect(bothWait.status).toBe(400);
+    expect((bothWait.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // 4. Group participant projection (identityAliasIds vs readAliasIds) + same-chat vs cross-chat quote stripping!
+    // Emit a DM message in Alice's chat (unauthorized for scopedTok) and a group message in expensesGroup
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'ALICEDM0001',
+        remoteJid: '15552223333@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'Private Alice DM' }),
+        hasMedia: true,
+        mediaMimeType: 'image/png',
+        mediaSizeBytes: pngBytes.byteLength,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'GRPMSG0001',
+        remoteJid: '120363888001@g.us',
+        participantJid: '15552223333@s.whatsapp.net', // Alice (in identityAliasIds)
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'Alice in group' }),
+        hasMedia: true,
+        mediaMimeType: 'image/png',
+        mediaSizeBytes: pngBytes.byteLength,
+      },
+    });
+    await waitFor(
+      () =>
+        h.broker.store.messages.getByMessageId('acct-1', 'ALICEDM0001') !== null &&
+        h.broker.store.messages.getByMessageId('acct-1', 'GRPMSG0001') !== null,
+      'initial DM and group messages persisted',
+    );
+
+    // Bob in group quoting GRPMSG0001 (same-chat -> MUST keep quotedMessageId; Bob NOT in identityAliasIds -> participantAliasId omitted for scopedTok)
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'GRPMSG0002',
+        remoteJid: '120363888001@g.us',
+        participantJid: '15553334444@s.whatsapp.net', // Bob (NOT in identityAliasIds)
+        quotedMessageId: 'GRPMSG0001',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'Bob same-chat reply' }),
+        hasMedia: false,
+      },
+    });
+    // Alice in group quoting ALICEDM0001 (cross-chat -> MUST strip quotedMessageId for BOTH scoped AND legacy tokens!)
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'GRPMSG0003',
+        remoteJid: '120363888001@g.us',
+        participantJid: '15552223333@s.whatsapp.net',
+        quotedMessageId: 'ALICEDM0001',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'Cross-chat quote attempt' }),
+        hasMedia: false,
+      },
+    });
+    await waitFor(
+      () =>
+        h.broker.store.messages.getByMessageId('acct-1', 'GRPMSG0002') !== null &&
+        h.broker.store.messages.getByMessageId('acct-1', 'GRPMSG0003') !== null,
+      'group reply messages persisted',
+    );
+
+    // Query with comma-separated/repeated aliasIds on GET /v1/messages
+    const scopedMsgsRes = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&aliasIds=${expensesGroup.id}`,
+      scopedTok.token,
+    );
+    expect(scopedMsgsRes.status).toBe(200);
+    const scopedMsgs = (
+      scopedMsgsRes.body as {
+        messages: {
+          messageId: string;
+          origin: string;
+          participantAliasId?: string;
+          quotedMessageId?: string;
+        }[];
+        nextCursor: string | null;
+        cursorExpired: boolean;
+      }
+    );
+    expect(scopedMsgs.cursorExpired).toBe(false);
+    expect(scopedMsgs.messages.map((m) => m.messageId)).toEqual([
+      'GRPMSG0001',
+      'GRPMSG0002',
+      'GRPMSG0003',
+    ]);
+    // Alice projected via identityAliasIds; Bob omitted; origin present
+    expect(scopedMsgs.messages[0]?.participantAliasId).toBe(aliceAliasId);
+    expect(scopedMsgs.messages[0]?.origin).toBe('device');
+    expect(scopedMsgs.messages[1]?.participantAliasId).toBeUndefined();
+    expect(scopedMsgs.messages[1]?.quotedMessageId).toBe('GRPMSG0001');
+    // Cross-chat quote stripped for scoped token
+    expect(scopedMsgs.messages[2]?.participantAliasId).toBe(aliceAliasId);
+    expect(scopedMsgs.messages[2]?.quotedMessageId).toBeUndefined();
+
+    // Legacy unscoped token ALSO gets cross-chat quote stripped (M5), while seeing Bob's participantAliasId
+    const legacyMsgsRes = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&aliasIds=${expensesGroup.id},${bobAlias.id}`,
+      fullToken,
+    );
+    expect(legacyMsgsRes.status).toBe(200);
+    const legacyMsgs = (
+      legacyMsgsRes.body as {
+        messages: { messageId: string; participantAliasId?: string; quotedMessageId?: string }[];
+      }
+    ).messages;
+    const legacyMsg2 = legacyMsgs.find((m) => m.messageId === 'GRPMSG0002');
+    const legacyMsg3 = legacyMsgs.find((m) => m.messageId === 'GRPMSG0003');
+    expect(legacyMsg2?.participantAliasId).toBe(bobAlias.id);
+    expect(legacyMsg2?.quotedMessageId).toBe('GRPMSG0001');
+    expect(legacyMsg3?.quotedMessageId).toBeUndefined();
+
+    // 5. Media download oracle test (H4): missing messageId, text-only messageId in authorized alias,
+    // and media messageId in unauthorized alias ALL return byte-for-byte identical 403 ERR_FORBIDDEN!
+    const dlMissing = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.mediaDownload,
+      scopedTok.token,
+      { accountId: 'acct-1', messageId: 'NONEXISTENT_MSG' },
+    );
+    const dlNoMedia = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.mediaDownload,
+      scopedTok.token,
+      { accountId: 'acct-1', messageId: 'GRPMSG0002' },
+    );
+    const dlUnauthMedia = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.mediaDownload,
+      scopedTok.token,
+      { accountId: 'acct-1', messageId: 'ALICEDM0001' },
+    );
+    expect(dlMissing.status).toBe(403);
+    expect(dlNoMedia.status).toBe(403);
+    expect(dlUnauthMedia.status).toBe(403);
+    expect(dlMissing.body).toEqual(dlNoMedia.body);
+    expect(dlMissing.body).toEqual(dlUnauthMedia.body);
+    expect((dlMissing.body as { code: string }).code).toBe('ERR_FORBIDDEN');
+
+    // Authorized media download on expensesGroup succeeds
+    const dlAllowed = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.mediaDownload,
+      scopedTok.token,
+      { accountId: 'acct-1', messageId: 'GRPMSG0001' },
+    );
+    expect(dlAllowed.status).toBe(200);
+
+    // 6. Outbox status oracle test (H4): unauthorized alias outbox item vs nonexistent outbox ID return identical 403 ERR_FORBIDDEN!
+    const otherToken = h.broker.store.tokens.list()[0];
+    if (otherToken === undefined) {
+      throw new Error('Expected at least one token in store');
+    }
+    const otherOutbox = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId: aliceAliasId,
+      tokenId: otherToken.id,
+      action: 'send:text',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'oracle-other-1',
+      payload: { action: 'send:text', text: 'Other principal send to Alice' },
+      approvalReason: 'default_policy',
+    });
+    const obUnauth = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `/v1/outbox/${otherOutbox.id}?accountId=acct-1`,
+      scopedTok.token,
+    );
+    const obMissing = await agentFetch(
+      h.baseUrl,
+      'GET',
+      '/v1/outbox/obx_does_not_exist?accountId=acct-1',
+      scopedTok.token,
+    );
+    expect(obUnauth.status).toBe(403);
+    expect(obMissing.status).toBe(403);
+    expect(obUnauth.body).toEqual(obMissing.body);
+    expect((obUnauth.body as { code: string }).code).toBe('ERR_FORBIDDEN');
+
+    // 7. Per-alias cursorExpired + non-hot-looping cursor advancement
+    const firstCursor = (
+      await agentFetch(
+        h.baseUrl,
+        'GET',
+        `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&limit=1`,
+        scopedTok.token,
+      )
+    ).body as { nextCursor: string };
+    expect(firstCursor.nextCursor).toBeTruthy();
+
+    // Purge all messages on acct-1 -> advances alias_prune_watermarks for expensesGroup
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+    h.broker.store.messages.purgeOlderThan(futureIso, 'acct-1');
+
+    const expiredWait = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.messagesWait,
+      scopedTok.token,
+      { accountId: 'acct-1', cursor: firstCursor.nextCursor, timeoutSeconds: 5 },
+    );
+    expect(expiredWait.status).toBe(200);
+    const expiredBody = expiredWait.body as {
+      cursorExpired: boolean;
+      timedOut: boolean;
+      cursor: string;
+    };
+    expect(expiredBody.cursorExpired).toBe(true);
+    expect(expiredBody.timedOut).toBe(false);
+    expect(expiredBody.cursor).not.toBe(firstCursor.nextCursor);
+
+    // Calling /v1/messages with the advanced cursor sees cursorExpired: false (no hot-loop!)
+    const afterAdvance = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct-1&cursor=${encodeURIComponent(expiredBody.cursor)}`,
+      scopedTok.token,
+    );
+    expect(afterAdvance.status).toBe(200);
+    expect((afterAdvance.body as { cursorExpired: boolean }).cursorExpired).toBe(false);
+
+    // 8. Enriched mandate lifecycle on GET /v1/mandates + rejection of owner-only expiringWithinDays
+    const agentMandates = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.mandatesList}?accountId=acct-1`,
+      scopedTok.token,
+    );
+    expect(agentMandates.status).toBe(200);
+    const mList = (
+      agentMandates.body as {
+        mandates: {
+          rateLimit: { count: number; periodSeconds: number } | null;
+          rateUsedInWindow: number | null;
+          expiringSoon: boolean;
+          lowBudget: boolean;
+        }[];
+      }
+    ).mandates;
+    expect(mList).toHaveLength(1);
+    expect(mList[0]?.rateLimit).toEqual({ count: 5, periodSeconds: 300 });
+    expect(mList[0]?.rateUsedInWindow).toBe(0);
+    expect(mList[0]?.expiringSoon).toBe(true);
+    expect(mList[0]?.lowBudget).toBe(false);
+
+    const rejectedExpiryQuery = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.mandatesList}?accountId=acct-1&expiringWithinDays=7`,
+      scopedTok.token,
+    );
+    expect(rejectedExpiryQuery.status).toBe(400);
+    expect((rejectedExpiryQuery.body as { code: string }).code).toBe('ERR_VALIDATION');
+  });
+
+  it('isolates idempotency across unrelated principals, replays cleanly across --replaces token rotation, and enriches canonical messageId', async () => {
+    const { harness: h, aliasId } = await setupAgentWorld();
+
+    // Issue two unrelated agent tokens (agentA and agentB) plus a rotated token (agentA_v2 replacing agentA)
+    const issueTok = async (name: string, replacesTokenId?: string) => {
+      const params: Record<string, unknown> = {
+        name,
+        accountIds: ['acct-1'],
+        scopes: ['read', 'send:text'],
+        expiresAt: null,
+        readAliasIds: [aliasId],
+        ...(replacesTokenId !== undefined ? { replacesTokenId } : {}),
+      };
+      return h.broker.core.ownerIssueToken({
+        name,
+        accountIds: ['acct-1'],
+        scopes: ['read', 'send:text'],
+        expiresAt: null,
+        readAliasIds: [aliasId],
+        ...(replacesTokenId !== undefined ? { replacesTokenId } : {}),
+        stepUp: await createStepUpCred(h.socketPath, 'token:issue', params),
+      });
+    };
+
+    const agentA = await issueTok('agent-a-v1');
+    const agentB = await issueTok('agent-b-v1');
+    const agentAV2 = await issueTok('agent-a-v2', agentA.record.id);
+
+    expect(agentAV2.record.principalId).toBe(agentA.record.id);
+    expect(agentB.record.principalId).not.toBe(agentA.record.id);
+
+    // Mandate covering all three tokens with auto approval so dispatch populates messageId
+    const mParams = {
+      accountId: 'acct-1',
+      tokenIds: [agentA.record.id, agentB.record.id, agentAV2.record.id],
+      aliasIds: [aliasId],
+      actions: ['send:text' as const],
+      budgetTotal: 10,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'auto' as const,
+    };
+    const mandate = h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+
+    // 1. agentA sends with idempotencyKey 'daily-2026-12-04'
+    const sendA = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.sendText, agentA.token, {
+      accountId: 'acct-1',
+      aliasId,
+      text: 'Agent A report',
+      idempotencyKey: 'daily-2026-12-04',
+      mandateId: mandate.id,
+    });
+    expect(sendA.status).toBe(200);
+    const sendABody = sendA.body as { outboxId: string; replayed: boolean };
+    expect(sendABody.replayed).toBe(false);
+
+    // 2. Unrelated agentB sends with the EXACT SAME idempotencyKey & DIFFERENT payload ->
+    // MUST succeed independently (no silent send loss, no 409 conflict oracle!)
+    const sendB = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.sendText, agentB.token, {
+      accountId: 'acct-1',
+      aliasId,
+      text: 'Agent B totally different report',
+      idempotencyKey: 'daily-2026-12-04',
+      mandateId: mandate.id,
+    });
+    expect(sendB.status).toBe(200);
+    const sendBBody = sendB.body as { outboxId: string; replayed: boolean };
+    expect(sendBBody.replayed).toBe(false);
+    expect(sendBBody.outboxId).not.toBe(sendABody.outboxId);
+
+    // Dispatch queued outbox so agentA's outbox item gets its canonical messageId
+    await h.broker.core.dispatchQueuedOutbox();
+    const outboxStatusRes = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `/v1/outbox/${sendABody.outboxId}?accountId=acct-1`,
+      agentAV2.token,
+    );
+    expect(outboxStatusRes.status).toBe(200);
+    const canonicalMessageId = (
+      outboxStatusRes.body as { item: { messageId: string | null } }
+    ).item.messageId;
+    expect(canonicalMessageId).toBeTruthy();
+
+    // 3. Rotated token agentA_v2 replays agentA's send -> MUST replay (replayed: true, same outboxId)
+    // AND enrich `messageId` matching GET /v1/outbox/:id!
+    const replayAV2 = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.sendText,
+      agentAV2.token,
+      {
+        accountId: 'acct-1',
+        aliasId,
+        text: 'Agent A report',
+        idempotencyKey: 'daily-2026-12-04',
+        mandateId: mandate.id,
+      },
+    );
+    expect(replayAV2.status).toBe(200);
+    expect(replayAV2.body).toMatchObject({
+      outboxId: sendABody.outboxId,
+      messageId: canonicalMessageId,
+      replayed: true,
+    });
   });
 });

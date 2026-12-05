@@ -26,7 +26,7 @@ It has **zero** runtime dependencies outside `zod` (no `durable-store`, `transpo
 
 Read-tainting scopes (fail-closed taint at token issuance): `read`, `media:download`.
 
-## 2. Canonical Error Code Registry (27 Codes)
+## 2. Canonical Error Code Registry (28 Codes)
 
 All gateway boundaries emit `{ code, message, retryable, details? }` via `GatewayError.toEnvelope()` without leaking stack traces or secrets.
 
@@ -35,6 +35,7 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_VALIDATION` | 400 | `false` |
 | `ERR_MEDIA_INVALID` | 400 | `false` |
 | `ERR_UNAUTHORIZED` | 401 | `false` |
+| `ERR_FORBIDDEN` | 403 | `false` |
 | `ERR_POLICY_DENIED` | 403 | `false` |
 | `ERR_FORBIDDEN_SELF_CHAT` | 403 | `false` |
 | `ERR_MANDATE_EXPIRED` | 403 | `false` |
@@ -59,6 +60,31 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_UNSUPPORTED_OPERATION` | 501 | `false` |
 | `ERR_SLOT_OFFLINE` | 503 | `true` |
 | `ERR_TRANSPORT_DISCONNECTED` | 503 | `true` |
+
+### V1.1 Additive Agent-Mesh Contracts (Exact 12-Tool Surface Preserved)
+
+All V1.1 extensions are additive, pull-only, domain-agnostic, and built with pure `z.strictObject` (`additionalProperties: false`, zero `.refine`/`.transform`):
+
+- **Capability advertisement & token scope introspection (`WaAccountsListOutputSchema`, `TokenIntrospectResponseSchema`)**:
+  - `WaAccountsListOutputSchema` exposes `gatewayCapabilities` advertising all 8 V1.1 flags (`GATEWAY_V1_1_CAPABILITIES`): `read_alias_scoping`, `participant_alias_id`, `message_origin`, `quoted_message_id`, `wait_alias_filter`, `cursor_gap_signal`, `rolling_rate_mandates`, `account_alias_idempotency`.
+  - Both schemas expose nullable non-empty (`min(1)`, rejecting `[]`) `readAliasIds` and `identityAliasIds` arrays (`TokenIntrospectResponseSchema` also exposes `principalId`).
+- **LID/PN alias unification (`AliasSchema`, `TransportInboundMessageEventPayloadSchema`)**:
+  - Owner `AliasSchema` exposes DM-only `altJids: string[]` (`AgentAliasSchema` continues to omit all JIDs).
+  - `TransportInboundMessageEventPayloadSchema` carries optional `remoteJidAlt`, `participantAltJid`, and format-validated `quotedMessageId` (`QUOTED_MESSAGE_ID_REGEX`: `^[A-Za-z0-9_-]{8,64}$`).
+- **Enriched agent messages (`AgentMessageSchema`)**:
+  - Adds `origin: "device" | "gateway"`, optional scoped `participantAliasId`, and optional same-chat-verified `quotedMessageId` without exposing raw JIDs.
+- **Multi-alias filtering & per-alias cursor gap signals (`WaMessagesList*`, `WaMessagesWait*`)**:
+  - Inputs accept optional `aliasIds` (`1..64` IDs); passing both `aliasId` and `aliasIds` fails validation via `resolveRequestedAliasFilter` with `ERR_VALIDATION`.
+  - Outputs include `cursorExpired: boolean`; when `true`, `nextCursor` / `cursor` advances past the pruned watermark to prevent hot-loops.
+- **Rolling-rate mandates & lifecycle signals (`MandateSchema`)**:
+  - `rateLimit: { count: 1..10000, periodSeconds: 60..7776000 } | null`, `rateUsedInWindow: number | null` (`null` when `rateLimit` is `null`), `expiringSoon: boolean` (`false` when already expired; threshold `7` days), and edge-safe `lowBudget: boolean` (`<= 10%` remaining). Create and renew cap `expiresAt` at `90` days (`MAX_MANDATE_TTL_DAYS = 90`).
+- **Canonical send `messageId` & principal-scoped idempotency**:
+  - `WaSendTextOutputSchema`, `WaSendMediaOutputSchema`, and `WaMenuReplyOutputSchema` expose optional `messageId` (matching `wa_outbox_status`) once claimed or dispatched.
+  - Idempotency is keyed by `(principalId, accountId, aliasId, toolName, idempotencyKey)` (`aliasId = ""` for non-alias tools), surviving `--replaces` token rotation while keeping distinct principals isolated.
+
+### Strict Pull-Only, Domain-Agnostic Boundary
+
+`wa-mcp-gateway` intentionally excludes webhooks, push callbacks, routing tables, and domain-specific schemas. Downstream agent meshes poll via `wa_messages_wait` / `wa_messages_list`, verify `gatewayCapabilities` from `wa_accounts_list` at startup, and keep all domain logic outside the gateway.
 
 ## 3. Eleven-State Outbox Contract & `TransportSendResult`
 

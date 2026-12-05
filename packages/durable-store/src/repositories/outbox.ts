@@ -19,7 +19,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
 import type {
   AuditEventRecord,
+  ClaimNextOutboxResult,
   CreateOutboxInput,
+  GatewayOriginCandidate,
   OutboxActionPayload,
   OutboxRecord,
   OutboxRecoveryHooks,
@@ -52,6 +54,7 @@ interface OutboxRow {
   readonly created_at: string;
   readonly updated_at: string;
   readonly dispatched_at: string | null;
+  readonly claimed_at: string | null;
 }
 
 /**
@@ -95,6 +98,7 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     dispatchedAt: row.dispatched_at,
+    claimedAt: row.claimed_at,
   };
 }
 
@@ -123,8 +127,98 @@ export class OutboxRepository {
   }
 
   /**
-   * Creates an outbox row in `pending_approval` or `queued`, atomically decrementing
-   * the bound mandate's `budget_remaining` by 1 in the same SQLite transaction.
+   * Counts non-refunded outbox rows for a mandate within the trailing rolling window
+   * anchored on `COALESCE(claimed_at, created_at) > windowStartIso`, excluding terminal
+   * pre-send statuses `('cancelled', 'failed_prewrite')` and optional `excludeOutboxId`.
+   */
+  public countMandateUsageInWindow(
+    mandateId: string,
+    windowStartIso: string,
+    excludeOutboxId?: string,
+  ): number {
+    const exclude = excludeOutboxId ?? null;
+    const row = this.database.db
+      .prepare(
+        `SELECT COUNT(*) AS used
+         FROM outbox
+         WHERE mandate_id = ?
+           AND COALESCE(claimed_at, created_at) > ?
+           AND budget_refunded = 0
+           AND status NOT IN ('cancelled', 'failed_prewrite')
+           AND (? IS NULL OR id != ?)`,
+      )
+      .get(mandateId, windowStartIso, exclude, exclude) as { used: number } | undefined;
+    return row?.used ?? 0;
+  }
+
+  /**
+   * Returns the earliest `COALESCE(claimed_at, created_at)` timestamp among rows currently
+   * counting toward a mandate's trailing rolling window (useful for scheduling deferred claims).
+   */
+  public getOldestActiveWindowEntryTime(
+    mandateId: string,
+    windowStartIso: string,
+  ): string | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT MIN(COALESCE(claimed_at, created_at)) AS oldest_at
+         FROM outbox
+         WHERE mandate_id = ?
+           AND COALESCE(claimed_at, created_at) > ?
+           AND budget_refunded = 0
+           AND status NOT IN ('cancelled', 'failed_prewrite')`,
+      )
+      .get(mandateId, windowStartIso) as { oldest_at: string | null } | undefined;
+    return row?.oldest_at ?? null;
+  }
+
+  /**
+   * Cross-account anti-forgery lookup for gateway-originated messages.
+   * Returns matching outbox status and sending account identities ONLY for rows in
+   * `('claimed', 'dispatched', 'server_ack', 'delivered', 'read', 'uncertain')`.
+   */
+  public findGatewayOriginCandidate(messageId: string): GatewayOriginCandidate | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT
+           o.id AS outbox_id,
+           o.account_id AS account_id,
+           o.status AS status,
+           a.self_pn_jid AS self_pn_jid,
+           a.self_lid_jid AS self_lid_jid
+         FROM outbox o
+         JOIN accounts a ON a.id = o.account_id
+         WHERE o.message_id = ?
+           AND o.status IN ('claimed', 'dispatched', 'server_ack', 'delivered', 'read', 'uncertain')
+         LIMIT 1`,
+      )
+      .get(messageId) as
+      | {
+          outbox_id: string;
+          account_id: string;
+          status: string;
+          self_pn_jid: string | null;
+          self_lid_jid: string | null;
+        }
+      | undefined;
+
+    if (row === undefined) {
+      return null;
+    }
+
+    return {
+      outboxId: row.outbox_id,
+      accountId: row.account_id,
+      status: OutboxStatusSchema.parse(row.status),
+      selfPnJid: row.self_pn_jid,
+      selfLidJid: row.self_lid_jid,
+    };
+  }
+
+  /**
+   * Creates an outbox row in `pending_approval` or `queued`, atomically enforcing any
+   * mandate rolling rate limit (`ERR_RATE_LIMITED`) and decrementing `budget_remaining` by 1
+   * in the same SQLite transaction.
    */
   public create(input: CreateOutboxInput): OutboxRecord {
     const now = input.now ?? new Date().toISOString();
@@ -151,6 +245,32 @@ export class OutboxRepository {
 
       let budgetDebited = 0;
       if (mandateId !== null) {
+        const mandate = this.mandates.getById(mandateId);
+        if (
+          mandate !== null &&
+          mandate.revokedAt === null &&
+          Date.parse(mandate.expiresAt) > Date.parse(now) &&
+          mandate.rateLimit !== null &&
+          mandate.rateLimit !== undefined
+        ) {
+          const windowStartIso = new Date(
+            Date.parse(now) - mandate.rateLimit.periodSeconds * 1000,
+          ).toISOString();
+          const used = this.countMandateUsageInWindow(mandateId, windowStartIso);
+          if (used >= mandate.rateLimit.count) {
+            throw new GatewayError(
+              'ERR_RATE_LIMITED',
+              `Mandate '${mandateId}' rolling rate limit (${mandate.rateLimit.count} per ${mandate.rateLimit.periodSeconds}s) exceeded`,
+              {
+                mandateId,
+                used,
+                limit: mandate.rateLimit.count,
+                periodSeconds: mandate.rateLimit.periodSeconds,
+              },
+            );
+          }
+        }
+
         this.mandates.decrementBudgetAtomic(mandateId, now);
         budgetDebited = 1;
       }
@@ -161,8 +281,8 @@ export class OutboxRepository {
             id, account_id, alias_id, token_id, mandate_id, action, status,
             message_id, idempotency_key, payload_json, media_ref, media_sha256,
             approval_reason, cancel_reason, error_code,
-            budget_debited, budget_refunded, created_at, updated_at, dispatched_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL)`,
+            budget_debited, budget_refunded, created_at, updated_at, dispatched_at, claimed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, NULL)`,
         )
         .run(
           id,
@@ -403,10 +523,14 @@ export class OutboxRepository {
 
   /**
    * Atomically claims a `queued` outbox row for transport dispatch:
-   * - Runs optional policy/mandate/self-chat re-evaluation; on denial cancels with
-   *   `cancelReason: 'policy_reeval'` and refunds mandate budget.
+   * - Runs optional policy/mandate/self-chat re-evaluation; on non-deferred denial cancels with
+   *   `cancelReason: 'policy_reeval'` and refunds mandate budget; on `{ allowed: false, defer: true }`
+   *   skips cleanly leaving the row `queued`.
+   * - Checks bound mandate rolling rate limit (`COALESCE(claimed_at, created_at) > windowStart`,
+   *   excluding `outboxId`); if exceeded, skips cleanly leaving the row `queued` (NEVER cancelling).
    * - Generates a random 128-bit Baileys-format `messageId` once and persists
-   *   `queued -> claimed` atomically (`synchronous=FULL`) BEFORE any transport RPC begins.
+   *   `message_id = COALESCE(message_id, ?)` and `claimed_at = COALESCE(claimed_at, ?)` atomically
+   *   (`synchronous=FULL`) BEFORE any transport RPC begins.
    */
   public claim(
     outboxId: string,
@@ -428,6 +552,9 @@ export class OutboxRepository {
       if (options?.reevaluate !== undefined) {
         const reeval = options.reevaluate(current);
         if (!reeval.allowed) {
+          if (reeval.defer === true) {
+            return current;
+          }
           this.database.db
             .prepare(
               `UPDATE outbox
@@ -444,16 +571,36 @@ export class OutboxRepository {
         }
       }
 
-      const messageId =
-        current.messageId ?? (options?.messageIdGenerator ?? generateBaileysMessageId)();
+      if (current.mandateId !== null) {
+        const mandate = this.mandates.getById(current.mandateId);
+        if (mandate?.rateLimit !== null && mandate?.rateLimit !== undefined) {
+          const windowStartIso = new Date(
+            Date.parse(now) - mandate.rateLimit.periodSeconds * 1000,
+          ).toISOString();
+          const used = this.countMandateUsageInWindow(
+            current.mandateId,
+            windowStartIso,
+            current.id,
+          );
+          if (used >= mandate.rateLimit.count) {
+            // Skip cleanly without cancelling or refunding budget — leaves row queued for later dispatch.
+            return current;
+          }
+        }
+      }
+
+      const generatedMessageId = (options?.messageIdGenerator ?? generateBaileysMessageId)();
 
       const result = this.database.db
         .prepare(
           `UPDATE outbox
-           SET status = 'claimed', message_id = ?, updated_at = ?
+           SET status = 'claimed',
+               message_id = COALESCE(message_id, ?),
+               claimed_at = COALESCE(claimed_at, ?),
+               updated_at = ?
            WHERE id = ? AND status = 'queued'`,
         )
-        .run(messageId, now, outboxId);
+        .run(generatedMessageId, now, now, outboxId);
 
       if (Number(result.changes) !== 1) {
         throw new GatewayError(
@@ -467,6 +614,50 @@ export class OutboxRepository {
         throw new Error(`Failed to reload claimed outbox item '${outboxId}'`);
       }
       return claimed;
+    });
+  }
+
+  /**
+   * Finds and atomically claims the next claimable `queued` outbox row (FIFO), skipping
+   * rolling-rate-limited rows cleanly without cancelling them or head-of-line blocking other rows.
+   */
+  public claimNext(options?: {
+    readonly accountId?: string;
+    readonly reevaluate?: (item: OutboxRecord) => OutboxReevalResult;
+    readonly messageIdGenerator?: () => string;
+    readonly now?: string;
+  }): ClaimNextOutboxResult {
+    return this.database.transaction(() => {
+      const queuedRows = this.list({
+        ...(options?.accountId !== undefined ? { accountId: options.accountId } : {}),
+        status: 'queued',
+        limit: 1000,
+      });
+
+      const cancelled: OutboxRecord[] = [];
+      const skippedRateLimitedIds: string[] = [];
+
+      for (const candidate of queuedRows) {
+        const result = this.claim(candidate.id, {
+          ...(options?.reevaluate !== undefined ? { reevaluate: options.reevaluate } : {}),
+          ...(options?.messageIdGenerator !== undefined
+            ? { messageIdGenerator: options.messageIdGenerator }
+            : {}),
+          ...(options?.now !== undefined ? { now: options.now } : {}),
+        });
+
+        if (result.status === 'claimed') {
+          return { claimed: result, cancelled, skippedRateLimitedIds };
+        }
+        if (result.status === 'cancelled') {
+          cancelled.push(result);
+          continue;
+        }
+        // Still 'queued' -> skipped due to rolling rate limit (never cancelled).
+        skippedRateLimitedIds.push(result.id);
+      }
+
+      return { claimed: null, cancelled, skippedRateLimitedIds };
     });
   }
 

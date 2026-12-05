@@ -3,9 +3,11 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   AGENT_API_V1_PATHS,
+  GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
   hasScopeForTool,
   MAX_AGENT_MEDIA_BYTES,
+  resolveRequestedAliasFilter,
   sanitizeUntrustedInboundFields,
   type AgentAccountSummary,
   type AgentAlias,
@@ -13,6 +15,7 @@ import {
   type AllowedMediaMimeType,
   type Mandate,
   type McpToolName,
+  type OutboxStatus,
   type TokenScope,
 } from '@wa-mcp-gateway/core-contracts';
 
@@ -23,19 +26,48 @@ export interface FakeTokenRecord {
   readonly scopes: TokenScope[];
   tainted: boolean;
   readonly expiresAt: string | null;
+  readonly readAliasIds?: readonly string[] | null;
+  readonly identityAliasIds?: readonly string[] | null;
+  readonly principalId?: string;
 }
 
 export interface FakeInboundMedia {
   readonly messageId: string;
   readonly accountId: string;
+  readonly aliasId?: string;
   readonly mimeType: AllowedMediaMimeType;
   readonly fileName: string;
   readonly bytes: Buffer;
 }
 
+export interface FakeOutboxRecord {
+  readonly outboxId: string;
+  readonly accountId: string;
+  readonly aliasId: string;
+  readonly ownerPrincipalId: string;
+  readonly action: 'send:text' | 'send:media' | 'send:menu';
+  readonly status: OutboxStatus;
+  readonly messageId?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface FakeBrokerToolCall {
+  readonly method: string;
+  readonly path: string;
+  readonly query?: string;
+  readonly body?: unknown;
+  readonly tokenId: string;
+}
+
+export interface FakeCursorExpiredOverride {
+  list?: { readonly cursorExpired: boolean; readonly nextCursor: string | null };
+  wait?: { readonly cursorExpired: boolean; readonly cursor: string | null };
+}
+
 export interface FakeBrokerStats {
   introspectCalls: number;
-  toolApiCalls: { method: string; path: string; tokenId: string }[];
+  toolApiCalls: FakeBrokerToolCall[];
   activeWaiters: number;
   abortedWaiters: number;
 }
@@ -49,6 +81,10 @@ export interface FakeBrokerServer {
   readonly messages: Map<string, AgentMessage[]>;
   readonly mandates: Map<string, Mandate[]>;
   readonly inboundMedia: Map<string, FakeInboundMedia>;
+  readonly outboxItems: Map<string, FakeOutboxRecord>;
+  readonly sendMessageIdByTool: Map<'wa_send_text' | 'wa_send_media' | 'wa_menu_reply', string>;
+  readonly cursorExpiredOverride: FakeCursorExpiredOverride;
+  gatewayCapabilities: readonly string[];
   waitBehavior: 'immediate' | 'timeout_fast' | 'hang_until_abort';
   simulatedDelayMsByToken: Map<string, number>;
   returnUnsanitizedMessageOnce: boolean;
@@ -95,6 +131,9 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
   const messages = new Map<string, AgentMessage[]>();
   const mandates = new Map<string, Mandate[]>();
   const inboundMedia = new Map<string, FakeInboundMedia>();
+  const outboxItems = new Map<string, FakeOutboxRecord>();
+  const sendMessageIdByTool = new Map<'wa_send_text' | 'wa_send_media' | 'wa_menu_reply', string>();
+  const cursorExpiredOverride: FakeCursorExpiredOverride = {};
   const simulatedDelayMsByToken = new Map<string, number>();
 
   const stats: FakeBrokerStats = {
@@ -104,6 +143,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
     abortedWaiters: 0,
   };
 
+  let gatewayCapabilities: readonly string[] = [...GATEWAY_V1_1_CAPABILITIES];
   let waitBehavior: 'immediate' | 'timeout_fast' | 'hang_until_abort' = 'immediate';
   let returnUnsanitizedMessageOnce = false;
   let outboxCounter = 0;
@@ -152,6 +192,38 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
     }
   };
 
+  const filterMessagesForToken = (
+    token: FakeTokenRecord,
+    allMessages: readonly AgentMessage[],
+    requestedAliases: readonly string[] | undefined,
+    res: ServerResponse,
+  ): AgentMessage[] | null => {
+    const readScope = token.readAliasIds ?? null;
+    if (readScope !== null) {
+      const allowedSet = new Set(readScope);
+      if (requestedAliases !== undefined) {
+        for (const requestedAlias of requestedAliases) {
+          if (!allowedSet.has(requestedAlias)) {
+            writeError(
+              res,
+              new GatewayError('ERR_FORBIDDEN', 'Access to the requested alias is forbidden'),
+            );
+            return null;
+          }
+        }
+        const reqSet = new Set(requestedAliases);
+        return allMessages.filter((m) => reqSet.has(m.aliasId));
+      }
+      return allMessages.filter((m) => allowedSet.has(m.aliasId));
+    }
+
+    if (requestedAliases !== undefined) {
+      const reqSet = new Set(requestedAliases);
+      return allMessages.filter((m) => reqSet.has(m.aliasId));
+    }
+    return [...allMessages];
+  };
+
   const server = http.createServer((req, res) => {
     void (async () => {
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -171,6 +243,9 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           scopes: token.scopes,
           tainted: token.tainted,
           expiresAt: token.expiresAt,
+          readAliasIds: token.readAliasIds ?? null,
+          identityAliasIds: token.identityAliasIds ?? null,
+          ...(token.principalId !== undefined ? { principalId: token.principalId } : {}),
         });
         return;
       }
@@ -185,7 +260,12 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         const visible = token.accountIds
           .map((id) => accounts.get(id))
           .filter((a): a is AgentAccountSummary => a !== undefined);
-        writeJson(res, 200, { accounts: visible });
+        writeJson(res, 200, {
+          accounts: visible,
+          gatewayCapabilities: [...gatewayCapabilities],
+          readAliasIds: token.readAliasIds !== undefined ? token.readAliasIds : null,
+          identityAliasIds: token.identityAliasIds !== undefined ? token.identityAliasIds : null,
+        });
         return;
       }
 
@@ -198,9 +278,20 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({
+          method,
+          path: pathname,
+          query: parsedUrl.search,
+          tokenId: token.tokenId,
+        });
         await maybeDelay(token.tokenId);
-        writeJson(res, 200, { accountId, aliases: aliases.get(accountId) ?? [] });
+        const accountAliases = aliases.get(accountId) ?? [];
+        const readScope = token.readAliasIds ?? null;
+        const visibleAliases =
+          readScope !== null
+            ? accountAliases.filter((a) => readScope.includes(a.id))
+            : accountAliases;
+        writeJson(res, 200, { accountId, aliases: visibleAliases });
         return;
       }
 
@@ -213,11 +304,53 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({
+          method,
+          path: pathname,
+          query: parsedUrl.search,
+          tokenId: token.tokenId,
+        });
         await maybeDelay(token.tokenId);
-        const list = messages.get(accountId) ?? [];
-        const nextCursor = list.length > 0 ? (list[list.length - 1]?.cursor ?? null) : null;
-        writeJson(res, 200, { accountId, messages: list, nextCursor });
+
+        const aliasIdParam = parsedUrl.searchParams.get('aliasId') ?? undefined;
+        const rawAliasIdsParams = parsedUrl.searchParams.getAll('aliasIds');
+        const parsedAliasIds =
+          rawAliasIdsParams.length > 0
+            ? rawAliasIdsParams.flatMap((entry) => entry.split(',')).filter((s) => s.length > 0)
+            : undefined;
+        let requestedAliases: readonly string[] | undefined;
+        try {
+          requestedAliases = resolveRequestedAliasFilter({
+            ...(aliasIdParam !== undefined ? { aliasId: aliasIdParam } : {}),
+            ...(parsedAliasIds !== undefined ? { aliasIds: parsedAliasIds } : {}),
+          });
+        } catch (err: unknown) {
+          if (err instanceof GatewayError) {
+            writeError(res, err);
+            return;
+          }
+          throw err;
+        }
+
+        const filtered = filterMessagesForToken(
+          token,
+          messages.get(accountId) ?? [],
+          requestedAliases,
+          res,
+        );
+        if (filtered === null) {
+          return;
+        }
+
+        const listOverride = cursorExpiredOverride.list;
+        const nextCursor =
+          listOverride !== undefined
+            ? listOverride.nextCursor
+            : filtered.length > 0
+              ? (filtered[filtered.length - 1]?.cursor ?? null)
+              : null;
+        const cursorExpired = listOverride?.cursorExpired ?? false;
+        writeJson(res, 200, { accountId, messages: filtered, nextCursor, cursorExpired });
         return;
       }
 
@@ -228,13 +361,52 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         }
         const body = (await readBodyJson(req)) as {
           accountId: string;
+          aliasId?: string;
+          aliasIds?: string[];
           cursor?: string;
           timeoutSeconds?: number;
+          limit?: number;
         };
         if (!checkAccountScope(token, body.accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({
+          method,
+          path: pathname,
+          body,
+          tokenId: token.tokenId,
+        });
+
+        let requestedAliases: readonly string[] | undefined;
+        try {
+          requestedAliases = resolveRequestedAliasFilter({
+            ...(body.aliasId !== undefined ? { aliasId: body.aliasId } : {}),
+            ...(body.aliasIds !== undefined ? { aliasIds: body.aliasIds } : {}),
+          });
+        } catch (err: unknown) {
+          if (err instanceof GatewayError) {
+            writeError(res, err);
+            return;
+          }
+          throw err;
+        }
+
+        const baseMessages = messages.get(body.accountId) ?? [];
+        const filtered = filterMessagesForToken(token, baseMessages, requestedAliases, res);
+        if (filtered === null) {
+          return;
+        }
+
+        if (cursorExpiredOverride.wait !== undefined) {
+          writeJson(res, 200, {
+            accountId: body.accountId,
+            messages: filtered,
+            cursor: cursorExpiredOverride.wait.cursor,
+            timedOut: false,
+            cursorExpired: cursorExpiredOverride.wait.cursorExpired,
+          });
+          return;
+        }
 
         if (waitBehavior === 'timeout_fast') {
           // Empty wait timeout MUST NOT mutate token taint.
@@ -244,6 +416,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
             messages: [],
             cursor: body.cursor ?? 'cur-0',
             timedOut: true,
+            cursorExpired: false,
           });
           return;
         }
@@ -263,7 +436,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           return;
         }
 
-        let list = messages.get(body.accountId) ?? [];
+        let list = filtered;
         if (returnUnsanitizedMessageOnce) {
           returnUnsanitizedMessageOnce = false;
           list = [
@@ -272,6 +445,9 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
               accountId: body.accountId,
               aliasId: 'alias-1',
               direction: 'inbound',
+              origin: 'device',
+              participantAliasId: 'als_user1',
+              quotedMessageId: '3EB0123456',
               timestamp: '2026-12-03T12:00:00Z',
               cursor: 'cur-dirty-1',
               untrusted: true,
@@ -298,6 +474,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           messages: list,
           cursor,
           timedOut: false,
+          cursorExpired: false,
         });
         return;
       }
@@ -311,12 +488,14 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, body.accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({ method, path: pathname, body, tokenId: token.tokenId });
         await maybeDelay(token.tokenId);
         outboxCounter += 1;
+        const messageId = sendMessageIdByTool.get('wa_send_text');
         writeJson(res, 200, {
           outboxId: `outbox-${token.tokenId}-${outboxCounter}`,
           status: token.tainted ? 'pending_approval' : 'queued',
+          ...(messageId !== undefined ? { messageId } : {}),
           ...(token.tainted ? { approvalReason: 'lethal_trifecta' } : {}),
           replayed: false,
         });
@@ -332,11 +511,13 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, body.accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({ method, path: pathname, body, tokenId: token.tokenId });
         outboxCounter += 1;
+        const messageId = sendMessageIdByTool.get('wa_send_media');
         writeJson(res, 200, {
           outboxId: `outbox-media-${outboxCounter}`,
           status: 'pending_approval',
+          ...(messageId !== undefined ? { messageId } : {}),
           approvalReason: 'media_send',
           replayed: false,
         });
@@ -352,11 +533,13 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, body.accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({ method, path: pathname, body, tokenId: token.tokenId });
         outboxCounter += 1;
+        const messageId = sendMessageIdByTool.get('wa_menu_reply');
         writeJson(res, 200, {
           outboxId: `outbox-menu-${outboxCounter}`,
           status: 'queued',
+          ...(messageId !== undefined ? { messageId } : {}),
           replayed: false,
         });
         return;
@@ -434,9 +617,22 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, body.accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({ method, path: pathname, body, tokenId: token.tokenId });
         const item = inboundMedia.get(body.messageId);
-        if (item?.accountId !== body.accountId) {
+        const readScope = token.readAliasIds ?? null;
+        if (readScope !== null) {
+          if (
+            item?.accountId !== body.accountId ||
+            item.aliasId === undefined ||
+            !readScope.includes(item.aliasId)
+          ) {
+            writeError(
+              res,
+              new GatewayError('ERR_FORBIDDEN', 'Access to the requested media is forbidden'),
+            );
+            return;
+          }
+        } else if (item?.accountId !== body.accountId) {
           writeError(res, new GatewayError('ERR_NOT_FOUND', 'Inbound media not found'));
           return;
         }
@@ -495,7 +691,55 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           return;
         }
         const outboxId = decodeURIComponent(outboxStatusMatch[1] ?? '');
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
+        stats.toolApiCalls.push({
+          method,
+          path: pathname,
+          query: parsedUrl.search,
+          tokenId: token.tokenId,
+        });
+        const stored = outboxItems.get(outboxId);
+        const readScope = token.readAliasIds ?? null;
+        if (readScope !== null) {
+          const callerPrincipal = token.principalId ?? token.tokenId;
+          if (
+            stored?.accountId !== accountId ||
+            (stored.ownerPrincipalId !== callerPrincipal && !readScope.includes(stored.aliasId))
+          ) {
+            writeError(
+              res,
+              new GatewayError('ERR_FORBIDDEN', 'Access to the requested outbox item is forbidden'),
+            );
+            return;
+          }
+          writeJson(res, 200, {
+            item: {
+              outboxId: stored.outboxId,
+              accountId: stored.accountId,
+              aliasId: stored.aliasId,
+              action: stored.action,
+              status: stored.status,
+              ...(stored.messageId !== undefined ? { messageId: stored.messageId } : {}),
+              createdAt: stored.createdAt,
+              updatedAt: stored.updatedAt,
+            },
+          });
+          return;
+        }
+        if (stored?.accountId === accountId) {
+          writeJson(res, 200, {
+            item: {
+              outboxId: stored.outboxId,
+              accountId: stored.accountId,
+              aliasId: stored.aliasId,
+              action: stored.action,
+              status: stored.status,
+              ...(stored.messageId !== undefined ? { messageId: stored.messageId } : {}),
+              createdAt: stored.createdAt,
+              updatedAt: stored.updatedAt,
+            },
+          });
+          return;
+        }
         writeJson(res, 200, {
           item: {
             outboxId,
@@ -569,6 +813,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
       accountId: 'acct-a',
       aliasId: 'alias-a1',
       direction: 'inbound',
+      origin: 'device',
       timestamp: '2026-12-03T10:00:00Z',
       cursor: 'cur-a1',
       untrusted: true,
@@ -581,6 +826,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
       accountId: 'acct-b',
       aliasId: 'alias-b1',
       direction: 'inbound',
+      origin: 'device',
       timestamp: '2026-12-03T10:01:00Z',
       cursor: 'cur-b1',
       untrusted: true,
@@ -602,6 +848,10 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
       expiresAt: '2026-12-10T00:00:00Z',
       revokedAt: null,
       approvalMode: 'required',
+      rateLimit: null,
+      rateUsedInWindow: null,
+      expiringSoon: false,
+      lowBudget: false,
       createdAt: '2026-12-01T00:00:00Z',
     },
   ]);
@@ -615,7 +865,16 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
     messages,
     mandates,
     inboundMedia,
+    outboxItems,
+    sendMessageIdByTool,
+    cursorExpiredOverride,
     simulatedDelayMsByToken,
+    get gatewayCapabilities() {
+      return gatewayCapabilities;
+    },
+    set gatewayCapabilities(value) {
+      gatewayCapabilities = value;
+    },
     get waitBehavior() {
       return waitBehavior;
     },

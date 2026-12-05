@@ -7,6 +7,7 @@ import {
   GatewayError,
   MandateActionSchema,
   MandateApprovalModeSchema,
+  MandateRateLimitSchema,
   OutboxStatusSchema,
   PolicyProfileSchema,
   TokenScopeSchema,
@@ -92,6 +93,7 @@ const OwnerAliasAddBodySchema = z.strictObject({
   accountId: z.string().min(1),
   alias: z.string().min(1).max(128),
   jid: z.string().min(1),
+  altJids: z.array(z.string().min(1)).optional(),
   type: AliasTypeSchema,
   displayName: z.string().min(1).max(128),
   allowlisted: z.boolean().optional(),
@@ -101,6 +103,7 @@ const OwnerAliasAddBodySchema = z.strictObject({
 const OwnerAliasUpdateBodySchema = z.strictObject({
   alias: z.string().min(1).max(128).optional(),
   jid: z.string().min(1).optional(),
+  altJids: z.array(z.string().min(1)).optional(),
   type: AliasTypeSchema.optional(),
   displayName: z.string().min(1).max(128).optional(),
   allowlisted: z.boolean().optional(),
@@ -130,6 +133,7 @@ const OwnerMandateCreateBodySchema = z.strictObject({
   budgetTotal: z.number().int().min(0),
   expiresAt: z.string().min(1),
   approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -140,6 +144,8 @@ const OwnerMandateRenewBodySchema = z.strictObject({
   budgetTotal: z.number().int().min(0).optional(),
   expiresAt: z.string().min(1),
   approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  clearRateLimit: z.boolean().optional(),
   revokePrevious: z.boolean().optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
@@ -149,6 +155,9 @@ const OwnerTokenIssueBodySchema = z.strictObject({
   accountIds: z.array(z.string().min(1)),
   scopes: z.array(TokenScopeSchema).min(1),
   expiresAt: z.string().min(1).nullable().optional(),
+  readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  replacesTokenId: z.string().min(1).optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -382,6 +391,7 @@ export class OwnerSocketServer {
           accountId: body.accountId,
           alias: body.alias,
           jid: body.jid,
+          ...(body.altJids !== undefined ? { altJids: body.altJids } : {}),
           type: body.type,
           displayName: body.displayName,
           allowlisted: body.allowlisted ?? false,
@@ -413,6 +423,7 @@ export class OwnerSocketServer {
             aliasId,
             ...(body.alias !== undefined ? { alias: body.alias } : {}),
             ...(body.jid !== undefined ? { jid: body.jid } : {}),
+            ...(body.altJids !== undefined ? { altJids: body.altJids } : {}),
             ...(body.type !== undefined ? { type: body.type } : {}),
             ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
             ...(body.allowlisted !== undefined ? { allowlisted: body.allowlisted } : {}),
@@ -480,22 +491,39 @@ export class OwnerSocketServer {
           budgetTotal: body.budgetTotal,
           expiresAt: body.expiresAt,
           ...(body.approvalMode !== undefined ? { approvalMode: body.approvalMode } : {}),
+          ...(body.rateLimit !== undefined ? { rateLimit: body.rateLimit } : {}),
           stepUp: body.stepUp,
         });
         sendJson(res, 201, { mandate });
         return;
       }
 
-      // GET /owner/mandates?accountId=...&includeInactive=...
+      // GET /owner/mandates?accountId=...&includeInactive=...&expiringWithinDays=...
       if (method === 'GET' && pathname === '/owner/mandates') {
         const accountId = url.searchParams.get('accountId') ?? '';
         if (accountId.length === 0) {
           throw new GatewayError('ERR_VALIDATION', 'Missing required query parameter accountId');
         }
         const includeInactive = url.searchParams.get('includeInactive') !== 'false';
+        let expiringWithinDays: number | undefined;
+        if (url.searchParams.has('expiringWithinDays')) {
+          const raw = url.searchParams.get('expiringWithinDays') ?? '';
+          const parsed = Number(raw);
+          if (raw.trim().length === 0 || !Number.isFinite(parsed) || parsed <= 0) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              "Query parameter 'expiringWithinDays' must be a positive number",
+              { field: 'expiringWithinDays' },
+            );
+          }
+          expiringWithinDays = parsed;
+        }
         sendJson(res, 200, {
           accountId,
-          mandates: this.core.ownerListMandates(accountId, includeInactive),
+          mandates: this.core.ownerListMandates(accountId, {
+            includeInactive,
+            ...(expiringWithinDays !== undefined ? { expiringWithinDays } : {}),
+          }),
         });
         return;
       }
@@ -516,6 +544,8 @@ export class OwnerSocketServer {
             ...(body.budgetTotal !== undefined ? { budgetTotal: body.budgetTotal } : {}),
             expiresAt: body.expiresAt,
             ...(body.approvalMode !== undefined ? { approvalMode: body.approvalMode } : {}),
+            ...(body.rateLimit !== undefined ? { rateLimit: body.rateLimit } : {}),
+            ...(body.clearRateLimit !== undefined ? { clearRateLimit: body.clearRateLimit } : {}),
             ...(body.revokePrevious !== undefined ? { revokePrevious: body.revokePrevious } : {}),
             stepUp: body.stepUp,
           });
@@ -545,6 +575,13 @@ export class OwnerSocketServer {
           accountIds: body.accountIds,
           scopes: body.scopes,
           ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
+          ...(body.readAliasIds !== undefined ? { readAliasIds: body.readAliasIds } : {}),
+          ...(body.identityAliasIds !== undefined
+            ? { identityAliasIds: body.identityAliasIds }
+            : {}),
+          ...(body.replacesTokenId !== undefined
+            ? { replacesTokenId: body.replacesTokenId }
+            : {}),
           stepUp: body.stepUp,
         });
         sendJson(res, 201, issued);

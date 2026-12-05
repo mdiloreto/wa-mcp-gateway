@@ -13,6 +13,7 @@ import {
   RpcHandshakeChallengeSchema,
   RpcHandshakeResponseSchema,
   RpcPushEventSchema,
+  TransportInboundMessageEventPayloadSchema,
   TransportSendMediaPayloadSchema,
   buildOutboxCancelPath,
   buildOutboxStatusPath,
@@ -20,6 +21,7 @@ import {
   computeHandshakeHmac,
   encodeBlobChunkFrame,
   encodeControlFrame,
+  sanitizeUntrustedInboundFields,
   verifyHandshakeHmac,
 } from '../src/index.js';
 
@@ -232,6 +234,35 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       timestamp: '2026-12-03T00:00:00.000Z',
     });
     expect(evt.event).toBe('receipt');
+
+    const inboundPayload = {
+      messageId: '3EB0AABBCCDD',
+      remoteJid: '987654321@lid',
+      remoteJidAlt: '15551234567@s.whatsapp.net',
+      participantJid: '111222333@lid',
+      participantAltJid: '15559876543@s.whatsapp.net',
+      quotedMessageId: '3EB011223344',
+      fromMe: false,
+      timestamp: '2026-12-04T12:00:00.000Z',
+      fields: sanitizeUntrustedInboundFields({ text: 'hello world' }),
+      hasMedia: false,
+    };
+    expect(TransportInboundMessageEventPayloadSchema.parse(inboundPayload)).toEqual(inboundPayload);
+    expect(
+      TransportInboundMessageEventPayloadSchema.safeParse({
+        ...inboundPayload,
+        extraField: 'nope',
+      }).success,
+    ).toBe(false);
+
+    const inboundEvt = RpcPushEventSchema.parse({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      payload: inboundPayload,
+      timestamp: '2026-12-04T12:00:00.000Z',
+    });
+    expect(inboundEvt.event).toBe('inboundMessage');
   });
 
   it('defines exact Broker Agent HTTP API v1 paths for introspection and all 12 tools', () => {

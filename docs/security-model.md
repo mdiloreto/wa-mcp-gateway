@@ -1,6 +1,6 @@
-# Security Model (`wa-mcp-gateway` V1)
+# Security Model (`wa-mcp-gateway` V1 / V1.1)
 
-This document defines the V1 threat model, trust boundaries, fail-closed policy invariants, step-up authentication guarantees, and explicit limitations enforced by `@wa-mcp-gateway/policy-guard` and the surrounding gateway planes.
+This document defines the threat model, trust boundaries, fail-closed policy invariants, V1.1 alias-scoped multi-agent isolation guarantees, step-up authentication, and explicit limitations enforced by `@wa-mcp-gateway/policy-guard` and the surrounding gateway planes.
 
 ## 1. Trust Boundaries: Owner Plane vs. Agent Plane
 
@@ -26,13 +26,24 @@ Local MCP clients that connect via the thin `stdio` bridge typically store their
 ## 2. Fail-Closed Policy Profiles, Token Scoping & Oracle-Free Errors
 
 - **Capability Tokens**: Issued with 256 bits of cryptographic randomness (`crypto.randomBytes(32)`), displayed once, persisted strictly as lowercase SHA-256 hex digests, and verified in constant time (`crypto.timingSafeEqual`) against expiry, revocation, and `TOKEN_SCOPE_TOOL_MAP`.
-- **Oracle-Free Account Scoping**: Querying an account outside a token's `accountIds[]` returns the exact same `ERR_NOT_FOUND` response (identical message, no details) as querying a nonexistent account, preventing account-existence enumeration.
-- **Policy Profiles**:
+- **Oracle-Free Account & Alias Scoping**:
+  - Querying an account outside a token's `accountIds[]` returns the exact same `ERR_NOT_FOUND` response (identical message, no details) as querying a nonexistent account, preventing account-existence enumeration.
+  - When a token has non-null `readAliasIds` (`.min(1)`, rejecting `[]`), broker-authoritative policy enforces fail-closed per-alias reads across `wa_aliases_list`, `wa_messages_list`, `wa_messages_wait`, `wa_media_download`, and `wa_outbox_status`:
+    - Multi-account tokens with zero listed aliases on account `B` receive empty results on unfiltered queries (never failing open to account-wide reads) and `ERR_FORBIDDEN` on explicit alias queries.
+    - Requesting an unauthorized existing alias, unauthorized inbound media `messageId`, unauthorized cross-principal `outboxId`, or a nonexistent ID returns byte-for-byte identical `ERR_FORBIDDEN` (`HTTP 403`) envelopes without leaking resource existence.
+    - `identityAliasIds` grants group `participantAliasId` projection for listed contacts **without** granting DM read access to those contacts (`wa_messages_list` / `wa_messages_wait` on those DMs still fails closed with `ERR_FORBIDDEN`).
+    - Same-chat `quotedMessageId` verification runs for **all** tokens (scoped and legacy), stripping cross-chat or unknown stanza IDs so messages cannot leak cross-chat message IDs.
+    - Per-alias `cursorExpired` evaluates only `alias_prune_watermarks` for the caller's effective aliases, avoiding cross-alias pruning side channels and noise.
+- **Anti-Forgery Cross-Account Origin Tagging (`origin: "device" | "gateway"`)**:
+  - On inbound ingest, the broker tags `origin: "gateway"` **only** when `messageId` matches an outbox row across all accounts in a transmitted state (`claimed`, `dispatched`, `server_ack`, `delivered`, `read`, `uncertain`) **and** the normalized inbound sender matches the sending account's own PN or LID JID (or `fromMe === true` on the same account). External contacts reusing a learned gateway `messageId` cannot forge `origin: "gateway"` (always tagged `"device"`).
+- **Principal-Scoped Idempotency & Rotation Lineage (`--replaces`)**:
+  - Idempotency records are keyed by `(principalId, accountId, aliasId, toolName, idempotencyKey)` (`aliasId = ""` for non-alias tools). Rotating a token via `wa-owner token issue --replaces <oldTokenId>` preserves `principalId` so retries deduplicate cleanly across rotation, while distinct principals on the same account and alias remain completely isolated from each other's idempotency cache.
+- **Policy Profiles & Rolling-Rate Mandates**:
   - `read-only` *(account default)*: Denies all outbound sends (`send:text`, `send:media`, `send:menu`) and `wa_media_stage` with `ERR_POLICY_DENIED`.
-  - `mandate-scoped`: Requires an active, non-expired, non-revoked mandate explicitly bound to the caller via `mandate.tokenIds[]`, matching `accountId`, `aliasId`, and `action`, with `budgetRemaining > 0`. Unbound tokens on the same account cannot inherit another token's mandate.
+  - `mandate-scoped`: Requires an active, non-expired, non-revoked mandate explicitly bound to the caller via `mandate.tokenIds[]`, matching `accountId`, `aliasId`, and `action`, with `budgetRemaining > 0` and trailing rolling-window usage below `rateLimit.count` (when configured). Mandate create/renew enforces a **90-day expiry cap** (`expiresAt <= now + 90d`) and bounded `rateLimit` (`count: 1..10000`, `periodSeconds: 60..7776000`); legacy V1 mandates with longer expiry are grandfathered until expiry or revocation.
   - `group-allowlist`: Permits sends only to allowlisted group aliases (`type === 'group' && allowlisted === true`) and authorized sender aliases when configured; rejects unknown aliases and raw JIDs with `ERR_POLICY_DENIED`.
   - **Explicit Composition**: When `group-allowlist` is composed with `mandate-scoped`, **both** allowlist membership and an active token-bound mandate must pass.
-- **Approve-Time & Claim-Time Re-Evaluation**: `reevaluateOutboxAuthorization` re-verifies token validity/scope, mandate expiry/revocation/binding, policy profile changes, and self-chat denial at both `outbox approve` and `outbox claim`. Any failure transitions the outbox row to `cancelled` (`cancelReason: "policy_reeval"`) and atomically refunds the mandate budget.
+- **Approve-Time & Claim-Time Re-Evaluation (Approval-Burst Safe)**: `reevaluateOutboxAuthorization` re-verifies token validity/scope, mandate expiry/revocation/binding, policy profile changes, and self-chat denial at both `outbox approve` and `outbox claim`. Any authorization failure transitions the outbox row to `cancelled` (`cancelReason: "policy_reeval"`) and atomically refunds the mandate budget. Rolling mandate rate limits count non-refunded rows anchored on `COALESCE(claimed_at, created_at)` so simultaneous owner approval bursts cannot bypass `rateLimit`; rows exceeding the rolling limit at claim are **skipped and left `queued`** (never terminally cancelled) until the window opens.
 
 ## 3. Owner Step-Up Authentication
 
@@ -63,8 +74,8 @@ Prompt injection in untrusted inbound WhatsApp messages combined with private da
 WhatsApp multi-device sessions address a linked account's self-chat ("Message Yourself") using both Phone Number JIDs (`<pn>@s.whatsapp.net`) and Linked Identity JIDs (`<lid>@lid`), often carrying `:N` device suffixes (`<pn>:12@s.whatsapp.net`, `<lid>:3@lid`).
 
 - `policy-guard` normalizes all JIDs by stripping `:N` device suffixes and lowercasing before comparing against both `account.pnJid` and `account.lidJid`.
-- Any attempt to register a self-chat alias, include self-chat in a mandate or allowlist, send to self-chat, or download from self-chat is unconditionally rejected with `ERR_FORBIDDEN_SELF_CHAT`.
-- `isSelfChatEvent()` identifies self-chat inbound, `fromMe`, and receipt events across PN, LID, and `:N` forms so the broker drops them **before** SQLite `messages`, `audit_events`, and Agent APIs. This ensures out-of-band step-up confirmation codes sent to self-chat are never exposed to agents or persisted in audit logs.
+- Any attempt to register a self-chat alias (across primary `jid` or DM `altJids`), include self-chat in a mandate or allowlist, send to self-chat, or download from self-chat is unconditionally rejected with `ERR_FORBIDDEN_SELF_CHAT`. Adding an `@lid` entry to `altJids` while the account's own `lidJid` is still unknown fails closed (`ERR_ACCOUNT_NOT_LINKED`) until the self-LID is learned.
+- `isSelfChatEvent()` identifies self-chat inbound, `fromMe`, and receipt events across PN, LID, `remoteJidAlt`, and `:N` forms so the broker drops them **before** SQLite `messages`, `audit_events`, and Agent APIs. This ensures out-of-band step-up confirmation codes sent to self-chat are never exposed to agents or persisted in audit logs.
 
 ## 6. Outbound Secret/PII Tripwire & Media Validation (Honest Limitations)
 

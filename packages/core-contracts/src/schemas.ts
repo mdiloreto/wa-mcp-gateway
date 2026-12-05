@@ -11,6 +11,29 @@ import { UntrustedInboundFieldsSchema } from './untrusted.js';
 
 export const E164_REGEX = /^\+?[1-9]\d{6,14}$/;
 export const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+export const QUOTED_MESSAGE_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
+
+export const GATEWAY_V1_1_CAPABILITIES = [
+  'read_alias_scoping',
+  'participant_alias_id',
+  'message_origin',
+  'quoted_message_id',
+  'wait_alias_filter',
+  'cursor_gap_signal',
+  'rolling_rate_mandates',
+  'account_alias_idempotency',
+] as const;
+
+export const GatewayV11CapabilitySchema = z.enum(GATEWAY_V1_1_CAPABILITIES);
+export type GatewayV11Capability = z.infer<typeof GatewayV11CapabilitySchema>;
+
+export const MAX_MANDATE_TTL_DAYS = 90;
+export const MIN_MANDATE_RATE_PERIOD_SECONDS = 60;
+export const MAX_MANDATE_RATE_PERIOD_SECONDS = 7_776_000;
+export const MAX_MANDATE_RATE_COUNT = 10_000;
+export const MANDATE_EXPIRING_SOON_DAYS = 7;
+export const MANDATE_LOW_BUDGET_RATIO = 0.1;
+export const MAX_MESSAGE_FILTER_ALIAS_IDS = 64;
 
 export const E164Schema = z.string().regex(E164_REGEX);
 
@@ -163,6 +186,7 @@ export const AliasSchema = z.strictObject({
   type: AliasTypeSchema,
   displayName: z.string().min(1).max(128),
   jid: z.string().min(1),
+  altJids: z.array(z.string().min(1)).optional(),
   allowlisted: z.boolean(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -194,6 +218,17 @@ export const MANDATE_APPROVAL_MODES = ['required', 'auto'] as const;
 export const MandateApprovalModeSchema = z.enum(MANDATE_APPROVAL_MODES);
 export type MandateApprovalMode = z.infer<typeof MandateApprovalModeSchema>;
 
+export const MandateRateLimitSchema = z.strictObject({
+  count: z.number().int().min(1).max(MAX_MANDATE_RATE_COUNT),
+  periodSeconds: z
+    .number()
+    .int()
+    .min(MIN_MANDATE_RATE_PERIOD_SECONDS)
+    .max(MAX_MANDATE_RATE_PERIOD_SECONDS),
+});
+
+export type MandateRateLimit = z.infer<typeof MandateRateLimitSchema>;
+
 export const MandateSchema = z.strictObject({
   id: z.string().min(1),
   version: z.number().int().min(1),
@@ -207,10 +242,42 @@ export const MandateSchema = z.strictObject({
   expiresAt: z.string().min(1),
   revokedAt: z.string().min(1).nullable(),
   approvalMode: MandateApprovalModeSchema,
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  rateUsedInWindow: z.number().int().min(0).nullable().optional(),
+  expiringSoon: z.boolean().optional(),
+  lowBudget: z.boolean().optional(),
   createdAt: z.string().min(1),
 });
 
 export type Mandate = z.infer<typeof MandateSchema>;
+
+export function computeMandateExpiringSoon(
+  mandate: { readonly expiresAt: string; readonly revokedAt: string | null },
+  now: Date | number | string = Date.now(),
+  thresholdDays: number = MANDATE_EXPIRING_SOON_DAYS,
+): boolean {
+  if (mandate.revokedAt !== null) {
+    return false;
+  }
+  const nowMs =
+    typeof now === 'number' ? now : now instanceof Date ? now.getTime() : Date.parse(now);
+  const expiresMs = Date.parse(mandate.expiresAt);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(expiresMs)) {
+    return false;
+  }
+  const thresholdMs = thresholdDays * 86_400_000;
+  return expiresMs > nowMs && expiresMs - nowMs <= thresholdMs;
+}
+
+export function computeMandateLowBudget(
+  mandate: { readonly budgetTotal: number | null; readonly budgetRemaining: number },
+  ratio: number = MANDATE_LOW_BUDGET_RATIO,
+): boolean {
+  if (mandate.budgetTotal === null) {
+    return false;
+  }
+  return mandate.budgetRemaining <= Math.max(1, Math.floor(mandate.budgetTotal * ratio));
+}
 
 export const TOKEN_SCOPES = [
   'read',
@@ -298,9 +365,16 @@ export const TokenIntrospectResponseSchema = z.strictObject({
   scopes: z.array(TokenScopeSchema),
   tainted: z.boolean(),
   expiresAt: z.string().min(1).nullable(),
+  readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  principalId: z.string().min(1).optional(),
 });
 
 export type TokenIntrospectResponse = z.infer<typeof TokenIntrospectResponseSchema>;
+
+export const MESSAGE_ORIGINS = ['device', 'gateway'] as const;
+export const MessageOriginSchema = z.enum(MESSAGE_ORIGINS);
+export type MessageOrigin = z.infer<typeof MessageOriginSchema>;
 
 export const AgentMessageMediaMetaSchema = z.strictObject({
   mimeType: z.string().min(1),
@@ -313,6 +387,9 @@ export const AgentMessageSchema = z.strictObject({
   accountId: z.string().min(1),
   aliasId: z.string().min(1),
   direction: z.enum(['inbound', 'outbound']),
+  origin: MessageOriginSchema,
+  participantAliasId: z.string().min(1).optional(),
+  quotedMessageId: z.string().min(1).optional(),
   timestamp: z.string().min(1),
   cursor: z.string().min(1),
   untrusted: z.literal(true),
@@ -322,6 +399,53 @@ export const AgentMessageSchema = z.strictObject({
 
 export type AgentMessage = z.infer<typeof AgentMessageSchema>;
 
+export interface AliasFilterInput {
+  readonly aliasId?: string;
+  readonly aliasIds?: readonly string[];
+}
+
+export function resolveRequestedAliasFilter(
+  input: AliasFilterInput,
+): readonly string[] | undefined {
+  if (input.aliasId !== undefined && input.aliasIds !== undefined) {
+    throw new GatewayError('ERR_VALIDATION', 'Cannot specify both aliasId and aliasIds', {
+      fields: ['aliasId', 'aliasIds'],
+    });
+  }
+  if (input.aliasId !== undefined) {
+    if (input.aliasId.length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'aliasId must be a non-empty string', {
+        field: 'aliasId',
+      });
+    }
+    return [input.aliasId];
+  }
+  if (input.aliasIds !== undefined) {
+    if (input.aliasIds.length === 0 || input.aliasIds.length > MAX_MESSAGE_FILTER_ALIAS_IDS) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `aliasIds must contain between 1 and ${MAX_MESSAGE_FILTER_ALIAS_IDS} alias IDs`,
+        { field: 'aliasIds', max: MAX_MESSAGE_FILTER_ALIAS_IDS },
+      );
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const id of input.aliasIds) {
+      if (id.length === 0) {
+        throw new GatewayError('ERR_VALIDATION', 'aliasIds entries must be non-empty strings', {
+          field: 'aliasIds',
+        });
+      }
+      if (!seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+    return deduped;
+  }
+  return undefined;
+}
+
 // ============================================================================
 // 12 Curated MCP Tool Input & Output Schemas (Pure z.strictObject — NO pipes/transforms/refines)
 // ============================================================================
@@ -329,6 +453,9 @@ export type AgentMessage = z.infer<typeof AgentMessageSchema>;
 export const WaAccountsListInputSchema = z.strictObject({});
 export const WaAccountsListOutputSchema = z.strictObject({
   accounts: z.array(AgentAccountSummarySchema),
+  gatewayCapabilities: z.array(z.string().min(1)).optional(),
+  readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
 });
 
 export const WaAliasesListInputSchema = z.strictObject({
@@ -342,6 +469,7 @@ export const WaAliasesListOutputSchema = z.strictObject({
 export const WaMessagesListInputSchema = z.strictObject({
   accountId: z.string().min(1),
   aliasId: z.string().min(1).optional(),
+  aliasIds: z.array(z.string().min(1)).min(1).max(MAX_MESSAGE_FILTER_ALIAS_IDS).optional(),
   cursor: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(MAX_WAIT_MESSAGES).optional(),
 });
@@ -349,11 +477,13 @@ export const WaMessagesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   messages: z.array(AgentMessageSchema),
   nextCursor: z.string().nullable(),
+  cursorExpired: z.boolean(),
 });
 
 export const WaMessagesWaitInputSchema = z.strictObject({
   accountId: z.string().min(1),
   aliasId: z.string().min(1).optional(),
+  aliasIds: z.array(z.string().min(1)).min(1).max(MAX_MESSAGE_FILTER_ALIAS_IDS).optional(),
   cursor: z.string().min(1).optional(),
   timeoutSeconds: z.number().int().min(1).max(MAX_WAIT_TIMEOUT_SECONDS).optional(),
   limit: z.number().int().min(1).max(MAX_WAIT_MESSAGES).optional(),
@@ -363,6 +493,7 @@ export const WaMessagesWaitOutputSchema = z.strictObject({
   messages: z.array(AgentMessageSchema),
   cursor: z.string().nullable(),
   timedOut: z.boolean(),
+  cursorExpired: z.boolean(),
 });
 
 export const WaSendTextInputSchema = z.strictObject({
@@ -376,6 +507,7 @@ export const WaSendTextInputSchema = z.strictObject({
 export const WaSendTextOutputSchema = z.strictObject({
   outboxId: z.string().min(1),
   status: OutboxStatusSchema,
+  messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
   replayed: z.boolean(),
 });
@@ -391,6 +523,7 @@ export const WaSendMediaInputSchema = z.strictObject({
 export const WaSendMediaOutputSchema = z.strictObject({
   outboxId: z.string().min(1),
   status: OutboxStatusSchema,
+  messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
   replayed: z.boolean(),
 });
@@ -407,6 +540,7 @@ export const WaMenuReplyInputSchema = z.strictObject({
 export const WaMenuReplyOutputSchema = z.strictObject({
   outboxId: z.string().min(1),
   status: OutboxStatusSchema,
+  messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
   replayed: z.boolean(),
 });

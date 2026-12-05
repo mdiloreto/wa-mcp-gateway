@@ -8,9 +8,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
   ErrorEnvelopeSchema,
+  GATEWAY_V1_1_CAPABILITIES,
+  GatewayError,
   MAX_AGENT_MEDIA_BYTES,
   MAX_MCP_RAW_BODY_BYTES,
   MCP_TOOL_NAMES,
+  sanitizeUntrustedInboundFields,
   type ErrorEnvelope,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -131,6 +134,56 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
     fakeBroker.returnUnsanitizedMessageOnce = false;
     fakeBroker.simulatedDelayMsByToken.clear();
     fakeBroker.inboundMedia.clear();
+    fakeBroker.outboxItems.clear();
+    fakeBroker.sendMessageIdByTool.clear();
+    delete fakeBroker.cursorExpiredOverride.list;
+    delete fakeBroker.cursorExpiredOverride.wait;
+    fakeBroker.gatewayCapabilities = [...GATEWAY_V1_1_CAPABILITIES];
+
+    fakeBroker.aliases.set('acct-a', [
+      {
+        id: 'alias-a1',
+        accountId: 'acct-a',
+        alias: 'alice',
+        type: 'dm',
+        displayName: 'Alice',
+        allowlisted: true,
+      },
+    ]);
+    fakeBroker.messages.set('acct-a', [
+      {
+        messageId: 'msg-a1',
+        accountId: 'acct-a',
+        aliasId: 'alias-a1',
+        direction: 'inbound',
+        origin: 'device',
+        timestamp: '2026-12-03T10:00:00Z',
+        cursor: 'cur-a1',
+        untrusted: true,
+        fields: sanitizeUntrustedInboundFields({ text: 'Hello from Alice', pushName: 'Alice' }),
+      },
+    ]);
+    fakeBroker.mandates.set('acct-a', [
+      {
+        id: 'mandate-a1',
+        version: 1,
+        previousMandateId: null,
+        accountId: 'acct-a',
+        tokenIds: ['tok-a'],
+        aliasIds: ['alias-a1'],
+        actions: ['send:text', 'send:media', 'send:menu', 'media:download'],
+        budgetTotal: 10,
+        budgetRemaining: 8,
+        expiresAt: '2026-12-10T00:00:00Z',
+        revokedAt: null,
+        approvalMode: 'required',
+        rateLimit: null,
+        rateUsedInWindow: null,
+        expiringSoon: false,
+        lowBudget: false,
+        createdAt: '2026-12-01T00:00:00Z',
+      },
+    ]);
 
     fakeBroker.tokens.clear();
     fakeBroker.tokens.set(TOKEN_A, {
@@ -841,6 +894,576 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
       } finally {
         await client.close();
       }
+    });
+  });
+
+  describe('V1.1 agent mesh readiness contracts', () => {
+    it('advertises gatewayCapabilities, readAliasIds, and identityAliasIds on wa_accounts_list while keeping exact 12-tool allowlist', async () => {
+      const TOKEN_SCOPED = 'tok-secret-scoped-5555555555555555';
+      fakeBroker.tokens.set(TOKEN_SCOPED, {
+        tokenId: 'tok-scoped',
+        active: true,
+        accountIds: ['acct-a'],
+        scopes: ['read'],
+        tainted: false,
+        expiresAt: '2027-01-01T00:00:00Z',
+        readAliasIds: ['alias-a1'],
+        identityAliasIds: ['alias-a2'],
+        principalId: 'prin-scoped',
+      });
+
+      const [unscopedClient, scopedClient] = await Promise.all([
+        connectMcpClient(mcpUrl, TOKEN_A),
+        connectMcpClient(mcpUrl, TOKEN_SCOPED),
+      ]);
+
+      try {
+        const listed = await unscopedClient.listTools();
+        expect(listed.tools).toHaveLength(12);
+        expect(listed.tools.map((t) => t.name).sort()).toEqual([...MCP_TOOL_NAMES].sort());
+
+        const unscopedAccounts = await unscopedClient.callTool({
+          name: 'wa_accounts_list',
+          arguments: {},
+        });
+        expect(unscopedAccounts.isError).not.toBe(true);
+        expect(unscopedAccounts.structuredContent).toMatchObject({
+          gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+          readAliasIds: null,
+          identityAliasIds: null,
+        });
+
+        const scopedAccounts = await scopedClient.callTool({
+          name: 'wa_accounts_list',
+          arguments: {},
+        });
+        expect(scopedAccounts.isError).not.toBe(true);
+        expect(scopedAccounts.structuredContent).toMatchObject({
+          gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+          readAliasIds: ['alias-a1'],
+          identityAliasIds: ['alias-a2'],
+        });
+      } finally {
+        await Promise.all([unscopedClient.close(), scopedClient.close()]);
+      }
+    });
+
+    it('rejects simultaneous aliasId and aliasIds and invalid aliasIds bounds with ERR_VALIDATION before contacting broker', async () => {
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const listBoth = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            aliasIds: ['alias-a1'],
+          },
+        });
+        expect(parseToolErrorEnvelope(listBoth as never).code).toBe('ERR_VALIDATION');
+
+        const waitBoth = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            aliasIds: ['alias-a1'],
+          },
+        });
+        expect(parseToolErrorEnvelope(waitBoth as never).code).toBe('ERR_VALIDATION');
+
+        const listEmpty = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: {
+            accountId: 'acct-a',
+            aliasIds: [],
+          },
+        });
+        expect(parseToolErrorEnvelope(listEmpty as never).code).toBe('ERR_VALIDATION');
+
+        const waitTooMany = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: {
+            accountId: 'acct-a',
+            aliasIds: Array.from({ length: 65 }, (_, idx) => `alias-${idx}`),
+          },
+        });
+        expect(parseToolErrorEnvelope(waitTooMany as never).code).toBe('ERR_VALIDATION');
+
+        expect(fakeBroker.stats.toolApiCalls).toHaveLength(0);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('forwards aliasIds as repeated query params on GET /v1/messages and JSON body on POST /v1/messages/wait', async () => {
+      fakeBroker.messages.set('acct-a', [
+        {
+          messageId: 'msg-a1',
+          accountId: 'acct-a',
+          aliasId: 'alias-a1',
+          direction: 'inbound',
+          origin: 'device',
+          timestamp: '2026-12-03T10:00:00Z',
+          cursor: 'cur-1',
+          untrusted: true,
+          fields: sanitizeUntrustedInboundFields({ text: 'From A1' }),
+        },
+        {
+          messageId: 'msg-a2',
+          accountId: 'acct-a',
+          aliasId: 'alias-a2',
+          direction: 'inbound',
+          origin: 'device',
+          timestamp: '2026-12-03T10:01:00Z',
+          cursor: 'cur-2',
+          untrusted: true,
+          fields: sanitizeUntrustedInboundFields({ text: 'From A2' }),
+        },
+        {
+          messageId: 'msg-a3',
+          accountId: 'acct-a',
+          aliasId: 'alias-a3',
+          direction: 'outbound',
+          origin: 'gateway',
+          timestamp: '2026-12-03T10:02:00Z',
+          cursor: 'cur-3',
+          untrusted: true,
+          fields: sanitizeUntrustedInboundFields({ text: 'From A3' }),
+        },
+      ]);
+
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const listRes = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: {
+            accountId: 'acct-a',
+            aliasIds: ['alias-a1', 'alias-a3'],
+          },
+        });
+        expect(listRes.isError).not.toBe(true);
+        const listData = listRes.structuredContent as {
+          messages: { messageId: string; aliasId: string; origin: string }[];
+          cursorExpired: boolean;
+        };
+        expect(listData.cursorExpired).toBe(false);
+        expect(listData.messages.map((m) => m.messageId)).toEqual(['msg-a1', 'msg-a3']);
+
+        const listCall = fakeBroker.stats.toolApiCalls.find((c) => c.path === '/v1/messages');
+        expect(listCall?.query).toContain('aliasIds=alias-a1');
+        expect(listCall?.query).toContain('aliasIds=alias-a3');
+
+        const waitRes = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: {
+            accountId: 'acct-a',
+            aliasIds: ['alias-a1', 'alias-a3'],
+            cursor: 'cur-0',
+            timeoutSeconds: 5,
+          },
+        });
+        expect(waitRes.isError).not.toBe(true);
+        const waitData = waitRes.structuredContent as {
+          messages: { messageId: string; aliasId: string; origin: string }[];
+          cursorExpired: boolean;
+        };
+        expect(waitData.cursorExpired).toBe(false);
+        expect(waitData.messages.map((m) => m.messageId)).toEqual(['msg-a1', 'msg-a3']);
+
+        const waitCall = fakeBroker.stats.toolApiCalls.find((c) => c.path === '/v1/messages/wait');
+        expect(waitCall?.body).toMatchObject({
+          accountId: 'acct-a',
+          aliasIds: ['alias-a1', 'alias-a3'],
+        });
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('preserves cursorExpired, advanced cursor, origin, participantAliasId, and quotedMessageId while re-sanitizing untrusted text', async () => {
+      fakeBroker.messages.set('acct-a', [
+        {
+          messageId: 'msg-group-1',
+          accountId: 'acct-a',
+          aliasId: 'alias-grp',
+          direction: 'inbound',
+          origin: 'device',
+          participantAliasId: 'als_user1',
+          quotedMessageId: '3EB0123456',
+          timestamp: '2026-12-03T11:00:00Z',
+          cursor: 'cur-10',
+          untrusted: true,
+          fields: {
+            untrusted: true,
+            truncated: false,
+            text: {
+              untrusted: true,
+              value: 'Hello\u202Ebidi\u200Bworld',
+              truncated: false,
+            },
+          },
+        },
+        {
+          messageId: 'msg-gw-1',
+          accountId: 'acct-a',
+          aliasId: 'alias-grp',
+          direction: 'outbound',
+          origin: 'gateway',
+          timestamp: '2026-12-03T11:01:00Z',
+          cursor: 'cur-11',
+          untrusted: true,
+          fields: sanitizeUntrustedInboundFields({ text: 'Gateway reply' }),
+        },
+      ]);
+      fakeBroker.cursorExpiredOverride.list = {
+        cursorExpired: true,
+        nextCursor: 'cur-advanced-list-20',
+      };
+      fakeBroker.cursorExpiredOverride.wait = {
+        cursorExpired: true,
+        cursor: 'cur-advanced-wait-21',
+      };
+
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const listRes = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', cursor: 'cur-1' },
+        });
+        expect(listRes.isError).not.toBe(true);
+        const listData = listRes.structuredContent as {
+          cursorExpired: boolean;
+          nextCursor: string | null;
+          messages: {
+            messageId: string;
+            origin: string;
+            participantAliasId?: string;
+            quotedMessageId?: string;
+            fields: { text?: { value: string } };
+          }[];
+        };
+        expect(listData.cursorExpired).toBe(true);
+        expect(listData.nextCursor).toBe('cur-advanced-list-20');
+        expect(listData.messages[0]).toMatchObject({
+          messageId: 'msg-group-1',
+          origin: 'device',
+          participantAliasId: 'als_user1',
+          quotedMessageId: '3EB0123456',
+        });
+        expect(listData.messages[0]?.fields.text?.value).toBe('Hellobidiworld');
+        expect(listData.messages[1]).toMatchObject({
+          messageId: 'msg-gw-1',
+          origin: 'gateway',
+        });
+
+        const waitRes = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: { accountId: 'acct-a', cursor: 'cur-1', timeoutSeconds: 5 },
+        });
+        expect(waitRes.isError).not.toBe(true);
+        const waitData = waitRes.structuredContent as {
+          cursorExpired: boolean;
+          timedOut: boolean;
+          cursor: string | null;
+          messages: {
+            messageId: string;
+            origin: string;
+            participantAliasId?: string;
+            quotedMessageId?: string;
+            fields: { text?: { value: string } };
+          }[];
+        };
+        expect(waitData.cursorExpired).toBe(true);
+        expect(waitData.timedOut).toBe(false);
+        expect(waitData.cursor).toBe('cur-advanced-wait-21');
+        expect(waitData.messages[0]).toMatchObject({
+          messageId: 'msg-group-1',
+          origin: 'device',
+          participantAliasId: 'als_user1',
+          quotedMessageId: '3EB0123456',
+        });
+        expect(waitData.messages[0]?.fields.text?.value).toBe('Hellobidiworld');
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('preserves canonical messageId on wa_send_text, wa_send_media, and wa_menu_reply and mandate lifecycle fields on wa_mandates_list', async () => {
+      fakeBroker.sendMessageIdByTool.set('wa_send_text', 'WA_TEXT_MSG_001');
+      fakeBroker.sendMessageIdByTool.set('wa_send_media', 'WA_MEDIA_MSG_002');
+      fakeBroker.sendMessageIdByTool.set('wa_menu_reply', 'WA_MENU_MSG_003');
+      fakeBroker.mandates.set('acct-a', [
+        {
+          id: 'mandate-rate-limited',
+          version: 2,
+          previousMandateId: 'mandate-rate-limited-v1',
+          accountId: 'acct-a',
+          tokenIds: ['tok-a'],
+          aliasIds: ['alias-a1'],
+          actions: ['send:text'],
+          budgetTotal: 10,
+          budgetRemaining: 1,
+          expiresAt: '2026-12-08T00:00:00Z',
+          revokedAt: null,
+          approvalMode: 'auto',
+          rateLimit: { count: 5, periodSeconds: 3600 },
+          rateUsedInWindow: 4,
+          expiringSoon: true,
+          lowBudget: true,
+          createdAt: '2026-12-01T00:00:00Z',
+        },
+        {
+          id: 'mandate-unlimited',
+          version: 1,
+          previousMandateId: null,
+          accountId: 'acct-a',
+          tokenIds: ['tok-a'],
+          aliasIds: ['alias-a1'],
+          actions: ['send:media'],
+          budgetTotal: 50,
+          budgetRemaining: 45,
+          expiresAt: '2027-02-01T00:00:00Z',
+          revokedAt: null,
+          approvalMode: 'required',
+          rateLimit: null,
+          rateUsedInWindow: null,
+          expiringSoon: false,
+          lowBudget: false,
+          createdAt: '2026-12-01T00:00:00Z',
+        },
+      ]);
+
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const textRes = await client.callTool({
+          name: 'wa_send_text',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            text: 'hello',
+            idempotencyKey: 'idem-v11-text',
+          },
+        });
+        expect(textRes.isError).not.toBe(true);
+        expect(textRes.structuredContent).toMatchObject({ messageId: 'WA_TEXT_MSG_001' });
+
+        const mediaRes = await client.callTool({
+          name: 'wa_send_media',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            mediaRef: 'mref_v11',
+            idempotencyKey: 'idem-v11-media',
+          },
+        });
+        expect(mediaRes.isError).not.toBe(true);
+        expect(mediaRes.structuredContent).toMatchObject({ messageId: 'WA_MEDIA_MSG_002' });
+
+        const menuRes = await client.callTool({
+          name: 'wa_menu_reply',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            targetMessageId: 'msg-menu-v11',
+            selectedOptionId: 'opt-1',
+            idempotencyKey: 'idem-v11-menu',
+          },
+        });
+        expect(menuRes.isError).not.toBe(true);
+        expect(menuRes.structuredContent).toMatchObject({ messageId: 'WA_MENU_MSG_003' });
+
+        const mandatesRes = await client.callTool({
+          name: 'wa_mandates_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(mandatesRes.isError).not.toBe(true);
+        expect(mandatesRes.structuredContent).toMatchObject({
+          accountId: 'acct-a',
+          mandates: [
+            {
+              id: 'mandate-rate-limited',
+              rateLimit: { count: 5, periodSeconds: 3600 },
+              rateUsedInWindow: 4,
+              expiringSoon: true,
+              lowBudget: true,
+            },
+            {
+              id: 'mandate-unlimited',
+              rateLimit: null,
+              rateUsedInWindow: null,
+              expiringSoon: false,
+              lowBudget: false,
+            },
+          ],
+        });
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('surfaces ERR_FORBIDDEN cleanly across alias-scoped tools and broker 403 responses without remapping', async () => {
+      const TOKEN_SCOPED_ALL = 'tok-secret-scoped-all-6666666666666666';
+      fakeBroker.tokens.set(TOKEN_SCOPED_ALL, {
+        tokenId: 'tok-scoped-all',
+        active: true,
+        accountIds: ['acct-a'],
+        scopes: ['read', 'media:download'],
+        tainted: false,
+        expiresAt: '2027-01-01T00:00:00Z',
+        readAliasIds: ['alias-a1'],
+        identityAliasIds: ['alias-a1'],
+        principalId: 'prin-a',
+      });
+
+      fakeBroker.aliases.set('acct-a', [
+        {
+          id: 'alias-a1',
+          accountId: 'acct-a',
+          alias: 'alice',
+          type: 'dm',
+          displayName: 'Alice',
+          allowlisted: true,
+        },
+        {
+          id: 'alias-a2',
+          accountId: 'acct-a',
+          alias: 'secret-dm',
+          type: 'dm',
+          displayName: 'Secret',
+          allowlisted: true,
+        },
+      ]);
+
+      fakeBroker.inboundMedia.set('msg-media-secret', {
+        messageId: 'msg-media-secret',
+        accountId: 'acct-a',
+        aliasId: 'alias-a2',
+        mimeType: 'application/pdf',
+        fileName: 'secret.pdf',
+        bytes: makePdfBuffer(512),
+      });
+
+      fakeBroker.outboxItems.set('outbox-other-principal', {
+        outboxId: 'outbox-other-principal',
+        accountId: 'acct-a',
+        aliasId: 'alias-a2',
+        ownerPrincipalId: 'prin-other',
+        action: 'send:text',
+        status: 'delivered',
+        messageId: 'WA_OTHER_1',
+        createdAt: '2026-12-03T12:00:00Z',
+        updatedAt: '2026-12-03T12:00:01Z',
+      });
+      fakeBroker.outboxItems.set('outbox-own-principal', {
+        outboxId: 'outbox-own-principal',
+        accountId: 'acct-a',
+        aliasId: 'alias-a1',
+        ownerPrincipalId: 'prin-a',
+        action: 'send:text',
+        status: 'delivered',
+        messageId: 'WA_OWN_1',
+        createdAt: '2026-12-03T12:00:00Z',
+        updatedAt: '2026-12-03T12:00:01Z',
+      });
+
+      const client = await connectMcpClient(mcpUrl, TOKEN_SCOPED_ALL);
+      try {
+        const aliasesRes = await client.callTool({
+          name: 'wa_aliases_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(aliasesRes.isError).not.toBe(true);
+        expect(
+          (aliasesRes.structuredContent as { aliases: { id: string }[] }).aliases.map((a) => a.id),
+        ).toEqual(['alias-a1']);
+
+        const listUnauth = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', aliasId: 'alias-a2' },
+        });
+        const listMissing = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', aliasId: 'alias-does-not-exist' },
+        });
+        expect(parseToolErrorEnvelope(listUnauth as never).code).toBe('ERR_FORBIDDEN');
+        expect(parseToolErrorEnvelope(listMissing as never).code).toBe('ERR_FORBIDDEN');
+
+        const waitUnauth = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: { accountId: 'acct-a', aliasIds: ['alias-a1', 'alias-a2'] },
+        });
+        const waitMissing = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: { accountId: 'acct-a', aliasIds: ['alias-does-not-exist'] },
+        });
+        expect(parseToolErrorEnvelope(waitUnauth as never).code).toBe('ERR_FORBIDDEN');
+        expect(parseToolErrorEnvelope(waitMissing as never).code).toBe('ERR_FORBIDDEN');
+
+        const mediaUnauth = await client.callTool({
+          name: 'wa_media_download',
+          arguments: { accountId: 'acct-a', messageId: 'msg-media-secret' },
+        });
+        const mediaMissing = await client.callTool({
+          name: 'wa_media_download',
+          arguments: { accountId: 'acct-a', messageId: 'msg-nonexistent' },
+        });
+        expect(parseToolErrorEnvelope(mediaUnauth as never).code).toBe('ERR_FORBIDDEN');
+        expect(parseToolErrorEnvelope(mediaMissing as never).code).toBe('ERR_FORBIDDEN');
+
+        const outboxCrossPrincipal = await client.callTool({
+          name: 'wa_outbox_status',
+          arguments: { accountId: 'acct-a', outboxId: 'outbox-other-principal' },
+        });
+        const outboxMissing = await client.callTool({
+          name: 'wa_outbox_status',
+          arguments: { accountId: 'acct-a', outboxId: 'outbox-nonexistent' },
+        });
+        expect(parseToolErrorEnvelope(outboxCrossPrincipal as never).code).toBe('ERR_FORBIDDEN');
+        expect(parseToolErrorEnvelope(outboxMissing as never).code).toBe('ERR_FORBIDDEN');
+
+        const outboxOwn = await client.callTool({
+          name: 'wa_outbox_status',
+          arguments: { accountId: 'acct-a', outboxId: 'outbox-own-principal' },
+        });
+        expect(outboxOwn.isError).not.toBe(true);
+        expect(outboxOwn.structuredContent).toMatchObject({
+          item: { outboxId: 'outbox-own-principal', messageId: 'WA_OWN_1' },
+        });
+      } finally {
+        await client.close();
+      }
+
+      // Direct broker-client check: both structured ERR_FORBIDDEN envelope and non-JSON 403 surface ERR_FORBIDDEN.
+      const envelopeClient = createBrokerAgentClient({
+        baseUrl: 'http://127.0.0.1:8787',
+        fetchImpl: () =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                code: 'ERR_FORBIDDEN',
+                message: 'Scoped alias denied',
+                retryable: false,
+              }),
+              { status: 403, headers: { 'Content-Type': 'application/json' } },
+            ),
+          ),
+      });
+      await expect(
+        envelopeClient.listMessages('tok', { accountId: 'acct-a', aliasId: 'alias-a2' }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof GatewayError &&
+          err.code === 'ERR_FORBIDDEN' &&
+          err.message === 'Scoped alias denied',
+      );
+
+      const plain403Client = createBrokerAgentClient({
+        baseUrl: 'http://127.0.0.1:8787',
+        fetchImpl: () => Promise.resolve(new Response('Forbidden', { status: 403 })),
+      });
+      await expect(
+        plain403Client.listMessages('tok', { accountId: 'acct-a', aliasId: 'alias-a2' }),
+      ).rejects.toSatisfy((err: unknown) => err instanceof GatewayError && err.code === 'ERR_FORBIDDEN');
     });
   });
 });
