@@ -1,20 +1,32 @@
 import {
   GatewayError,
+  MAX_MANDATE_RATE_COUNT,
+  MAX_MANDATE_RATE_PERIOD_SECONDS,
+  MAX_MANDATE_TTL_DAYS,
+  MIN_MANDATE_RATE_PERIOD_SECONDS,
+  MandateRateLimitSchema,
   type AliasType,
   type ErrorCode,
   type Mandate,
   type MandateAction,
   type MandateApprovalMode,
+  type MandateRateLimit,
   type McpToolName,
   type OutboxAction,
   type OutboxApprovalReason,
   type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
-import { assertNotSelfChat, isSelfChatTarget } from './self-chat.js';
+import {
+  assertNotSelfChat,
+  assertNotSelfChatJids,
+  isAnySelfChatTarget,
+} from './self-chat.js';
 import { isTokenEffectivelyTainted } from './taint.js';
 import {
+  assertAliasReadable,
   assertTokenActive,
   assertTokenScopeForTool,
+  createOracleFreeForbiddenError,
   isToolAuthorizedByScopes,
   type PolicyTokenRecord,
 } from './tokens.js';
@@ -32,7 +44,25 @@ export interface PolicyAliasRecord {
   readonly alias: string;
   readonly type: AliasType;
   readonly jid: string;
+  readonly altJids?: readonly string[];
   readonly allowlisted: boolean;
+}
+
+export interface MandateRateLimitInput {
+  readonly count?: number | null;
+  readonly periodSeconds?: number | null;
+}
+
+export interface ValidateMandateCreateOrRenewInput {
+  readonly expiresAt: string;
+  readonly rateLimit?: MandateRateLimitInput | null;
+  readonly clearRateLimit?: boolean;
+  readonly now?: Date | string;
+}
+
+export interface ValidatedMandateCreateOrRenewInput {
+  readonly expiresAt: string;
+  readonly rateLimit: MandateRateLimit | null | undefined;
 }
 
 export interface AccountPolicyConfig {
@@ -60,6 +90,8 @@ export interface EvaluateSendPolicyInput {
   readonly requestedMandateId?: string;
   readonly senderAlias?: PolicyAliasRecord | null;
   readonly authorizedSenderAliasIds?: readonly string[];
+  readonly mandateRateUsedInWindow?: number;
+  readonly getMandateRateUsedInWindow?: (mandate: Mandate) => number;
   readonly now?: Date | string;
 }
 
@@ -90,6 +122,7 @@ export interface EvaluateMediaDownloadPolicyInput {
   readonly account: PolicyAccountRecord | null;
   readonly alias?: PolicyAliasRecord | null;
   readonly remoteJid?: string | null;
+  readonly remoteJidAlt?: string | null;
   readonly policy?: AccountPolicyConfig | null;
   readonly mandates?: readonly Mandate[];
   readonly requestedMandateId?: string;
@@ -120,6 +153,7 @@ export interface ReevaluateOutboxAuthorizationInput {
   readonly alias: PolicyAliasRecord | null;
   readonly policy?: AccountPolicyConfig | null;
   readonly mandate?: Mandate | null;
+  readonly mandateRateUsedInWindow?: number;
   readonly now?: Date | string;
 }
 
@@ -127,6 +161,15 @@ export type OutboxReevaluationResult =
   | { readonly allowed: true }
   | {
       readonly allowed: false;
+      readonly claimAction: 'skip';
+      readonly retryable: true;
+      readonly errorCode: 'ERR_RATE_LIMITED';
+      readonly reason: string;
+    }
+  | {
+      readonly allowed: false;
+      readonly claimAction: 'cancel';
+      readonly retryable: false;
       readonly cancelReason: 'policy_reeval';
       readonly errorCode: ErrorCode;
       readonly reason: string;
@@ -211,6 +254,162 @@ function assertProfilesValidAndWritable(profiles: readonly PolicyProfile[]): voi
 function isMandateExpired(mandate: Mandate, nowMs: number): boolean {
   const expiresMs = Date.parse(mandate.expiresAt);
   return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
+const MAX_MANDATE_TTL_MS = MAX_MANDATE_TTL_DAYS * 86_400_000;
+
+/**
+ * Validates create/renew-only mandate expiry horizon (must be `> now` and `<= 90 days`)
+ * and optional rolling `rateLimit` bounds (`count` in `1..10000`, `periodSeconds` in `60..7776000`).
+ *
+ * NOTE: This validator is intentionally invoked ONLY on mandate creation and renewal so
+ * grandfathered V1 mandates with expiry > 90 days remain valid during send-time evaluation.
+ */
+export function validateMandateCreateOrRenewInput(
+  input: ValidateMandateCreateOrRenewInput,
+): ValidatedMandateCreateOrRenewInput {
+  const nowMs = resolveNowMs(input.now);
+  const expiresMs = Date.parse(input.expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid mandate expiresAt timestamp', {
+      field: 'expiresAt',
+    });
+  }
+  if (expiresMs <= nowMs) {
+    throw new GatewayError('ERR_VALIDATION', 'Mandate expiresAt must be in the future', {
+      field: 'expiresAt',
+    });
+  }
+  if (expiresMs - nowMs > MAX_MANDATE_TTL_MS) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Mandate expiresAt cannot exceed ${MAX_MANDATE_TTL_DAYS} days from now`,
+      { field: 'expiresAt', maxTtlDays: MAX_MANDATE_TTL_DAYS },
+    );
+  }
+
+  if (input.clearRateLimit === true) {
+    if (input.rateLimit !== undefined && input.rateLimit !== null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot specify rateLimit together with clearRateLimit',
+        { fields: ['rateLimit', 'clearRateLimit'] },
+      );
+    }
+    return {
+      expiresAt: input.expiresAt,
+      rateLimit: null,
+    };
+  }
+
+  if (input.rateLimit === undefined) {
+    return {
+      expiresAt: input.expiresAt,
+      rateLimit: undefined,
+    };
+  }
+
+  if (input.rateLimit === null) {
+    return {
+      expiresAt: input.expiresAt,
+      rateLimit: null,
+    };
+  }
+
+  const { count, periodSeconds } = input.rateLimit;
+  const hasCount = count !== undefined && count !== null;
+  const hasPeriod = periodSeconds !== undefined && periodSeconds !== null;
+  if (!hasCount || !hasPeriod) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Mandate rateLimit requires both count and periodSeconds',
+      { field: 'rateLimit' },
+    );
+  }
+
+  if (!Number.isInteger(count) || count < 1 || count > MAX_MANDATE_RATE_COUNT) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Mandate rateLimit.count must be an integer between 1 and ${MAX_MANDATE_RATE_COUNT}`,
+      { field: 'rateLimit.count', min: 1, max: MAX_MANDATE_RATE_COUNT },
+    );
+  }
+
+  if (
+    !Number.isInteger(periodSeconds) ||
+    periodSeconds < MIN_MANDATE_RATE_PERIOD_SECONDS ||
+    periodSeconds > MAX_MANDATE_RATE_PERIOD_SECONDS
+  ) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Mandate rateLimit.periodSeconds must be an integer between ${MIN_MANDATE_RATE_PERIOD_SECONDS} and ${MAX_MANDATE_RATE_PERIOD_SECONDS}`,
+      {
+        field: 'rateLimit.periodSeconds',
+        min: MIN_MANDATE_RATE_PERIOD_SECONDS,
+        max: MAX_MANDATE_RATE_PERIOD_SECONDS,
+      },
+    );
+  }
+
+  const parsed = MandateRateLimitSchema.safeParse({ count, periodSeconds });
+  if (!parsed.success) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid mandate rateLimit', {
+      field: 'rateLimit',
+    });
+  }
+
+  return {
+    expiresAt: input.expiresAt,
+    rateLimit: parsed.data,
+  };
+}
+
+/**
+ * Returns `true` when `mandate` carries a rolling `rateLimit` and `rateUsedInWindow`
+ * has reached or exceeded `rateLimit.count`. Fails closed if a negative/non-finite
+ * usage count is supplied for a rate-limited mandate.
+ */
+export function isMandateRateLimited(
+  mandate: Pick<Mandate, 'rateLimit'>,
+  rateUsedInWindow: number | null | undefined,
+): boolean {
+  const rateLimit = mandate.rateLimit ?? null;
+  if (rateLimit === null || rateUsedInWindow === null || rateUsedInWindow === undefined) {
+    return false;
+  }
+  if (!Number.isFinite(rateUsedInWindow) || rateUsedInWindow < 0) {
+    return true;
+  }
+  return rateUsedInWindow >= rateLimit.count;
+}
+
+/**
+ * Throws retryable `ERR_RATE_LIMITED` (`retryable: true`) when `mandate.rateLimit`
+ * is non-null and `rateUsedInWindow >= mandate.rateLimit.count`.
+ */
+export function assertMandateWithinRateLimit(
+  mandate: Pick<Mandate, 'id' | 'rateLimit'>,
+  rateUsedInWindow: number | null | undefined,
+): void {
+  const rateLimit = mandate.rateLimit ?? null;
+  if (rateLimit === null || rateUsedInWindow === null || rateUsedInWindow === undefined) {
+    return;
+  }
+  if (!Number.isFinite(rateUsedInWindow) || rateUsedInWindow < 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'mandateRateUsedInWindow must be a non-negative finite number',
+      { field: 'mandateRateUsedInWindow' },
+    );
+  }
+  if (rateUsedInWindow >= rateLimit.count) {
+    throw new GatewayError('ERR_RATE_LIMITED', 'Mandate rolling rate limit exceeded', {
+      mandateId: mandate.id,
+      limit: rateLimit.count,
+      periodSeconds: rateLimit.periodSeconds,
+      usedInWindow: rateUsedInWindow,
+    });
+  }
 }
 
 function selectActiveMandate(params: {
@@ -314,8 +513,8 @@ function evaluateGroupAllowlistConstraint(input: {
         'Sender alias is unknown or does not belong to account',
       );
     }
-    assertNotSelfChat(
-      senderAlias.jid,
+    assertNotSelfChatJids(
+      [senderAlias.jid, ...(senderAlias.altJids ?? [])],
       { pnJid: account.pnJid, lidJid: account.lidJid },
       'sender alias',
     );
@@ -376,8 +575,8 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     );
   }
 
-  assertNotSelfChat(
-    input.alias.jid,
+  assertNotSelfChatJids(
+    [input.alias.jid, ...(input.alias.altJids ?? [])],
     { pnJid: input.account.pnJid, lidJid: input.account.lidJid },
     'send target',
   );
@@ -409,6 +608,9 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
         : {}),
       nowMs,
     });
+    const rateUsed =
+      input.mandateRateUsedInWindow ?? input.getMandateRateUsedInWindow?.(matchedMandate);
+    assertMandateWithinRateLimit(matchedMandate, rateUsed);
   }
 
   const tainted = isTokenEffectivelyTainted(input.token);
@@ -477,15 +679,30 @@ export function evaluateMediaDownloadPolicy(
   assertTokenScopeForTool(input.token, 'wa_media_download');
   assertAccountInTokenScope(input.token, input.accountId, input.account);
 
+  const tokenReadAliasIds = input.token.readAliasIds ?? null;
+  if (tokenReadAliasIds !== null) {
+    if (input.alias?.accountId !== input.account.id) {
+      throw createOracleFreeForbiddenError();
+    }
+    assertAliasReadable(input.token, input.alias.id);
+  }
+
   const selfIdentities = { pnJid: input.account.pnJid, lidJid: input.account.lidJid };
   if (input.alias !== undefined && input.alias !== null) {
     if (input.alias.accountId !== input.account.id) {
       throw new GatewayError('ERR_POLICY_DENIED', 'Alias does not belong to account');
     }
-    assertNotSelfChat(input.alias.jid, selfIdentities, 'media download alias');
+    assertNotSelfChatJids(
+      [input.alias.jid, ...(input.alias.altJids ?? [])],
+      selfIdentities,
+      'media download alias',
+    );
   }
   if (typeof input.remoteJid === 'string' && input.remoteJid.length > 0) {
     assertNotSelfChat(input.remoteJid, selfIdentities, 'media download target');
+  }
+  if (typeof input.remoteJidAlt === 'string' && input.remoteJidAlt.length > 0) {
+    assertNotSelfChat(input.remoteJidAlt, selfIdentities, 'media download target alt');
   }
 
   const profiles = resolveEffectiveProfiles(input.account, input.policy);
@@ -526,9 +743,21 @@ export function evaluateMediaDownloadPolicy(
 function failReeval(errorCode: ErrorCode, reason: string): OutboxReevaluationResult {
   return {
     allowed: false,
+    claimAction: 'cancel',
+    retryable: false,
     cancelReason: 'policy_reeval',
     errorCode,
     reason,
+  };
+}
+
+function deferReevalRateLimited(): OutboxReevaluationResult {
+  return {
+    allowed: false,
+    claimAction: 'skip',
+    retryable: true,
+    errorCode: 'ERR_RATE_LIMITED',
+    reason: 'Mandate rolling rate limit reached; deferring claim without cancelling',
   };
 }
 
@@ -580,7 +809,12 @@ export function reevaluateOutboxAuthorization(
   }
 
   try {
-    if (isSelfChatTarget(alias.jid, { pnJid: account.pnJid, lidJid: account.lidJid })) {
+    if (
+      isAnySelfChatTarget([alias.jid, ...(alias.altJids ?? [])], {
+        pnJid: account.pnJid,
+        lidJid: account.lidJid,
+      })
+    ) {
       return failReeval(
         'ERR_FORBIDDEN_SELF_CHAT',
         'Target alias resolves to account self-chat (PN or LID)',
@@ -635,6 +869,13 @@ export function reevaluateOutboxAuthorization(
     }
     if (mandate.budgetRemaining < 0) {
       return failReeval('ERR_MANDATE_BUDGET_EXCEEDED', 'Bound mandate budget invalid');
+    }
+
+    // Claim-time rolling rate limit exhaustion is retryable: skip the row and leave it
+    // `queued` without cancelling it or refunding budget (`M8`). Non-retryable checks
+    // above always run first so revoked/expired/self-chat items still cancel immediately.
+    if (input.phase === 'claim' && isMandateRateLimited(mandate, input.mandateRateUsedInWindow)) {
+      return deferReevalRateLimited();
     }
   }
 

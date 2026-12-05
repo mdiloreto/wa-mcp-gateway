@@ -278,6 +278,28 @@ docker run --rm \
   cp /backups/gateway-20260101T000000Z.db /out/
 ```
 
+### Upgrading from V1 to V1.1 (SQLite Migration v2)
+
+Upgrading `broker` to V1.1 automatically executes a single transactional SQLite migration (`v2_agent_mesh_readiness`) on startup. **Always take a pre-upgrade `VACUUM INTO` backup before upgrading:**
+
+```bash
+wa-owner backup \
+  --out "pre-v1.1-$(date -u +%Y%m%dT%H%M%SZ).db" \
+  --stepup-code 123456 \
+  --json
+```
+
+What migration v2 does inside a single atomic transaction:
+1. **Alias JID unification (`alias_jid_index`)**: Adds `aliases.alt_jids_json` and backfills `alias_jid_index(account_id, jid, alias_id)` using `normalizeJid` (stripping `:N` device suffixes and lowercasing domains). If two legacy aliases on the same account normalize to the same JID, migration v2 rolls back cleanly with a descriptive collision error so the operator can deduplicate them before retrying.
+2. **Per-alias cursor expiration (`alias_prune_watermarks`, `min_retained_seq`)**: Adds `alias_prune_watermarks` and `account_message_counters.min_retained_seq`. For accounts whose message history was already pruned before upgrade, `min_retained_seq` initializes cleanly so stale cursors do not silently miss gaps.
+3. **Origin & quote metadata (`messages`)**: Adds `participant_alias_id`, `origin`, and `quoted_message_id`, backfilling `origin = 'gateway'` for previously gateway-dispatched messages already present in `messages`.
+4. **Rolling-rate mandates & claim timestamps (`mandates`, `outbox`)**: Adds `mandates.rate_limit_count`, `mandates.rate_limit_period_seconds`, `outbox.claimed_at`, and the rolling-window index.
+5. **Principal-scoped idempotency (`tokens`, `idempotency_records`)**: Adds `tokens.read_alias_ids_json`, `tokens.identity_alias_ids_json`, and `tokens.principal_id`, rebuilds `idempotency_records` keyed by `(principal_id, account_id, alias_id, tool_name, idempotency_key)`, backfills non-expired recoverable rows deterministically (`INSERT OR IGNORE ... ORDER BY created_at ASC`), and records the count of any dropped unrecoverable/orphaned rows in `audit_events`.
+
+#### Legacy V1 Grandfathering
+- **Existing V1 tokens** remain valid without re-issuance: `readAliasIds: null` (legacy account-wide read), `identityAliasIds: null`, and `principalId = token.id`. Operators can rotate them onto least-privilege `--read-aliases` / `--identity-aliases` tokens using `wa-owner token issue --replaces <oldTokenId>`.
+- **Existing V1 mandates** remain valid until expiry or revocation: `rateLimit: null`, and any existing mandate whose `expiresAt` exceeds the V1.1 90-day create/renew cap is grandfathered (the 90-day cap applies only to new `mandate create` and `mandate renew` calls).
+
 ### Offline Restore
 
 1. Stop `broker`, `mcp-server`, and all `transport-slot-k` containers (`docker compose down` — do **not** pass `-v` if keeping `auth-slot-k` and `broker-blobs`).

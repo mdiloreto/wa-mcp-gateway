@@ -15,11 +15,56 @@ interface TokenRow {
   readonly token_hash: string;
   readonly scopes_json: string;
   readonly account_ids_json: string;
+  readonly read_alias_ids_json: string | null;
+  readonly identity_alias_ids_json: string | null;
+  readonly principal_id: string | null;
   readonly tainted: number;
   readonly expires_at: string | null;
   readonly revoked_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+function parseNullableAliasIds(json: string | null): string[] | null {
+  if (json === null) {
+    return null;
+  }
+  const raw: unknown = JSON.parse(json);
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  return raw.map((id) => String(id));
+}
+
+function normalizeOptionalAliasScope(
+  input: readonly string[] | null | undefined,
+  field: 'readAliasIds' | 'identityAliasIds',
+): string[] | null {
+  if (input === undefined || input === null) {
+    return null;
+  }
+  if (input.length === 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `${field} must be null or a non-empty array of alias IDs`,
+      { field },
+    );
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      throw new GatewayError('ERR_VALIDATION', `${field} entries must be non-empty strings`, {
+        field,
+      });
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  return deduped;
 }
 
 function mapRowToToken(row: TokenRow): TokenRecord {
@@ -38,6 +83,9 @@ function mapRowToToken(row: TokenRow): TokenRecord {
     tokenHash: row.token_hash,
     scopes,
     accountIds,
+    readAliasIds: parseNullableAliasIds(row.read_alias_ids_json),
+    identityAliasIds: parseNullableAliasIds(row.identity_alias_ids_json),
+    principalId: row.principal_id ?? row.id,
     tainted: row.tainted === 1,
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
@@ -77,7 +125,20 @@ export class TokensRepository {
     const accountIds = [
       ...new Set(input.accountIds.map((a) => a.trim()).filter((a) => a.length > 0)),
     ];
+    const readAliasIds = normalizeOptionalAliasScope(input.readAliasIds, 'readAliasIds');
+    const identityAliasIds = normalizeOptionalAliasScope(
+      input.identityAliasIds,
+      'identityAliasIds',
+    );
     const tainted = isTaintingScopeSet(scopes);
+
+    if (input.replacesTokenId !== undefined && input.principalId !== undefined) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot specify both replacesTokenId and principalId when issuing a token',
+        { fields: ['replacesTokenId', 'principalId'] },
+      );
+    }
 
     return this.database.transaction(() => {
       const existing = this.database.db
@@ -87,12 +148,36 @@ export class TokensRepository {
         throw new GatewayError('ERR_VALIDATION', 'Duplicate token hash');
       }
 
+      let principalId = id;
+      if (input.replacesTokenId !== undefined) {
+        const replaced = this.database.db
+          .prepare('SELECT id, principal_id FROM tokens WHERE id = ?')
+          .get(input.replacesTokenId) as { id: string; principal_id: string | null } | undefined;
+        if (replaced === undefined) {
+          throw new GatewayError(
+            'ERR_NOT_FOUND',
+            `Replaced token '${input.replacesTokenId}' not found`,
+            { field: 'replacesTokenId' },
+          );
+        }
+        principalId = replaced.principal_id ?? replaced.id;
+      } else if (input.principalId !== undefined) {
+        const trimmedPrincipal = input.principalId.trim();
+        if (trimmedPrincipal.length === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'principalId must be a non-empty string', {
+            field: 'principalId',
+          });
+        }
+        principalId = trimmedPrincipal;
+      }
+
       this.database.db
         .prepare(
           `INSERT INTO tokens (
             id, name, token_hash, scopes_json, account_ids_json,
+            read_alias_ids_json, identity_alias_ids_json, principal_id,
             tainted, expires_at, revoked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -100,6 +185,9 @@ export class TokensRepository {
           normalizedHash,
           JSON.stringify(scopes),
           JSON.stringify(accountIds),
+          readAliasIds !== null ? JSON.stringify(readAliasIds) : null,
+          identityAliasIds !== null ? JSON.stringify(identityAliasIds) : null,
+          principalId,
           tainted ? 1 : 0,
           input.expiresAt ?? null,
           now,

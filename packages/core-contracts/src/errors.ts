@@ -4,6 +4,7 @@ export const ERROR_CODES = [
   'ERR_VALIDATION',
   'ERR_MEDIA_INVALID',
   'ERR_UNAUTHORIZED',
+  'ERR_FORBIDDEN',
   'ERR_POLICY_DENIED',
   'ERR_FORBIDDEN_SELF_CHAT',
   'ERR_MANDATE_EXPIRED',
@@ -54,6 +55,11 @@ export const ERROR_REGISTRY: Readonly<Record<ErrorCode, ErrorSpec>> = Object.fre
     httpStatus: 401,
     retryable: false,
     defaultMessage: 'Authentication required or token invalid',
+  },
+  ERR_FORBIDDEN: {
+    httpStatus: 403,
+    retryable: false,
+    defaultMessage: 'Access to the requested resource is forbidden',
   },
   ERR_POLICY_DENIED: {
     httpStatus: 403,

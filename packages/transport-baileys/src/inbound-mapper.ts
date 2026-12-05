@@ -1,4 +1,6 @@
 import {
+  QUOTED_MESSAGE_ID_REGEX,
+  normalizeJid,
   sanitizeUntrustedInboundFields,
   type RawInboundFields,
   type TransportInboundMessageEventPayload,
@@ -13,6 +15,44 @@ import {
   type WAMessageContent,
   type WAMessageUpdate,
 } from 'baileys';
+
+const HIDDEN_CONTROL_REGEX =
+  /[\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/u;
+
+function hasDisallowedControlOrWhitespace(value: string): boolean {
+  if (/\s/.test(value) || HIDDEN_CONTROL_REGEX.test(value)) {
+    return true;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseOptionalAltJid(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    hasDisallowedControlOrWhitespace(value)
+  ) {
+    return undefined;
+  }
+  try {
+    return normalizeJid(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseOptionalQuotedMessageId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !QUOTED_MESSAGE_ID_REGEX.test(value)) {
+    return undefined;
+  }
+  return value;
+}
 
 function toNumericTimestamp(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -153,6 +193,7 @@ export function mapInboundWAMessage(
     content?.videoMessage?.contextInfo ??
     content?.documentMessage?.contextInfo ??
     content?.audioMessage?.contextInfo ??
+    content?.stickerMessage?.contextInfo ??
     content?.buttonsResponseMessage?.contextInfo ??
     content?.listResponseMessage?.contextInfo ??
     content?.interactiveResponseMessage?.contextInfo;
@@ -216,11 +257,17 @@ export function mapInboundWAMessage(
     typeof msg.key.participant === 'string' && msg.key.participant.length > 0
       ? msg.key.participant
       : undefined;
+  const remoteJidAlt = parseOptionalAltJid(msg.key.remoteJidAlt);
+  const participantAltJid = parseOptionalAltJid(msg.key.participantAlt);
+  const quotedMessageId = parseOptionalQuotedMessageId(contextInfo?.stanzaId);
 
   return {
     messageId,
     remoteJid,
+    ...(remoteJidAlt !== undefined ? { remoteJidAlt } : {}),
     ...(participantJid !== undefined ? { participantJid } : {}),
+    ...(participantAltJid !== undefined ? { participantAltJid } : {}),
+    ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
     fromMe: Boolean(msg.key.fromMe),
     timestamp: secondsToIsoTimestamp(toNumericTimestamp(msg.messageTimestamp), nowMs),
     fields,

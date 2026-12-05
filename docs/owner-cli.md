@@ -107,13 +107,15 @@ wa-owner account unlink --account work --stepup-code 123456 --json
 ### Aliases, Policies, Tokens & Mandates
 
 ```bash
-# Register a DM or group alias (self-chat JIDs are rejected with ERR_FORBIDDEN_SELF_CHAT)
+# Register a DM alias with optional secondary LID/PN JIDs (DM only; repeatable or comma-separated;
+# self-chat JIDs rejected with ERR_FORBIDDEN_SELF_CHAT; @lid alt-JIDs fail closed while account self-LID is unknown)
 wa-owner alias add \
   --account work --alias alice --jid 15552223333@s.whatsapp.net \
+  --alt-jid 987654321@lid \
   --type dm --name "Alice" --allowlisted true \
   --stepup-code 123456 --json
 wa-owner alias list --account work --json
-wa-owner alias update --id <aliasId> --name "Alice Smith" --stepup-code 123456 --json
+wa-owner alias update --id <aliasId> --name "Alice Smith" --alt-jid 987654321@lid --stepup-code 123456 --json
 wa-owner alias remove --id <aliasId> --stepup-code 123456 --json
 
 # Configure policy profile (accounts default to fail-closed `read-only`)
@@ -122,22 +124,60 @@ wa-owner policy set \
   --stepup-code 123456 --json
 wa-owner policy get --account work --json
 
-# Issue, list (redacted), and revoke scoped agent capability tokens
+# Issue an alias-scoped capability token (--read-aliases restricts read/media:download;
+# --identity-aliases grants group participantAliasId visibility without DM read access;
+# omitting --read-aliases on a read or media:download token emits an explicit operator warning)
 wa-owner token issue \
   --name support-agent --account work --scope read,send:text \
+  --read-aliases <groupAliasId> \
+  --identity-aliases <aliceAliasId> \
   --stepup-code 123456 --json
+
+# Rotate an existing token while preserving principalId idempotency lineage
+wa-owner token issue \
+  --name support-agent-v2 --account work --scope read,send:text \
+  --read-aliases <groupAliasId> \
+  --identity-aliases <aliceAliasId> \
+  --replaces <oldTokenId> \
+  --stepup-code 123456 --json
+
 wa-owner token list --json
 wa-owner token revoke --id <tokenId> --json
 
 # Create, renew, list, and revoke token-bound mandates
+# (create/renew enforce a 90-day expiry cap; --rate-count 1..10000 and --rate-period-seconds 60..7776000 must be paired)
 wa-owner mandate create \
   --account work --tokens <tokenId> --aliases <aliasId> \
-  --actions send:text --budget 10 --expires 2026-12-31T00:00:00Z \
+  --actions send:text --budget 10 \
+  --rate-count 5 --rate-period-seconds 3600 \
+  --expires 2026-12-31T00:00:00Z \
   --approval-mode required --stepup-code 123456 --json
-wa-owner mandate renew --id <mandateId> --budget 20 --expires 2027-01-31T00:00:00Z --stepup-code 123456 --json
-wa-owner mandate list --account work --json
+
+# Renew preserves inherited rateLimit when rate flags are omitted; pass --clear-rate-limit to remove it
+# (--clear-rate-limit is mutually exclusive with --rate-count / --rate-period-seconds)
+wa-owner mandate renew \
+  --id <mandateId> --budget 20 --expires 2027-01-31T00:00:00Z \
+  --clear-rate-limit --stepup-code 123456 --json
+
+# List mandates with optional --active-only or owner-only --expiring-within-days <n>
+# Output surfaces rateLimit, rateUsedInWindow, expiringSoon, and lowBudget
+wa-owner mandate list --account work --active-only --expiring-within-days 7 --json
 wa-owner mandate revoke --id <mandateId> --json
 ```
+
+#### V1.1 Subcommand Flag Reference (Matches `wa-owner --help`)
+
+| Command | Flag | Behavior |
+| --- | --- | --- |
+| `alias add` / `alias update` | `--alt-jid <jid>` | Secondary DM JID(s), repeatable or comma-separated (`dm` aliases only; rejected on `group` aliases; normalized via `normalizeJid`; bound into step-up). |
+| `token issue` | `--read-aliases <id1,id2>` | Restricts `read` and `media:download` to specific alias IDs (repeatable/comma-separated; empty sets rejected; omitting on `read`/`media:download` prints a warning). |
+| `token issue` | `--identity-aliases <id1,id2>` | Restricts group `participantAliasId` projection to specific alias IDs without granting DM read access (repeatable/comma-separated; empty sets rejected). |
+| `token issue` | `--replaces <tokenId>` | Rotates an existing token while inheriting its `principalId` so in-flight idempotency keys deduplicate safely across rotation. |
+| `mandate create` / `mandate renew` | `--rate-count <n>` | Rolling rate limit max sends (`1..10000`; requires `--rate-period-seconds`). |
+| `mandate create` / `mandate renew` | `--rate-period-seconds <s>` | Rolling rate limit window in seconds (`60..7776000`; requires `--rate-count`). |
+| `mandate renew` | `--clear-rate-limit` | Clears the inherited rolling rate limit (`rateLimit: null`); mutually exclusive with `--rate-count` / `--rate-period-seconds`. |
+| `mandate list` | `--active-only` | Excludes revoked and expired mandates. |
+| `mandate list` | `--expiring-within-days <n>` | Owner-only filter returning active mandates expiring within `N` days (positive integer). |
 
 ### Outbox Approvals, Media Staging, Audit & Backups
 

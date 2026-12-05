@@ -44,7 +44,7 @@ describe('Crash recovery under real SIGKILL (kill -9) child process termination'
         aliasIds: ['als_crash'],
         actions: ['send:text'],
         budgetTotal: 3,
-        expiresAt: '2028-01-01T00:00:00.000Z',
+        expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
         approvalMode: 'auto',
       });
 

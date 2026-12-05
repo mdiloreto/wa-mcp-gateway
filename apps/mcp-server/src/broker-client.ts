@@ -150,7 +150,7 @@ function mapFallbackHttpStatusToError(status: number): GatewayError {
     case 401:
       return new GatewayError('ERR_UNAUTHORIZED', 'Capability token is invalid or revoked');
     case 403:
-      return new GatewayError('ERR_POLICY_DENIED', 'Operation denied by broker policy');
+      return new GatewayError('ERR_FORBIDDEN', 'Access to the requested resource is forbidden');
     case 404:
       return new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     case 409:
@@ -168,10 +168,26 @@ function mapFallbackHttpStatusToError(status: number): GatewayError {
   }
 }
 
-function buildQueryPath(basePath: string, params: Record<string, string | number | undefined>): string {
+function isReadonlyStringArray(
+  value: string | number | readonly string[],
+): value is readonly string[] {
+  return Array.isArray(value);
+}
+
+function buildQueryPath(
+  basePath: string,
+  params: Record<string, string | number | readonly string[] | undefined>,
+): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) {
+    if (value === undefined) {
+      continue;
+    }
+    if (isReadonlyStringArray(value)) {
+      for (const entry of value) {
+        search.append(key, entry);
+      }
+    } else {
       search.set(key, String(value));
     }
   }
@@ -270,6 +286,7 @@ export class HttpBrokerAgentClient implements BrokerAgentClient {
       buildQueryPath(AGENT_API_V1_PATHS.messagesList, {
         accountId: input.accountId,
         aliasId: input.aliasId,
+        aliasIds: input.aliasIds,
         cursor: input.cursor,
         limit: input.limit,
       }),

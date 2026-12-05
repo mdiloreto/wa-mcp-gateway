@@ -146,14 +146,23 @@ export class AgentHttpServer {
         return;
       }
 
-      // GET /v1/messages?accountId=...&aliasId=...&cursor=...&limit=...
+      // GET /v1/messages?accountId=...&aliasId=...&aliasIds=...&cursor=...&limit=...
       if (method === 'GET' && pathname === AGENT_API_V1_PATHS.messagesList) {
         const limit = parsePositiveIntQuery(url.searchParams.get('limit'), 'limit');
         const aliasId = url.searchParams.get('aliasId') ?? undefined;
+        const rawAliasIds = url.searchParams.getAll('aliasIds');
+        const aliasIds =
+          rawAliasIds.length > 0
+            ? rawAliasIds
+                .flatMap((entry) => entry.split(','))
+                .map((entry) => entry.trim())
+                .filter((entry) => entry.length > 0)
+            : undefined;
         const cursor = url.searchParams.get('cursor') ?? undefined;
         const parsed = WaMessagesListInputSchema.parse({
           accountId: url.searchParams.get('accountId') ?? '',
           ...(aliasId !== undefined ? { aliasId } : {}),
+          ...(aliasIds !== undefined ? { aliasIds } : {}),
           ...(cursor !== undefined ? { cursor } : {}),
           ...(limit !== undefined ? { limit } : {}),
         });
@@ -246,6 +255,13 @@ export class AgentHttpServer {
 
       // GET /v1/mandates?accountId=...
       if (method === 'GET' && pathname === AGENT_API_V1_PATHS.mandatesList) {
+        if (url.searchParams.has('expiringWithinDays')) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            "Query parameter 'expiringWithinDays' is not supported on Agent API",
+            { field: 'expiringWithinDays' },
+          );
+        }
         const parsed = WaMandatesListInputSchema.parse({
           accountId: url.searchParams.get('accountId') ?? '',
         });

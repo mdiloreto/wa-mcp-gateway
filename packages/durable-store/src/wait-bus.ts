@@ -6,6 +6,7 @@ import {
 import {
   decodeMessageCursor,
   encodeMessageCursor,
+  resolveEffectiveAliasIds,
   type MessagesRepository,
 } from './repositories/messages.js';
 import type {
@@ -26,7 +27,7 @@ export interface MessageWaitBusOptions {
 interface ActiveWaiter {
   readonly tokenId: string;
   readonly accountId: string;
-  readonly aliasId?: string;
+  readonly allowedAliasIds?: ReadonlySet<string>;
   readonly afterSeq: number;
   readonly limit: number;
   readonly onNotify: (record: StoredMessageRecord) => void;
@@ -60,6 +61,8 @@ export class MessageWaitBus {
 
   /**
    * Called strictly AFTER a message row commits to SQLite.
+   * Filters wakeups server-side by each waiter's `allowedAliasIds` set so unrelated consumers
+   * on the same account experience zero spurious wakeups.
    */
   public notify(record: StoredMessageRecord): void {
     const waiters = this.waitersByAccount.get(record.accountId);
@@ -69,7 +72,7 @@ export class MessageWaitBus {
 
     // Snapshot iteration because handlers remove themselves synchronously when waking.
     for (const waiter of [...waiters]) {
-      if (waiter.aliasId !== undefined && waiter.aliasId !== record.aliasId) {
+      if (waiter.allowedAliasIds !== undefined && !waiter.allowedAliasIds.has(record.aliasId)) {
         continue;
       }
       if (record.seq <= waiter.afterSeq) {
@@ -98,15 +101,22 @@ export class MessageWaitBus {
 
     const limit = Math.min(Math.max(options.limit ?? MAX_WAIT_MESSAGES, 1), MAX_WAIT_MESSAGES);
 
+    let effectiveAliasIds: readonly string[] | null;
     let afterSeq: number;
     try {
+      effectiveAliasIds = resolveEffectiveAliasIds(options);
       afterSeq =
         options.cursor !== undefined
           ? decodeMessageCursor(options.cursor, options.accountId)
-          : this.messages.getLastSeq(options.accountId);
+          : effectiveAliasIds !== null && effectiveAliasIds.length === 0
+            ? 0
+            : this.messages.getLastSeq(options.accountId);
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
+
+    const allowedAliasSet: ReadonlySet<string> | undefined =
+      effectiveAliasIds !== null ? new Set(effectiveAliasIds) : undefined;
 
     if (options.signal?.aborted) {
       const abortReason: unknown = options.signal.reason;
@@ -179,17 +189,32 @@ export class MessageWaitBus {
       };
 
       const queryAndResolveIfAvailable = (): boolean => {
+        const { cursorExpired, effectiveMaxPrunedSeq } = this.messages.evaluateCursorExpiration(
+          options.accountId,
+          afterSeq,
+          effectiveAliasIds,
+        );
+
         const rows = this.messages.listAfterSeq(options.accountId, afterSeq, {
           ...(options.aliasId !== undefined ? { aliasId: options.aliasId } : {}),
+          ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
+          ...(options.allowedAliasIds !== undefined
+            ? { allowedAliasIds: options.allowedAliasIds }
+            : {}),
           limit,
         });
-        if (rows.length > 0) {
-          const last = rows[rows.length - 1];
+
+        if (cursorExpired || rows.length > 0) {
+          const lastReturnedSeq = rows[rows.length - 1]?.seq ?? 0;
+          const nextSeq = cursorExpired
+            ? Math.max(afterSeq, effectiveMaxPrunedSeq, lastReturnedSeq)
+            : Math.max(afterSeq, lastReturnedSeq);
           finishResolve({
             accountId: options.accountId,
             messages: rows,
-            cursor: last !== undefined ? last.cursor : encodeMessageCursor(options.accountId, afterSeq),
+            cursor: encodeMessageCursor(options.accountId, nextSeq),
             timedOut: false,
+            cursorExpired,
           });
           return true;
         }
@@ -208,7 +233,7 @@ export class MessageWaitBus {
       const waiter: ActiveWaiter = {
         tokenId: options.tokenId,
         accountId: options.accountId,
-        ...(options.aliasId !== undefined ? { aliasId: options.aliasId } : {}),
+        ...(allowedAliasSet !== undefined ? { allowedAliasIds: allowedAliasSet } : {}),
         afterSeq,
         limit,
         onNotify: () => {
@@ -267,6 +292,7 @@ export class MessageWaitBus {
           messages: [],
           cursor,
           timedOut: true,
+          cursorExpired: false,
         });
       }, timeoutMs);
     });

@@ -4,10 +4,19 @@ import type { IdempotencyRecord } from '../types.js';
 
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+const ALIAS_REQUIRED_TOOLS = new Set<string>([
+  'wa_send_text',
+  'wa_send_media',
+  'wa_menu_reply',
+]);
+
 interface IdempotencyRow {
-  readonly token_id: string;
+  readonly principal_id: string;
+  readonly account_id: string;
+  readonly alias_id: string;
   readonly tool_name: string;
   readonly idempotency_key: string;
+  readonly token_id: string;
   readonly payload_hash: string;
   readonly response_json: string;
   readonly outbox_id: string | null;
@@ -17,6 +26,9 @@ interface IdempotencyRow {
 
 function mapRow<T>(row: IdempotencyRow): IdempotencyRecord<T> {
   return {
+    principalId: row.principal_id,
+    accountId: row.account_id,
+    aliasId: row.alias_id,
     tokenId: row.token_id,
     toolName: row.tool_name,
     idempotencyKey: row.idempotency_key,
@@ -26,6 +38,18 @@ function mapRow<T>(row: IdempotencyRow): IdempotencyRecord<T> {
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   };
+}
+
+function normalizeIdempotencyAliasId(toolName: string, aliasId: string | undefined): string {
+  const resolved = aliasId ?? '';
+  if (ALIAS_REQUIRED_TOOLS.has(toolName) && resolved.length === 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Idempotency key for send tool '${toolName}' requires a non-empty aliasId`,
+      { field: 'aliasId', toolName },
+    );
+  }
+  return resolved;
 }
 
 export interface IdempotencyCheckResult<T> {
@@ -42,25 +66,40 @@ export class IdempotencyRepository {
 
   /**
    * Computes RFC 8785 canonical JSON SHA-256 hash and checks for an active (non-expired)
-   * record scoped strictly to `(tokenId, toolName, idempotencyKey)`.
-   * Throws `ERR_IDEMPOTENCY_CONFLICT` if the key exists with a different canonical payload hash.
+   * record scoped strictly to `(principalId, accountId, aliasId, toolName, idempotencyKey)`.
+   * Lookups from a different `principalId` are ALWAYS a cache miss.
+   * Throws `ERR_IDEMPOTENCY_CONFLICT` if the key exists under the SAME principal with a
+   * different canonical payload hash.
    */
   public check<T = unknown>(input: {
-    readonly tokenId: string;
+    readonly principalId: string;
+    readonly accountId: string;
+    readonly aliasId?: string;
     readonly toolName: string;
     readonly idempotencyKey: string;
     readonly payload: unknown;
     readonly now?: Date;
   }): IdempotencyCheckResult<T> {
     const nowIso = (input.now ?? new Date()).toISOString();
+    const aliasId = normalizeIdempotencyAliasId(input.toolName, input.aliasId);
     const payloadHash = canonicalSha256Hex(input.payload);
 
     const row = this.database.db
       .prepare(
         `SELECT * FROM idempotency_records
-         WHERE token_id = ? AND tool_name = ? AND idempotency_key = ?`,
+         WHERE principal_id = ?
+           AND account_id = ?
+           AND alias_id = ?
+           AND tool_name = ?
+           AND idempotency_key = ?`,
       )
-      .get(input.tokenId, input.toolName, input.idempotencyKey) as IdempotencyRow | undefined;
+      .get(
+        input.principalId,
+        input.accountId,
+        aliasId,
+        input.toolName,
+        input.idempotencyKey,
+      ) as IdempotencyRow | undefined;
 
     if (row === undefined) {
       return { status: 'miss', payloadHash };
@@ -86,10 +125,15 @@ export class IdempotencyRepository {
   }
 
   /**
-   * Atomically executes `createFn` on a cache miss and persists the idempotency record
-   * in the same SQLite transaction, or returns the original response on a matching replay.
+   * Atomically executes `create` on a cache miss and persists the principal-scoped
+   * idempotency record (`tokenId` kept as audit metadata) in the same SQLite transaction,
+   * or returns the original response on a matching replay (including across rotated tokens
+   * sharing the same `principalId`).
    */
   public execute<T>(input: {
+    readonly principalId: string;
+    readonly accountId: string;
+    readonly aliasId?: string;
     readonly tokenId: string;
     readonly toolName: string;
     readonly idempotencyKey: string;
@@ -101,10 +145,13 @@ export class IdempotencyRepository {
     const nowDate = input.now ?? new Date();
     const nowIso = nowDate.toISOString();
     const expiresAt = new Date(nowDate.getTime() + (input.ttlMs ?? this.defaultTtlMs)).toISOString();
+    const aliasId = normalizeIdempotencyAliasId(input.toolName, input.aliasId);
 
     return this.database.transaction(() => {
       const checked = this.check<T>({
-        tokenId: input.tokenId,
+        principalId: input.principalId,
+        accountId: input.accountId,
+        aliasId,
         toolName: input.toolName,
         idempotencyKey: input.idempotencyKey,
         payload: input.payload,
@@ -125,10 +172,11 @@ export class IdempotencyRepository {
       this.database.db
         .prepare(
           `INSERT INTO idempotency_records (
-            token_id, tool_name, idempotency_key, payload_hash,
-            response_json, outbox_id, created_at, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(token_id, tool_name, idempotency_key) DO UPDATE SET
+            principal_id, account_id, alias_id, tool_name, idempotency_key,
+            token_id, payload_hash, response_json, outbox_id, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(principal_id, account_id, alias_id, tool_name, idempotency_key) DO UPDATE SET
+            token_id = excluded.token_id,
             payload_hash = excluded.payload_hash,
             response_json = excluded.response_json,
             outbox_id = excluded.outbox_id,
@@ -136,9 +184,12 @@ export class IdempotencyRepository {
             expires_at = excluded.expires_at`,
         )
         .run(
-          input.tokenId,
+          input.principalId,
+          input.accountId,
+          aliasId,
           input.toolName,
           input.idempotencyKey,
+          input.tokenId,
           checked.payloadHash,
           JSON.stringify(created.response),
           outboxId,
@@ -150,6 +201,9 @@ export class IdempotencyRepository {
         response: created.response,
         replayed: false,
         record: {
+          principalId: input.principalId,
+          accountId: input.accountId,
+          aliasId,
           tokenId: input.tokenId,
           toolName: input.toolName,
           idempotencyKey: input.idempotencyKey,

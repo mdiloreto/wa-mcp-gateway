@@ -542,4 +542,386 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(backupInfo.integrityOk).toBe(true);
     expect(existsSync(path.join(h.backupsDir, 'snapshot-01.db'))).toBe(true);
   });
+
+  it('supports V1.1 step-up-bound token scoping/rotation, DM-only altJids with self-LID guard, mandate rate limits & 90-day cap, and owner-only expiringWithinDays filter', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    await h.connectSlot('slot-1');
+
+    // Start account WITHOUT self-LID to verify M3 unknown-self-LID guard
+    const acctRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-1',
+      slotId: 'slot-1',
+      pnJid: '15550001111@s.whatsapp.net',
+    });
+    expect(acctRes.status).toBe(201);
+
+    // 1. Adding @lid altJid while account.lidJid is unknown fails closed with 409 ERR_ACCOUNT_NOT_LINKED
+    const unknownLidParams = {
+      accountId: 'acct-1',
+      alias: 'flor',
+      jid: '5491112345678@s.whatsapp.net',
+      altJids: ['987654321@lid'],
+      type: 'dm',
+      displayName: 'Flor',
+      allowlisted: true,
+    };
+    const unknownLidRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...unknownLidParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', unknownLidParams),
+    });
+    expect(unknownLidRes.status).toBe(409);
+    expect((unknownLidRes.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
+
+    // Now set account self-LID
+    const setIdRes = await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct-1/identity', {
+      lidJid: '11112222333@lid',
+      status: 'connected',
+    });
+    expect(setIdRes.status).toBe(200);
+
+    // Group alias with altJids is rejected with 400 ERR_VALIDATION
+    const groupAltParams = {
+      accountId: 'acct-1',
+      alias: 'expenses',
+      jid: '120363000001@g.us',
+      altJids: ['987654321@lid'],
+      type: 'group',
+      displayName: 'Expenses',
+      allowlisted: true,
+    };
+    const groupAltRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...groupAltParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', groupAltParams),
+    });
+    expect(groupAltRes.status).toBe(400);
+    expect((groupAltRes.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Self-chat altJid (account's own LID with device suffix) rejected with 403 ERR_FORBIDDEN_SELF_CHAT
+    const selfAltParams = {
+      accountId: 'acct-1',
+      alias: 'flor-bad',
+      jid: '5491112345678@s.whatsapp.net',
+      altJids: ['11112222333@lid'],
+      type: 'dm',
+      displayName: 'Flor Bad',
+      allowlisted: false,
+    };
+    const selfAltRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...selfAltParams,
+      altJids: ['11112222333:5@lid'],
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', selfAltParams),
+    });
+    expect(selfAltRes.status).toBe(403);
+    expect((selfAltRes.body as { code: string }).code).toBe('ERR_FORBIDDEN_SELF_CHAT');
+
+    // Tampered altJids fails step-up binding with 403 ERR_STEP_UP_INVALID
+    const validDmParams = {
+      accountId: 'acct-1',
+      alias: 'flor',
+      jid: '5491112345678@s.whatsapp.net',
+      altJids: ['987654321@lid'],
+      type: 'dm',
+      displayName: 'Flor',
+      allowlisted: true,
+    };
+    const tamperedAltRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...validDmParams,
+      altJids: ['555555555@lid'],
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', validDmParams),
+    });
+    expect(tamperedAltRes.status).toBe(403);
+    expect((tamperedAltRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // Valid DM alias with device-suffixed LID altJid succeeds and normalizes :3 away
+    const addFlor = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...validDmParams,
+      altJids: ['987654321:3@lid'],
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', validDmParams),
+    });
+    expect(addFlor.status).toBe(201);
+    const florAlias = (addFlor.body as { alias: { id: string; altJids: string[] } }).alias;
+    expect(florAlias.altJids).toEqual(['987654321@lid']);
+
+    // Update DM alias altJids via PATCH under step-up
+    const updAltParams = { aliasId: florAlias.id, altJids: ['987654321@lid', '444333222@lid'] };
+    const updFlor = await ownerUnixRequest(h.socketPath, 'PATCH', `/owner/aliases/${florAlias.id}`, {
+      altJids: ['987654321@lid', '444333222:1@lid'],
+      stepUp: await createStepUpCred(h.socketPath, 'alias:update', updAltParams),
+    });
+    expect(updFlor.status).toBe(200);
+    expect((updFlor.body as { alias: { altJids: string[] } }).alias.altJids).toEqual([
+      '987654321@lid',
+      '444333222@lid',
+    ]);
+
+    // Register a group alias for token scoping
+    const grpParams = {
+      accountId: 'acct-1',
+      alias: 'expenses',
+      jid: '120363000001@g.us',
+      type: 'group',
+      displayName: 'Expenses',
+      allowlisted: true,
+    };
+    const addGrp = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...grpParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', grpParams),
+    });
+    expect(addGrp.status).toBe(201);
+    const grpAliasId = (addGrp.body as { alias: { id: string } }).alias.id;
+
+    // 2. Token issuance: reject empty readAliasIds / identityAliasIds with 400 ERR_VALIDATION
+    const emptyReadTok = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      name: 'empty-read',
+      accountIds: ['acct-1'],
+      scopes: ['read'],
+      readAliasIds: [],
+    });
+    expect(emptyReadTok.status).toBe(400);
+    expect((emptyReadTok.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    const emptyIdTok = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      name: 'empty-id',
+      accountIds: ['acct-1'],
+      scopes: ['read'],
+      identityAliasIds: [],
+    });
+    expect(emptyIdTok.status).toBe(400);
+    expect((emptyIdTok.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Issue v1 token with step-up-bound readAliasIds & identityAliasIds
+    const tokV1Params = {
+      name: 'expense-v1',
+      accountIds: ['acct-1'],
+      scopes: ['read', 'send:text'],
+      expiresAt: null,
+      readAliasIds: [grpAliasId],
+      identityAliasIds: [florAlias.id],
+    };
+    // Tampering readAliasIds breaks step-up binding
+    const tamperedTokRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...tokV1Params,
+      readAliasIds: [florAlias.id],
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokV1Params),
+    });
+    expect(tamperedTokRes.status).toBe(403);
+    expect((tamperedTokRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    const tokV1Res = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...tokV1Params,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokV1Params),
+    });
+    expect(tokV1Res.status).toBe(201);
+    const tokV1 = (
+      tokV1Res.body as {
+        record: {
+          id: string;
+          principalId: string;
+          readAliasIds: string[] | null;
+          identityAliasIds: string[] | null;
+        };
+      }
+    ).record;
+    expect(tokV1.principalId).toBe(tokV1.id);
+    expect(tokV1.readAliasIds).toEqual([grpAliasId]);
+    expect(tokV1.identityAliasIds).toEqual([florAlias.id]);
+
+    // Unknown replacesTokenId fails with 404 ERR_NOT_FOUND
+    const badReplaceParams = {
+      name: 'expense-bad',
+      accountIds: ['acct-1'],
+      scopes: ['read'],
+      expiresAt: null,
+      replacesTokenId: 'tok_does_not_exist',
+    };
+    const badReplaceRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...badReplaceParams,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', badReplaceParams),
+    });
+    expect(badReplaceRes.status).toBe(404);
+    expect((badReplaceRes.body as { code: string }).code).toBe('ERR_NOT_FOUND');
+
+    // Rotate v1 -> v2 via replacesTokenId inherits principalId
+    const tokV2Params = {
+      name: 'expense-v2',
+      accountIds: ['acct-1'],
+      scopes: ['read', 'send:text'],
+      expiresAt: null,
+      readAliasIds: [grpAliasId],
+      identityAliasIds: [florAlias.id],
+      replacesTokenId: tokV1.id,
+    };
+    const tokV2Res = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...tokV2Params,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokV2Params),
+    });
+    expect(tokV2Res.status).toBe(201);
+    const tokV2 = (tokV2Res.body as { record: { id: string; principalId: string } }).record;
+    expect(tokV2.id).not.toBe(tokV1.id);
+    expect(tokV2.principalId).toBe(tokV1.id);
+
+    // 3. Mandates: 90-day cap, rateLimit, renew preserve/clear, and owner-only expiringWithinDays
+    const over90Days = new Date(Date.now() + 91 * 86_400_000).toISOString();
+    const badTtlParams = {
+      accountId: 'acct-1',
+      tokenIds: [tokV2.id],
+      aliasIds: [grpAliasId],
+      actions: ['send:text'],
+      budgetTotal: 10,
+      expiresAt: over90Days,
+      approvalMode: 'auto',
+    };
+    const badTtlRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/mandates', {
+      ...badTtlParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', badTtlParams),
+    });
+    expect(badTtlRes.status).toBe(400);
+    expect((badTtlRes.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Out-of-bounds rateLimit (periodSeconds < 60) rejected with 400 ERR_VALIDATION
+    const badRateRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/mandates', {
+      accountId: 'acct-1',
+      tokenIds: [tokV2.id],
+      aliasIds: [grpAliasId],
+      actions: ['send:text'],
+      budgetTotal: 10,
+      expiresAt: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+      approvalMode: 'auto',
+      rateLimit: { count: 5, periodSeconds: 30 },
+    });
+    expect(badRateRes.status).toBe(400);
+    expect((badRateRes.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Create soon-expiring (3d) low-budget (1 of 10) rate-limited mandate
+    const soonExpiresAt = new Date(Date.now() + 3 * 86_400_000).toISOString();
+    const mSoonParams = {
+      accountId: 'acct-1',
+      tokenIds: [tokV2.id],
+      aliasIds: [grpAliasId],
+      actions: ['send:text'],
+      budgetTotal: 1,
+      expiresAt: soonExpiresAt,
+      approvalMode: 'auto',
+      rateLimit: { count: 2, periodSeconds: 120 },
+    };
+    const mSoonRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/mandates', {
+      ...mSoonParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mSoonParams),
+    });
+    expect(mSoonRes.status).toBe(201);
+    const mSoon = (
+      mSoonRes.body as {
+        mandate: {
+          id: string;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          rateUsedInWindow: number | null;
+          expiringSoon: boolean;
+          lowBudget: boolean;
+        };
+      }
+    ).mandate;
+    expect(mSoon.rateLimit).toEqual({ count: 2, periodSeconds: 120 });
+    expect(mSoon.rateUsedInWindow).toBe(0);
+    expect(mSoon.expiringSoon).toBe(true);
+    expect(mSoon.lowBudget).toBe(true);
+
+    // Renew without rateLimit preserves existing rateLimit (30d expiry -> expiringSoon: false)
+    const farExpiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    const renewPreserveParams = {
+      previousMandateId: mSoon.id,
+      expiresAt: farExpiresAt,
+      budgetTotal: 50,
+    };
+    const mPreserveRes = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      `/owner/mandates/${mSoon.id}/renew`,
+      {
+        expiresAt: farExpiresAt,
+        budgetTotal: 50,
+        stepUp: await createStepUpCred(h.socketPath, 'mandate:renew', renewPreserveParams),
+      },
+    );
+    expect(mPreserveRes.status).toBe(201);
+    const mPreserve = (
+      mPreserveRes.body as {
+        mandate: {
+          id: string;
+          rateLimit: { count: number; periodSeconds: number } | null;
+          expiringSoon: boolean;
+          lowBudget: boolean;
+        };
+      }
+    ).mandate;
+    expect(mPreserve.rateLimit).toEqual({ count: 2, periodSeconds: 120 });
+    expect(mPreserve.expiringSoon).toBe(false);
+    expect(mPreserve.lowBudget).toBe(false);
+
+    // Simultaneous rateLimit + clearRateLimit rejected with 400 ERR_VALIDATION
+    const badClearParams = {
+      previousMandateId: mPreserve.id,
+      expiresAt: farExpiresAt,
+      rateLimit: { count: 3, periodSeconds: 60 },
+      clearRateLimit: true,
+    };
+    const badClearRes = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      `/owner/mandates/${mPreserve.id}/renew`,
+      {
+        expiresAt: farExpiresAt,
+        rateLimit: { count: 3, periodSeconds: 60 },
+        clearRateLimit: true,
+        stepUp: await createStepUpCred(h.socketPath, 'mandate:renew', badClearParams),
+      },
+    );
+    expect(badClearRes.status).toBe(400);
+    expect((badClearRes.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Renew with clearRateLimit: true clears rateLimit -> null and rateUsedInWindow -> null
+    const renewClearParams = {
+      previousMandateId: mPreserve.id,
+      expiresAt: farExpiresAt,
+      clearRateLimit: true,
+    };
+    const mClearedRes = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      `/owner/mandates/${mPreserve.id}/renew`,
+      {
+        expiresAt: farExpiresAt,
+        clearRateLimit: true,
+        stepUp: await createStepUpCred(h.socketPath, 'mandate:renew', renewClearParams),
+      },
+    );
+    expect(mClearedRes.status).toBe(201);
+    const mCleared = (
+      mClearedRes.body as {
+        mandate: {
+          rateLimit: null;
+          rateUsedInWindow: null;
+        };
+      }
+    ).mandate;
+    expect(mCleared.rateLimit).toBeNull();
+    expect(mCleared.rateUsedInWindow).toBeNull();
+
+    // GET /owner/mandates?expiringWithinDays=7 returns ONLY mSoon (3d < 7d), NOT 30d mandates!
+    const expiringList = await ownerUnixRequest(
+      h.socketPath,
+      'GET',
+      '/owner/mandates?accountId=acct-1&expiringWithinDays=7',
+    );
+    expect(expiringList.status).toBe(200);
+    const expiringMandates = (
+      expiringList.body as {
+        mandates: { id: string; expiringSoon: boolean; lowBudget: boolean; rateUsedInWindow: number | null }[];
+      }
+    ).mandates;
+    expect(expiringMandates.map((m) => m.id)).toEqual([mSoon.id]);
+    expect(expiringMandates[0]?.expiringSoon).toBe(true);
+    expect(expiringMandates[0]?.lowBudget).toBe(true);
+    expect(expiringMandates[0]?.rateUsedInWindow).toBe(0);
+  });
 });

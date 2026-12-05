@@ -1,4 +1,8 @@
-import { GatewayError, SHA256_HEX_REGEX } from '@wa-mcp-gateway/core-contracts';
+import {
+  GatewayError,
+  SHA256_HEX_REGEX,
+  TokenIntrospectResponseSchema,
+} from '@wa-mcp-gateway/core-contracts';
 import { describe, expect, it } from 'vitest';
 import {
   CAPABILITY_TOKEN_ENTROPY_BITS,
@@ -6,6 +10,11 @@ import {
   STEP_UP_GATED_OPS,
   STEP_UP_MAX_ATTEMPTS,
   StepUpEngine,
+  assertAliasReadable,
+  assertAliasesReadable,
+  assertOutboxItemAccessible,
+  canAccessOutboxItem,
+  canProjectParticipantAlias,
   computeStepUpOpHash,
   derivePassphraseKey,
   encodeBase32,
@@ -15,6 +24,9 @@ import {
   hashCapabilityToken,
   introspectCapabilityToken,
   isStepUpGatedOp,
+  resolveAuthorizedReadAliases,
+  resolveTokenPrincipalId,
+  validateTokenAliasGrants,
   verifyCapabilityToken,
   verifyCapabilityTokenHash,
   verifyOobStepUpCode,
@@ -81,7 +93,11 @@ describe('Capability Tokens (256-bit + SHA-256 + Constant-Time Verification)', (
       scopes: ['read', 'send:text'],
       tainted: true,
       expiresAt: '2026-06-02T12:00:00.000Z',
+      readAliasIds: null,
+      identityAliasIds: null,
+      principalId: 'tok_1',
     });
+    expect(TokenIntrospectResponseSchema.parse(introspected)).toEqual(introspected);
 
     expectGatewayError(
       () => verifyCapabilityToken('wrong-token', record, now),
@@ -109,6 +125,210 @@ describe('Capability Tokens (256-bit + SHA-256 + Constant-Time Verification)', (
         ),
       'ERR_UNAUTHORIZED',
     );
+  });
+
+  it('exposes readAliasIds, identityAliasIds, and principalId on introspection and rejects empty arrays fail-closed', () => {
+    const issued = generateCapabilityToken();
+    const now = '2026-06-01T12:00:00.000Z';
+    const scopedRecord: PolicyTokenRecord = {
+      id: 'tok_rotated_2',
+      principalId: 'tok_orig_1',
+      tokenHash: issued.tokenHash,
+      scopes: ['read'],
+      accountIds: ['acc_1'],
+      tainted: true,
+      expiresAt: '2026-06-02T12:00:00.000Z',
+      revokedAt: null,
+      readAliasIds: ['als_group', 'als_group'],
+      identityAliasIds: ['als_flor'],
+    };
+
+    const introspected = introspectCapabilityToken(issued.plaintextToken, scopedRecord, now);
+    expect(introspected).toEqual({
+      active: true,
+      tokenId: 'tok_rotated_2',
+      accountIds: ['acc_1'],
+      scopes: ['read'],
+      tainted: true,
+      expiresAt: '2026-06-02T12:00:00.000Z',
+      readAliasIds: ['als_group'],
+      identityAliasIds: ['als_flor'],
+      principalId: 'tok_orig_1',
+    });
+    expect(TokenIntrospectResponseSchema.parse(introspected)).toEqual(introspected);
+    expect(resolveTokenPrincipalId(scopedRecord)).toBe('tok_orig_1');
+    expect(resolveTokenPrincipalId(introspected)).toBe('tok_orig_1');
+    expect(resolveTokenPrincipalId({ id: 'tok_standalone', principalId: null })).toBe(
+      'tok_standalone',
+    );
+
+    // Empty readAliasIds or identityAliasIds arrays MUST fail closed with ERR_VALIDATION
+    expectGatewayError(() => validateTokenAliasGrants([], null), 'ERR_VALIDATION');
+    expectGatewayError(() => validateTokenAliasGrants(null, []), 'ERR_VALIDATION');
+    expectGatewayError(() => validateTokenAliasGrants([''], null), 'ERR_VALIDATION');
+    expectGatewayError(() => validateTokenAliasGrants(null, ['   ']), 'ERR_VALIDATION');
+    expectGatewayError(
+      () =>
+        introspectCapabilityToken(
+          issued.plaintextToken,
+          { ...scopedRecord, readAliasIds: [] },
+          now,
+        ),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        introspectCapabilityToken(
+          issued.plaintextToken,
+          { ...scopedRecord, identityAliasIds: [] },
+          now,
+        ),
+      'ERR_VALIDATION',
+    );
+
+    expect(validateTokenAliasGrants(undefined, undefined)).toEqual({
+      readAliasIds: null,
+      identityAliasIds: null,
+    });
+    expect(validateTokenAliasGrants(['als_a', 'als_b', 'als_a'], ['als_u1'])).toEqual({
+      readAliasIds: ['als_a', 'als_b'],
+      identityAliasIds: ['als_u1'],
+    });
+  });
+
+  it('enforces H8 multi-account fail-closed zero-read and oracle-free ERR_FORBIDDEN alias checks', () => {
+    const multiAcctScoped = {
+      accountIds: ['acct_a', 'acct_b'],
+      readAliasIds: ['als_a1'] as readonly string[],
+    };
+    const legacyUnscoped = {
+      accountIds: ['acct_a'],
+      readAliasIds: null,
+    };
+
+    // Account A has overlap -> restricted to intersection
+    expect(
+      resolveAuthorizedReadAliases(multiAcctScoped, 'acct_a', ['als_a1', 'als_a2']),
+    ).toEqual(['als_a1']);
+
+    // Account B has NO listed alias -> empty array (zero read access), NEVER null/account-wide!
+    expect(
+      resolveAuthorizedReadAliases(multiAcctScoped, 'acct_b', ['als_b1', 'als_b2']),
+    ).toEqual([]);
+
+    // Legacy unscoped token gets null on authorized account, [] on unauthorized account
+    expect(resolveAuthorizedReadAliases(legacyUnscoped, 'acct_a', ['als_a1'])).toBeNull();
+    expect(resolveAuthorizedReadAliases(legacyUnscoped, 'acct_b', ['als_b1'])).toEqual([]);
+
+    // assertAliasReadable / assertAliasesReadable: identical ERR_FORBIDDEN for unauthorized vs nonexistent
+    expect(() => {
+      assertAliasReadable(multiAcctScoped, 'als_a1');
+      assertAliasesReadable(multiAcctScoped, ['als_a1']);
+      assertAliasReadable(legacyUnscoped, 'als_anything');
+    }).not.toThrow();
+
+    const unauthErr = expectGatewayError(() => {
+      assertAliasReadable(multiAcctScoped, 'als_b1');
+    }, 'ERR_FORBIDDEN');
+    const nonexistentErr = expectGatewayError(() => {
+      assertAliasReadable(multiAcctScoped, 'als_does_not_exist');
+    }, 'ERR_FORBIDDEN');
+    const multiErr = expectGatewayError(() => {
+      assertAliasesReadable(multiAcctScoped, ['als_a1', 'als_does_not_exist']);
+    }, 'ERR_FORBIDDEN');
+
+    expect(unauthErr.toEnvelope()).toEqual(nonexistentErr.toEnvelope());
+    expect(unauthErr.toEnvelope()).toEqual(multiErr.toEnvelope());
+    expect(unauthErr.details).toBeUndefined();
+    expect(unauthErr.httpStatus).toBe(403);
+    expect(unauthErr.retryable).toBe(false);
+  });
+
+  it('enforces H5 identityAliasIds participant projection separate from readAliasIds DM scope', () => {
+    const groupExpenseToken = {
+      readAliasIds: ['als_group'] as readonly string[],
+      identityAliasIds: ['als_flor'] as readonly string[],
+    };
+
+    // Group participant identity visible for als_flor, hidden for unlisted participants & even als_group
+    expect(canProjectParticipantAlias(groupExpenseToken, 'als_flor')).toBe(true);
+    expect(canProjectParticipantAlias(groupExpenseToken, 'als_bob')).toBe(false);
+    expect(canProjectParticipantAlias(groupExpenseToken, 'als_group')).toBe(false);
+    expect(canProjectParticipantAlias(groupExpenseToken, null)).toBe(false);
+    expect(canProjectParticipantAlias(groupExpenseToken, undefined)).toBe(false);
+
+    // Reading als_flor DMs still fails closed with ERR_FORBIDDEN
+    expectGatewayError(() => {
+      assertAliasReadable(groupExpenseToken, 'als_flor');
+    }, 'ERR_FORBIDDEN');
+
+    // When identityAliasIds is null, fall back to readAliasIds
+    const readOnlyScoped = {
+      readAliasIds: ['als_group', 'als_flor'] as readonly string[],
+      identityAliasIds: null,
+    };
+    expect(canProjectParticipantAlias(readOnlyScoped, 'als_flor')).toBe(true);
+    expect(canProjectParticipantAlias(readOnlyScoped, 'als_bob')).toBe(false);
+
+    // Explicit identityAliasIds on legacy readAliasIds: null still restricts participant projection
+    const legacyWithIdentity = {
+      readAliasIds: null,
+      identityAliasIds: ['als_flor'] as readonly string[],
+    };
+    expect(canProjectParticipantAlias(legacyWithIdentity, 'als_flor')).toBe(true);
+    expect(canProjectParticipantAlias(legacyWithIdentity, 'als_bob')).toBe(false);
+
+    // Fully legacy unscoped allows any non-empty participantAliasId
+    const legacyUnscoped = { readAliasIds: null, identityAliasIds: null };
+    expect(canProjectParticipantAlias(legacyUnscoped, 'als_anyone')).toBe(true);
+    expect(canProjectParticipantAlias(legacyUnscoped, '')).toBe(false);
+  });
+
+  it('enforces H4 outbox access by caller principal OR readAliasIds with oracle-free ERR_FORBIDDEN', () => {
+    const scopedRotatedToken = {
+      id: 'tok_a_v2',
+      principalId: 'prin_a',
+      readAliasIds: ['als_a'] as readonly string[],
+    };
+    const legacyToken = {
+      id: 'tok_legacy',
+      principalId: null,
+      readAliasIds: null,
+    };
+
+    // Own principal can inspect outbox item even on an alias outside readAliasIds
+    expect(canAccessOutboxItem(scopedRotatedToken, 'prin_a', 'als_write_only')).toBe(true);
+    expect(() => {
+      assertOutboxItemAccessible(scopedRotatedToken, {
+        ownerPrincipalId: 'prin_a',
+        aliasId: 'als_write_only',
+      });
+    }).not.toThrow();
+
+    // Another principal's outbox item on a readable alias is permitted
+    expect(canAccessOutboxItem(scopedRotatedToken, 'prin_b', 'als_a')).toBe(true);
+
+    // Another principal's outbox item on an unauthorized alias is forbidden
+    expect(canAccessOutboxItem(scopedRotatedToken, 'prin_b', 'als_b')).toBe(false);
+
+    // Oracle-free: unauthorized outbox item and nonexistent outbox item return identical ERR_FORBIDDEN
+    const unauthOutboxErr = expectGatewayError(() => {
+      assertOutboxItemAccessible(scopedRotatedToken, {
+        ownerPrincipalId: 'prin_b',
+        aliasId: 'als_b',
+      });
+    }, 'ERR_FORBIDDEN');
+    const missingOutboxErr = expectGatewayError(() => {
+      assertOutboxItemAccessible(scopedRotatedToken, null);
+    }, 'ERR_FORBIDDEN');
+    expect(unauthOutboxErr.toEnvelope()).toEqual(missingOutboxErr.toEnvelope());
+    expect(unauthOutboxErr.details).toBeUndefined();
+
+    // Legacy unscoped token can inspect any outbox item on authorized account, and gets ERR_NOT_FOUND if missing
+    expect(canAccessOutboxItem(legacyToken, 'prin_b', 'als_b')).toBe(true);
+    expectGatewayError(() => {
+      assertOutboxItemAccessible(legacyToken, null);
+    }, 'ERR_NOT_FOUND');
   });
 });
 

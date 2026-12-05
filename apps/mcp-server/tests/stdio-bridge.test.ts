@@ -7,9 +7,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
   ErrorEnvelopeSchema,
+  GATEWAY_V1_1_CAPABILITIES,
   MAX_AGENT_MEDIA_BYTES,
   MAX_MCP_RAW_BODY_BYTES,
   MCP_TOOL_NAMES,
+  sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -84,7 +86,26 @@ describe('apps/mcp-server — thin stdio bridge', () => {
       scopes: ['read'],
       tainted: false,
       expiresAt: null,
+      readAliasIds: ['alias-a1'],
+      identityAliasIds: ['alias-a1'],
     });
+    delete fakeBroker.cursorExpiredOverride.list;
+    delete fakeBroker.cursorExpiredOverride.wait;
+    fakeBroker.messages.set('acct-a', [
+      {
+        messageId: 'msg-a1',
+        accountId: 'acct-a',
+        aliasId: 'alias-a1',
+        direction: 'inbound',
+        origin: 'device',
+        participantAliasId: 'alias-a1',
+        quotedMessageId: '3EB0123456',
+        timestamp: '2026-12-03T10:00:00Z',
+        cursor: 'cur-a1',
+        untrusted: true,
+        fields: sanitizeUntrustedInboundFields({ text: 'Hello from Alice', pushName: 'Alice' }),
+      },
+    ]);
   });
 
   describe('loopback URL and token configuration validation', () => {
@@ -279,6 +300,37 @@ describe('apps/mcp-server — thin stdio bridge', () => {
         expect((accountsRes.structuredContent as { accounts: { id: string }[] }).accounts[0]?.id).toBe(
           'acct-a',
         );
+        expect(accountsRes.structuredContent).toMatchObject({
+          gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+          readAliasIds: null,
+          identityAliasIds: null,
+        });
+
+        // V1.1 fields preserved and aliasId+aliasIds conflict rejected over stdio
+        const listRes = await fullClient.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', aliasIds: ['alias-a1'] },
+        });
+        expect(listRes.isError).not.toBe(true);
+        expect(listRes.structuredContent).toMatchObject({
+          cursorExpired: false,
+          messages: [
+            {
+              messageId: 'msg-a1',
+              origin: 'device',
+              participantAliasId: 'alias-a1',
+              quotedMessageId: '3EB0123456',
+            },
+          ],
+        });
+
+        const conflictRes = await fullClient.callTool({
+          name: 'wa_messages_wait',
+          arguments: { accountId: 'acct-a', aliasId: 'alias-a1', aliasIds: ['alias-a1'] },
+        });
+        expect(conflictRes.isError).toBe(true);
+        const conflictText = (conflictRes.content as { type: string; text?: string }[])[0]?.text ?? '';
+        expect(ErrorEnvelopeSchema.parse(JSON.parse(conflictText)).code).toBe('ERR_VALIDATION');
 
         // Full 4 MiB decoded PDF succeeds over stdio -> loopback Streamable HTTP!
         const pdf4MiB = makePdfBuffer(MAX_AGENT_MEDIA_BYTES);
@@ -356,6 +408,15 @@ describe('apps/mcp-server — thin stdio bridge', () => {
         expect(deniedRes.isError).toBe(true);
         const deniedText = (deniedRes.content as { type: string; text?: string }[])[0]?.text ?? '';
         expect(ErrorEnvelopeSchema.parse(JSON.parse(deniedText)).code).toBe('ERR_POLICY_DENIED');
+
+        // Alias-scoped token surfaces ERR_FORBIDDEN cleanly over stdio.
+        const forbiddenRes = await roClient.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', aliasId: 'alias-unauthorized' },
+        });
+        expect(forbiddenRes.isError).toBe(true);
+        const forbiddenText = (forbiddenRes.content as { type: string; text?: string }[])[0]?.text ?? '';
+        expect(ErrorEnvelopeSchema.parse(JSON.parse(forbiddenText)).code).toBe('ERR_FORBIDDEN');
       } finally {
         await roClient.close();
       }

@@ -51,8 +51,8 @@ describe('DurableSqliteDatabase pragmas, warning filter, mount guard, and backup
       expect(pragmas.foreignKeys).toBe(1);
 
       const migrations = store.database.getAppliedMigrations();
-      expect(migrations.length).toBeGreaterThanOrEqual(1);
-      expect(migrations[0]?.version).toBe(1);
+      expect(migrations.map((m) => m.version)).toEqual([1, 2]);
+      expect(migrations[1]?.name).toBe('v2_agent_mesh_readiness');
     } finally {
       store.close();
     }
@@ -60,7 +60,7 @@ describe('DurableSqliteDatabase pragmas, warning filter, mount guard, and backup
     // Reopening applies migrations idempotently without error.
     const reopened = openDurableStore({ dbPath, blobsDir });
     try {
-      expect(reopened.database.getAppliedMigrations()).toHaveLength(1);
+      expect(reopened.database.getAppliedMigrations()).toHaveLength(2);
     } finally {
       reopened.close();
     }

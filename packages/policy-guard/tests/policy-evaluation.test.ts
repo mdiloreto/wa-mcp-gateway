@@ -1,6 +1,10 @@
 import {
   GatewayError,
+  MAX_MANDATE_RATE_COUNT,
+  MAX_MANDATE_RATE_PERIOD_SECONDS,
+  MAX_MANDATE_TTL_DAYS,
   MCP_TOOL_NAMES,
+  MIN_MANDATE_RATE_PERIOD_SECONDS,
   TOKEN_SCOPE_TOOL_MAP,
   type Mandate,
   type McpToolName,
@@ -9,7 +13,11 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   assertAccountInTokenScope,
+  assertAltJidsAllowedForAliasType,
+  assertMandateWithinRateLimit,
+  assertNoUnknownSelfLidAltJids,
   assertNotSelfChat,
+  assertNotSelfChatJids,
   assertTokenScopeForTool,
   authorizeAgentToolCall,
   computeInitialTokenTaint,
@@ -17,12 +25,16 @@ import {
   evaluateMediaStagePolicy,
   evaluateSendPolicy,
   hashCapabilityToken,
+  isAnySelfChatTarget,
+  isMandateRateLimited,
   isSelfChatEvent,
   isSelfChatTarget,
   isTokenEffectivelyTainted,
   reevaluateOutboxAuthorization,
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
+  validateAndNormalizeAliasJids,
+  validateMandateCreateOrRenewInput,
   type PolicyAccountRecord,
   type PolicyAliasRecord,
   type PolicyTokenRecord,
@@ -799,5 +811,615 @@ describe('Policy Guard: Absolute PN + LID + Device-Suffix Self-Chat Denial', () 
         selfIds,
       ),
     ).toBe(false);
+  });
+});
+
+describe('Policy Guard V1.1: altJids, Array Self-Chat Denial, M3 Unknown-Self-LID Guard & Scoped Media Download', () => {
+  const selfIds = {
+    pnJid: '15550001111:0@s.whatsapp.net',
+    lidJid: '998877665544:2@lid',
+  };
+
+  it('rejects self-chat across candidate JID arrays and remoteJidAlt without falsely dropping group participant fromMe events', () => {
+    expect(
+      isAnySelfChatTarget(['15552223333@s.whatsapp.net', '998877665544:9@lid'], selfIds),
+    ).toBe(true);
+    expect(
+      isAnySelfChatTarget(['15552223333@s.whatsapp.net', '112233445566@lid', null], selfIds),
+    ).toBe(false);
+
+    expectGatewayError(() => {
+      assertNotSelfChatJids(['15552223333@s.whatsapp.net', '15550001111:4@s.whatsapp.net'], selfIds);
+    }, 'ERR_FORBIDDEN_SELF_CHAT');
+    expectGatewayError(() => {
+      assertNotSelfChatJids(['15552223333@s.whatsapp.net', '998877665544:4@LID'], selfIds);
+    }, 'ERR_FORBIDDEN_SELF_CHAT');
+    expectGatewayError(() => {
+      assertNotSelfChatJids(['15552223333@s.whatsapp.net', 'not-a-valid-jid'], selfIds);
+    }, 'ERR_VALIDATION');
+
+    // remoteJidAlt triggers pre-storage self-chat drop even if remoteJid is non-self
+    expect(
+      isSelfChatEvent(
+        {
+          remoteJid: '112233445566@lid',
+          remoteJidAlt: '15550001111:7@s.whatsapp.net',
+          fromMe: false,
+        },
+        selfIds,
+      ),
+    ).toBe(true);
+    expect(
+      isSelfChatEvent(
+        {
+          remoteJid: '15552223333@s.whatsapp.net',
+          remoteJidAlt: '998877665544:5@lid',
+          fromMe: true,
+        },
+        selfIds,
+      ),
+    ).toBe(true);
+
+    // Group chat with self in participantAltJid is NOT self-chat
+    expect(
+      isSelfChatEvent(
+        {
+          remoteJid: '120363000111222333@g.us',
+          participantJid: '15550001111:12@s.whatsapp.net',
+          participantAltJid: '998877665544:2@lid',
+          fromMe: true,
+        },
+        selfIds,
+      ),
+    ).toBe(false);
+  });
+
+  it('enforces DM-only altJids and M3 unknown-self-LID guard (ERR_ACCOUNT_NOT_LINKED) fail-closed', () => {
+    // Group alias with non-empty altJids rejected with ERR_VALIDATION
+    expectGatewayError(() => {
+      assertAltJidsAllowedForAliasType('group', ['15552223333@s.whatsapp.net']);
+    }, 'ERR_VALIDATION');
+    expectGatewayError(
+      () =>
+        validateAndNormalizeAliasJids({
+          type: 'group',
+          jid: '120363000111222333@g.us',
+          altJids: ['15552223333@s.whatsapp.net'],
+          selfIdentities: selfIds,
+        }),
+      'ERR_VALIDATION',
+    );
+    // Group alias with empty/omitted altJids is allowed
+    expect(
+      validateAndNormalizeAliasJids({
+        type: 'group',
+        jid: '120363000111222333@g.us',
+        altJids: [],
+        selfIdentities: selfIds,
+      }),
+    ).toEqual({
+      jid: '120363000111222333@g.us',
+      altJids: [],
+      allJids: ['120363000111222333@g.us'],
+    });
+
+    // M3 unknown-self-LID guard: adding an @lid altJid while account.lidJid is null throws ERR_ACCOUNT_NOT_LINKED
+    const unlinkedLidSelf = { pnJid: '15550001111@s.whatsapp.net', lidJid: null };
+    expectGatewayError(() => {
+      assertNoUnknownSelfLidAltJids(['112233445566:4@lid'], unlinkedLidSelf);
+    }, 'ERR_ACCOUNT_NOT_LINKED');
+    expectGatewayError(
+      () =>
+        validateAndNormalizeAliasJids({
+          type: 'dm',
+          jid: '15552223333@s.whatsapp.net',
+          altJids: ['112233445566@lid'],
+          selfIdentities: unlinkedLidSelf,
+        }),
+      'ERR_ACCOUNT_NOT_LINKED',
+    );
+
+    // Non-self PN altJid is allowed even if lidJid is null
+    expect(
+      validateAndNormalizeAliasJids({
+        type: 'dm',
+        jid: '15552223333:2@s.whatsapp.net',
+        altJids: ['15554445555:8@s.whatsapp.net'],
+        selfIdentities: unlinkedLidSelf,
+      }),
+    ).toEqual({
+      jid: '15552223333@s.whatsapp.net',
+      altJids: ['15554445555@s.whatsapp.net'],
+      allJids: ['15552223333@s.whatsapp.net', '15554445555@s.whatsapp.net'],
+    });
+
+    // Once self-LID is known: self-LID in altJids throws ERR_FORBIDDEN_SELF_CHAT; non-self LID normalizes & deduplicates
+    expectGatewayError(
+      () =>
+        validateAndNormalizeAliasJids({
+          type: 'dm',
+          jid: '15552223333@s.whatsapp.net',
+          altJids: ['998877665544:4@lid'],
+          selfIdentities: selfIds,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+    expect(
+      validateAndNormalizeAliasJids({
+        type: 'dm',
+        jid: '15552223333:1@s.whatsapp.net',
+        altJids: ['112233445566:3@lid', '15552223333:9@s.whatsapp.net', '112233445566:7@lid'],
+        selfIdentities: selfIds,
+      }),
+    ).toEqual({
+      jid: '15552223333@s.whatsapp.net',
+      altJids: ['112233445566@lid'],
+      allJids: ['15552223333@s.whatsapp.net', '112233445566@lid'],
+    });
+  });
+
+  it('blocks self-chat in alias.altJids during send, media download, and outbox re-evaluation, and enforces oracle-free ERR_FORBIDDEN on scoped media download', () => {
+    const account = makeAccount(selfIds);
+    const aliasWithSelfAlt = makeAlias({ altJids: ['998877665544:6@lid'] });
+    const token = makeToken({ scopes: ['send:text', 'media:download'] });
+    const mandate = makeMandate();
+
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias: aliasWithSelfAlt,
+          action: 'send:text',
+          mandates: [mandate],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias: aliasWithSelfAlt,
+          mandates: [mandate],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias: makeAlias(),
+          remoteJid: '15552223333@s.whatsapp.net',
+          remoteJidAlt: '998877665544:3@lid',
+          mandates: [mandate],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+
+    const reevalSelfAlt = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox: {
+        id: 'obx_alt',
+        accountId: account.id,
+        aliasId: aliasWithSelfAlt.id,
+        tokenId: token.id,
+        mandateId: mandate.id,
+        action: 'send:text',
+        budgetDebited: true,
+      },
+      token,
+      account,
+      alias: aliasWithSelfAlt,
+      mandate,
+      now: NOW,
+    });
+    expect(reevalSelfAlt).toMatchObject({
+      allowed: false,
+      claimAction: 'cancel',
+      retryable: false,
+      cancelReason: 'policy_reeval',
+      errorCode: 'ERR_FORBIDDEN_SELF_CHAT',
+    });
+
+    // Scoped token media download: unauthorized alias vs missing alias return identical ERR_FORBIDDEN
+    const scopedDlToken = makeToken({
+      scopes: ['media:download'],
+      readAliasIds: ['al_allowed'],
+    });
+    const unauthErr = expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: scopedDlToken,
+          accountId: account.id,
+          account,
+          alias: makeAlias({ id: 'al_other' }),
+          mandates: [mandate],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN',
+    );
+    const missingErr = expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: scopedDlToken,
+          accountId: account.id,
+          account,
+          alias: null,
+          mandates: [mandate],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN',
+    );
+    expect(unauthErr.toEnvelope()).toEqual(missingErr.toEnvelope());
+    expect(unauthErr.details).toBeUndefined();
+  });
+});
+
+describe('Policy Guard V1.1: Create/Renew 90-Day Mandate Cap, Bounded rateLimit & Rolling-Rate Enforcement', () => {
+  const nowMs = Date.parse(NOW);
+  const isoOffsetMs = (deltaMs: number): string => new Date(nowMs + deltaMs).toISOString();
+
+  it('validates create/renew 90-day expiry cap, bounded rateLimit, unpaired fields, and clearRateLimit', () => {
+    const exact90d = isoOffsetMs(MAX_MANDATE_TTL_DAYS * 86_400_000);
+    const over90dBy1ms = isoOffsetMs(MAX_MANDATE_TTL_DAYS * 86_400_000 + 1);
+    const days91 = isoOffsetMs(91 * 86_400_000);
+
+    // Exact 90 days + boundary rateLimit passes
+    expect(
+      validateMandateCreateOrRenewInput({
+        expiresAt: exact90d,
+        rateLimit: { count: 1, periodSeconds: MIN_MANDATE_RATE_PERIOD_SECONDS },
+        now: NOW,
+      }),
+    ).toEqual({
+      expiresAt: exact90d,
+      rateLimit: { count: 1, periodSeconds: 60 },
+    });
+
+    expect(
+      validateMandateCreateOrRenewInput({
+        expiresAt: exact90d,
+        rateLimit: {
+          count: MAX_MANDATE_RATE_COUNT,
+          periodSeconds: MAX_MANDATE_RATE_PERIOD_SECONDS,
+        },
+        now: NOW,
+      }),
+    ).toEqual({
+      expiresAt: exact90d,
+      rateLimit: { count: 10_000, periodSeconds: 7_776_000 },
+    });
+
+    // Omitted rateLimit preserves undefined (renew preserves previous); clearRateLimit yields null
+    expect(validateMandateCreateOrRenewInput({ expiresAt: FUTURE, now: NOW })).toEqual({
+      expiresAt: FUTURE,
+      rateLimit: undefined,
+    });
+    expect(
+      validateMandateCreateOrRenewInput({
+        expiresAt: FUTURE,
+        clearRateLimit: true,
+        now: NOW,
+      }),
+    ).toEqual({
+      expiresAt: FUTURE,
+      rateLimit: null,
+    });
+
+    // Expiry <= now or > 90 days rejected with ERR_VALIDATION
+    expectGatewayError(
+      () => validateMandateCreateOrRenewInput({ expiresAt: NOW, now: NOW }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () => validateMandateCreateOrRenewInput({ expiresAt: PAST, now: NOW }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () => validateMandateCreateOrRenewInput({ expiresAt: over90dBy1ms, now: NOW }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () => validateMandateCreateOrRenewInput({ expiresAt: days91, now: NOW }),
+      'ERR_VALIDATION',
+    );
+
+    // Invalid or unpaired rateLimit or conflicting clearRateLimit rejected with ERR_VALIDATION
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 0, periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 10_001, periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 5, periodSeconds: 30 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 5, periodSeconds: 8_000_000 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 5 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        validateMandateCreateOrRenewInput({
+          expiresAt: FUTURE,
+          rateLimit: { count: 5, periodSeconds: 3600 },
+          clearRateLimit: true,
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+  });
+
+  it('grandfathers existing V1 mandates with expiry > 90 days during send evaluation and re-evaluation while rejecting > 90 days on create/renew', () => {
+    const grandfatheredExpiry = isoOffsetMs(365 * 86_400_000);
+    const grandfatheredMandate = makeMandate({ expiresAt: grandfatheredExpiry });
+    const account = makeAccount();
+    const alias = makeAlias();
+    const token = makeToken();
+
+    // Create/renew fails > 90d
+    expectGatewayError(
+      () => validateMandateCreateOrRenewInput({ expiresAt: grandfatheredExpiry, now: NOW }),
+      'ERR_VALIDATION',
+    );
+
+    // Send evaluation passes grandfathered V1 mandate
+    const sendDecision = evaluateSendPolicy({
+      token,
+      accountId: account.id,
+      account,
+      alias,
+      action: 'send:text',
+      mandates: [grandfatheredMandate],
+      now: NOW,
+    });
+    expect(sendDecision.allowed).toBe(true);
+    expect(sendDecision.mandateId).toBe(grandfatheredMandate.id);
+
+    // Claim re-evaluation passes grandfathered V1 mandate
+    const reeval = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox: {
+        id: 'obx_gf',
+        accountId: account.id,
+        aliasId: alias.id,
+        tokenId: token.id,
+        mandateId: grandfatheredMandate.id,
+        action: 'send:text',
+        budgetDebited: true,
+      },
+      token,
+      account,
+      alias,
+      mandate: grandfatheredMandate,
+      now: NOW,
+    });
+    expect(reeval).toEqual({ allowed: true });
+  });
+
+  it('rejects sends exceeding rolling rate limit with retryable ERR_RATE_LIMITED while budget remains', () => {
+    const account = makeAccount();
+    const alias = makeAlias();
+    const token = makeToken();
+    const rateLimitedMandate = makeMandate({
+      budgetTotal: 100,
+      budgetRemaining: 50,
+      rateLimit: { count: 3, periodSeconds: 3600 },
+    });
+
+    expect(isMandateRateLimited(rateLimitedMandate, 2)).toBe(false);
+    expect(isMandateRateLimited(rateLimitedMandate, 3)).toBe(true);
+    expect(isMandateRateLimited(makeMandate({ rateLimit: null }), 999)).toBe(false);
+
+    // Below rolling cap -> allowed
+    const allowed = evaluateSendPolicy({
+      token,
+      accountId: account.id,
+      account,
+      alias,
+      action: 'send:text',
+      mandates: [rateLimitedMandate],
+      mandateRateUsedInWindow: 2,
+      now: NOW,
+    });
+    expect(allowed.allowed).toBe(true);
+
+    // At rolling cap (3 of 3) with budgetRemaining: 50 -> ERR_RATE_LIMITED (retryable: true, HTTP 429)
+    const rateErr = expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias,
+          action: 'send:text',
+          mandates: [rateLimitedMandate],
+          mandateRateUsedInWindow: 3,
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+    expect(rateErr.retryable).toBe(true);
+    expect(rateErr.httpStatus).toBe(429);
+
+    // Also works via lazy lookup callback `getMandateRateUsedInWindow`
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias,
+          action: 'send:text',
+          mandates: [rateLimitedMandate],
+          getMandateRateUsedInWindow: (m) => (m.id === rateLimitedMandate.id ? 4 : 0),
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+
+    // Direct helper check
+    expectGatewayError(() => {
+      assertMandateWithinRateLimit(rateLimitedMandate, 3);
+    }, 'ERR_RATE_LIMITED');
+
+    // Exhausted budget takes precedence over rolling rate limit (non-retryable)
+    const exhaustedErr = expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias,
+          action: 'send:text',
+          mandates: [makeMandate({ budgetRemaining: 0, rateLimit: { count: 3, periodSeconds: 3600 } })],
+          mandateRateUsedInWindow: 3,
+          now: NOW,
+        }),
+      'ERR_MANDATE_BUDGET_EXCEEDED',
+    );
+    expect(exhaustedErr.retryable).toBe(false);
+  });
+
+  it('distinguishes claim-time retryable rate-limit skip from approve-time allow and non-retryable policy_reeval cancellation', () => {
+    const account = makeAccount();
+    const alias = makeAlias();
+    const token = makeToken();
+    const rateLimitedMandate = makeMandate({
+      budgetTotal: 100,
+      budgetRemaining: 50,
+      rateLimit: { count: 3, periodSeconds: 3600 },
+    });
+    const outbox = {
+      id: 'obx_rate',
+      accountId: account.id,
+      aliasId: alias.id,
+      tokenId: token.id,
+      mandateId: rateLimitedMandate.id,
+      action: 'send:text' as const,
+      budgetDebited: true,
+    };
+
+    // At claim time, rolling rate exhaustion skips the row WITHOUT cancelling (no policy_reeval)
+    const claimSkipped = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox,
+      token,
+      account,
+      alias,
+      mandate: rateLimitedMandate,
+      mandateRateUsedInWindow: 3,
+      now: NOW,
+    });
+    expect(claimSkipped).toEqual({
+      allowed: false,
+      claimAction: 'skip',
+      retryable: true,
+      errorCode: 'ERR_RATE_LIMITED',
+      reason: 'Mandate rolling rate limit reached; deferring claim without cancelling',
+    });
+    expect('cancelReason' in claimSkipped).toBe(false);
+
+    // At approve time, approval moves pending_approval -> queued so claim can pace it later
+    const approveAllowed = reevaluateOutboxAuthorization({
+      phase: 'approve',
+      outbox,
+      token,
+      account,
+      alias,
+      mandate: rateLimitedMandate,
+      mandateRateUsedInWindow: 3,
+      now: NOW,
+    });
+    expect(approveAllowed).toEqual({ allowed: true });
+
+    // Non-retryable failures (revoked mandate, expired mandate, revoked token, read-only policy)
+    // ALWAYS take precedence over rate-limit skip and cancel with policy_reeval
+    const claimRevokedAndRateLimited = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox,
+      token,
+      account,
+      alias,
+      mandate: { ...rateLimitedMandate, revokedAt: PAST },
+      mandateRateUsedInWindow: 5,
+      now: NOW,
+    });
+    expect(claimRevokedAndRateLimited).toMatchObject({
+      allowed: false,
+      claimAction: 'cancel',
+      retryable: false,
+      cancelReason: 'policy_reeval',
+      errorCode: 'ERR_MANDATE_REVOKED',
+    });
+
+    const claimExpiredAndRateLimited = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox,
+      token,
+      account,
+      alias,
+      mandate: { ...rateLimitedMandate, expiresAt: PAST },
+      mandateRateUsedInWindow: 5,
+      now: NOW,
+    });
+    expect(claimExpiredAndRateLimited).toMatchObject({
+      allowed: false,
+      claimAction: 'cancel',
+      retryable: false,
+      cancelReason: 'policy_reeval',
+      errorCode: 'ERR_MANDATE_EXPIRED',
+    });
   });
 });

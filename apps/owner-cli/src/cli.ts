@@ -4,10 +4,16 @@ import path from 'node:path';
 import {
   ALLOWED_MEDIA_MIME_TYPES,
   GatewayError,
+  MAX_MANDATE_RATE_COUNT,
+  MAX_MANDATE_RATE_PERIOD_SECONDS,
   MAX_OWNER_MEDIA_BYTES,
+  MIN_MANDATE_RATE_PERIOD_SECONDS,
+  MandateRateLimitSchema,
   isGatewayError,
   normalizeE164Digits,
   normalizeJid,
+  type Mandate,
+  type MandateRateLimit,
 } from '@wa-mcp-gateway/core-contracts';
 import qrcodeTerminal from 'qrcode-terminal';
 import { DEFAULT_OWNER_SOCKET_PATH, OwnerSocketClient } from './client.js';
@@ -53,6 +59,7 @@ const BOOLEAN_FLAGS = new Set([
   'keep-existing',
   'revoke-previous',
   'active-only',
+  'clear-rate-limit',
 ]);
 
 const OPTIONAL_VALUE_BOOL_FLAGS = new Set(['allowlisted']);
@@ -85,6 +92,7 @@ const VALUE_FLAGS = new Set([
   'alias',
   'alias-id',
   'jid',
+  'alt-jid',
   'profiles',
   'approval-default',
   'tokens',
@@ -93,7 +101,13 @@ const VALUE_FLAGS = new Set([
   'budget',
   'expires',
   'approval-mode',
+  'rate-count',
+  'rate-period-seconds',
+  'expiring-within-days',
   'scope',
+  'read-aliases',
+  'identity-aliases',
+  'replaces',
   'status',
   'limit',
   'file',
@@ -116,8 +130,26 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   'account list': new Set<string>(),
   'account link': new Set([...STEPUP_FLAGS, 'account', 'pairing-code', 'max-events', 'timeout-ms']),
   'account unlink': new Set([...STEPUP_FLAGS, 'account']),
-  'alias add': new Set([...STEPUP_FLAGS, 'account', 'alias', 'jid', 'type', 'name', 'allowlisted']),
-  'alias update': new Set([...STEPUP_FLAGS, 'id', 'alias', 'jid', 'type', 'name', 'allowlisted']),
+  'alias add': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'alias',
+    'jid',
+    'alt-jid',
+    'type',
+    'name',
+    'allowlisted',
+  ]),
+  'alias update': new Set([
+    ...STEPUP_FLAGS,
+    'id',
+    'alias',
+    'jid',
+    'alt-jid',
+    'type',
+    'name',
+    'allowlisted',
+  ]),
   'alias remove': new Set([...STEPUP_FLAGS, 'id']),
   'alias list': new Set(['account']),
   'policy set': new Set([...STEPUP_FLAGS, 'account', 'alias-id', 'profiles', 'approval-default']),
@@ -131,6 +163,8 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'budget',
     'expires',
     'approval-mode',
+    'rate-count',
+    'rate-period-seconds',
   ]),
   'mandate renew': new Set([
     ...STEPUP_FLAGS,
@@ -141,11 +175,23 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'actions',
     'budget',
     'approval-mode',
+    'rate-count',
+    'rate-period-seconds',
+    'clear-rate-limit',
     'revoke-previous',
   ]),
   'mandate revoke': new Set(['id']),
-  'mandate list': new Set(['account', 'active-only']),
-  'token issue': new Set([...STEPUP_FLAGS, 'name', 'account', 'scope', 'expires']),
+  'mandate list': new Set(['account', 'active-only', 'expiring-within-days']),
+  'token issue': new Set([
+    ...STEPUP_FLAGS,
+    'name',
+    'account',
+    'scope',
+    'expires',
+    'read-aliases',
+    'identity-aliases',
+    'replaces',
+  ]),
   'token list': new Set<string>(),
   'token revoke': new Set(['id']),
   'outbox list': new Set(['account', 'status', 'limit']),
@@ -286,6 +332,109 @@ function getFlagList(parsed: ParsedArgs, name: string): string[] {
   }
   return out;
 }
+
+function parseOptionalNonEmptyFlagList(parsed: ParsedArgs, name: string): string[] | undefined {
+  const vals = parsed.flags.get(name);
+  if (vals === undefined) {
+    return undefined;
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const v of vals) {
+    const parts = v
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.length === 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Flag --${name} must contain at least one non-empty value`,
+        { field: name },
+      );
+    }
+    for (const part of parts) {
+      if (!seen.has(part)) {
+        seen.add(part);
+        deduped.push(part);
+      }
+    }
+  }
+  if (deduped.length === 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Flag --${name} must contain at least one non-empty value`,
+      { field: name },
+    );
+  }
+  return deduped;
+}
+
+function normalizeAltJidsForCanonicalParams(
+  altJids: readonly string[],
+  excludePrimaryJid?: string,
+): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>(
+    excludePrimaryJid !== undefined ? [excludePrimaryJid.toLowerCase()] : [],
+  );
+  for (const raw of altJids) {
+    const normalized = normalizeJid(raw);
+    const key = normalized.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(normalized);
+    }
+  }
+  return deduped;
+}
+
+function parseMandateRateLimitFlags(
+  parsed: ParsedArgs,
+  allowClear: boolean,
+): {
+  readonly rateLimit?: MandateRateLimit;
+  readonly clearRateLimit?: true;
+} {
+  const rateCount = parseIntFlag(parsed, 'rate-count');
+  const ratePeriodSeconds = parseIntFlag(parsed, 'rate-period-seconds');
+  const clearRateLimit = allowClear && parsed.booleans.has('clear-rate-limit') ? true : undefined;
+
+  if (clearRateLimit === true && (rateCount !== undefined || ratePeriodSeconds !== undefined)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Cannot combine --clear-rate-limit with --rate-count or --rate-period-seconds',
+      { fields: ['clear-rate-limit', 'rate-count', 'rate-period-seconds'] },
+    );
+  }
+
+  if ((rateCount !== undefined) !== (ratePeriodSeconds !== undefined)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Flags --rate-count and --rate-period-seconds must be provided together',
+      { fields: ['rate-count', 'rate-period-seconds'] },
+    );
+  }
+
+  if (rateCount !== undefined && ratePeriodSeconds !== undefined) {
+    const validated = MandateRateLimitSchema.safeParse({
+      count: rateCount,
+      periodSeconds: ratePeriodSeconds,
+    });
+    if (!validated.success) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Invalid mandate rate limit: --rate-count must be 1..${MAX_MANDATE_RATE_COUNT} and --rate-period-seconds must be ${MIN_MANDATE_RATE_PERIOD_SECONDS}..${MAX_MANDATE_RATE_PERIOD_SECONDS}`,
+        { fields: ['rate-count', 'rate-period-seconds'] },
+      );
+    }
+    return { rateLimit: validated.data };
+  }
+
+  return clearRateLimit === true ? { clearRateLimit: true } : {};
+}
+
+const UNSCOPED_READ_TOKEN_WARNING =
+  'Issuing token with unscoped account-wide read access (read/media:download scope without --read-aliases). Pass --read-aliases <id1,id2> to restrict read scope.';
 
 function requireFlag(parsed: ParsedArgs, name: string): string {
   const val = getFlag(parsed, name);
@@ -444,6 +593,45 @@ function formatHumanDoctorReport(report: DoctorReport): string {
   return `${lines.join('\n')}\n`;
 }
 
+function formatHumanMandateList(data: {
+  readonly accountId: string;
+  readonly mandates: readonly Mandate[];
+}): string {
+  if (data.mandates.length === 0) {
+    return `No mandates found for account '${data.accountId}'.\n`;
+  }
+  const nowMs = Date.now();
+  const lines: string[] = [
+    `Mandates for account '${data.accountId}' (${String(data.mandates.length)}):`,
+  ];
+  for (const m of data.mandates) {
+    const status =
+      m.revokedAt !== null
+        ? 'revoked'
+        : Date.parse(m.expiresAt) <= nowMs
+          ? 'expired'
+          : 'active';
+    const rateLimitText =
+      m.rateLimit !== undefined && m.rateLimit !== null
+        ? `${String(m.rateLimit.count)}/${String(m.rateLimit.periodSeconds)}s`
+        : 'none';
+    const rateUsedText =
+      m.rateUsedInWindow !== undefined && m.rateUsedInWindow !== null
+        ? String(m.rateUsedInWindow)
+        : 'n/a';
+    const expiringSoonText = String(m.expiringSoon ?? false);
+    const lowBudgetText = String(m.lowBudget ?? false);
+    lines.push(`  ${m.id} (v${String(m.version)}, ${status}, approval=${m.approvalMode})`);
+    lines.push(
+      `    actions=${m.actions.join(',')} aliases=${m.aliasIds.join(',')} tokens=${m.tokenIds.join(',')}`,
+    );
+    lines.push(
+      `    budget=${String(m.budgetRemaining)}/${String(m.budgetTotal)} expiresAt=${m.expiresAt} rateLimit=${rateLimitText} rateUsedInWindow=${rateUsedText} expiringSoon=${expiringSoonText} lowBudget=${lowBudgetText}`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 /**
  * Executes the host `wa-owner` CLI against `/run/wa-gateway/owner.sock`.
  * Every subcommand supports `--json` structured output.
@@ -502,6 +690,21 @@ export async function runOwnerCli(
         '  audit list|export                      Inspect or export immutable audit log',
         '  backup --out <filename>                Run WAL-consistent VACUUM INTO backup',
         '  doctor                                 Verify host isolation and broker SQLite durability',
+        '',
+        'Key Subcommand Options:',
+        '  alias add|update:',
+        '    --alt-jid <jid>                      Secondary DM JID(s) (repeatable or comma-separated; DM aliases only)',
+        '  mandate create|renew:',
+        '    --rate-count <n>                     Rolling rate limit max sends (1..10000; requires --rate-period-seconds)',
+        '    --rate-period-seconds <s>            Rolling rate limit window in seconds (60..7776000; requires --rate-count)',
+        '    --clear-rate-limit                   (renew only) Clear inherited rate limit (mutually exclusive with rate flags)',
+        '  mandate list:',
+        '    --active-only                        Exclude revoked and expired mandates',
+        '    --expiring-within-days <n>           Filter active mandates expiring within N days (positive integer)',
+        '  token issue:',
+        '    --read-aliases <id1,id2>             Restrict read/media:download to specific alias IDs (repeatable/comma-separated)',
+        '    --identity-aliases <id1,id2>         Restrict group participantAliasId projection to specific alias IDs',
+        '    --replaces <tokenId>                 Rotate an existing token while preserving idempotency lineage',
       ].join('\n');
       return emitSuccess({ usage }, `${usage}\n`);
     }
@@ -746,10 +949,23 @@ export async function runOwnerCli(
         const accountId = requireFlag(parsed, 'account');
         const alias = requireFlag(parsed, 'alias');
         const jid = normalizeJid(requireFlag(parsed, 'jid'));
+        const rawAltJids = parseOptionalNonEmptyFlagList(parsed, 'alt-jid');
+        const altJids =
+          rawAltJids !== undefined ? normalizeAltJidsForCanonicalParams(rawAltJids, jid) : undefined;
         const type = requireFlag(parsed, 'type');
         const displayName = getFlag(parsed, 'name') ?? alias;
         const allowlisted = parseOptionalBoolFlag(parsed, 'allowlisted') ?? false;
-        const canonicalParams = { accountId, alias, jid, type, displayName, allowlisted };
+        const canonicalParams: Record<string, unknown> = {
+          accountId,
+          alias,
+          jid,
+          type,
+          displayName,
+          allowlisted,
+        };
+        if (altJids !== undefined) {
+          canonicalParams.altJids = altJids;
+        }
 
         const stepUpRes = await resolveStepUpCredential(
           client,
@@ -774,6 +990,9 @@ export async function runOwnerCli(
         const alias = getFlag(parsed, 'alias');
         const jidRaw = getFlag(parsed, 'jid');
         const jid = jidRaw !== undefined ? normalizeJid(jidRaw) : undefined;
+        const rawAltJids = parseOptionalNonEmptyFlagList(parsed, 'alt-jid');
+        const altJids =
+          rawAltJids !== undefined ? normalizeAltJidsForCanonicalParams(rawAltJids, jid) : undefined;
         const type = getFlag(parsed, 'type');
         const displayName = getFlag(parsed, 'name');
         const allowlisted = parseOptionalBoolFlag(parsed, 'allowlisted');
@@ -784,6 +1003,9 @@ export async function runOwnerCli(
         }
         if (jid !== undefined) {
           canonicalParams.jid = jid;
+        }
+        if (altJids !== undefined) {
+          canonicalParams.altJids = altJids;
         }
         if (type !== undefined) {
           canonicalParams.type = type;
@@ -811,6 +1033,9 @@ export async function runOwnerCli(
         }
         if (jid !== undefined) {
           body.jid = jid;
+        }
+        if (altJids !== undefined) {
+          body.altJids = altJids;
         }
         if (type !== undefined) {
           body.type = type;
@@ -915,12 +1140,13 @@ export async function runOwnerCli(
         const budgetTotal = parseIntFlag(parsed, 'budget');
         const expiresAt = requireFlag(parsed, 'expires');
         const approvalMode = getFlag(parsed, 'approval-mode') ?? 'required';
+        const { rateLimit } = parseMandateRateLimitFlags(parsed, false);
 
         if (budgetTotal === undefined) {
           throw new GatewayError('ERR_VALIDATION', 'Missing required flag --budget');
         }
 
-        const canonicalParams = {
+        const canonicalParams: Record<string, unknown> = {
           accountId,
           tokenIds,
           aliasIds,
@@ -929,6 +1155,9 @@ export async function runOwnerCli(
           expiresAt,
           approvalMode,
         };
+        if (rateLimit !== undefined) {
+          canonicalParams.rateLimit = rateLimit;
+        }
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
@@ -955,6 +1184,7 @@ export async function runOwnerCli(
         const actions = getFlagList(parsed, 'actions');
         const budgetTotal = parseIntFlag(parsed, 'budget');
         const approvalMode = getFlag(parsed, 'approval-mode');
+        const { rateLimit, clearRateLimit } = parseMandateRateLimitFlags(parsed, true);
         const revokePrevious = parsed.booleans.has('revoke-previous') ? true : undefined;
 
         const canonicalParams: Record<string, unknown> = { previousMandateId, expiresAt };
@@ -972,6 +1202,12 @@ export async function runOwnerCli(
         }
         if (approvalMode !== undefined) {
           canonicalParams.approvalMode = approvalMode;
+        }
+        if (rateLimit !== undefined) {
+          canonicalParams.rateLimit = rateLimit;
+        }
+        if (clearRateLimit !== undefined) {
+          canonicalParams.clearRateLimit = clearRateLimit;
         }
         if (revokePrevious !== undefined) {
           canonicalParams.revokePrevious = revokePrevious;
@@ -1003,6 +1239,12 @@ export async function runOwnerCli(
         if (approvalMode !== undefined) {
           body.approvalMode = approvalMode;
         }
+        if (rateLimit !== undefined) {
+          body.rateLimit = rateLimit;
+        }
+        if (clearRateLimit !== undefined) {
+          body.clearRateLimit = clearRateLimit;
+        }
         if (revokePrevious !== undefined) {
           body.revokePrevious = revokePrevious;
         }
@@ -1031,10 +1273,26 @@ export async function runOwnerCli(
         assertAllowedFlags(parsed, 'mandate list');
         const accountId = requireFlag(parsed, 'account');
         const activeOnly = parsed.booleans.has('active-only');
-        const data = await client.get(
-          `/owner/mandates?accountId=${encodeURIComponent(accountId)}&includeInactive=${activeOnly ? 'false' : 'true'}`,
-        );
-        return emitSuccess(data);
+        const expiringWithinDays = parseIntFlag(parsed, 'expiring-within-days');
+        if (expiringWithinDays !== undefined && expiringWithinDays <= 0) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Flag --expiring-within-days must be a positive integer',
+            { field: 'expiring-within-days' },
+          );
+        }
+        const qs = new URLSearchParams({
+          accountId,
+          includeInactive: activeOnly ? 'false' : 'true',
+        });
+        if (expiringWithinDays !== undefined) {
+          qs.set('expiringWithinDays', String(expiringWithinDays));
+        }
+        const data = await client.get<{
+          readonly accountId: string;
+          readonly mandates: readonly Mandate[];
+        }>(`/owner/mandates?${qs.toString()}`);
+        return emitSuccess(data, formatHumanMandateList(data));
       }
 
       throw new GatewayError('ERR_VALIDATION', `Unknown mandate subcommand '${String(action)}'`);
@@ -1050,12 +1308,29 @@ export async function runOwnerCli(
         const accountIds = getFlagList(parsed, 'account');
         const scopes = getFlagList(parsed, 'scope');
         const expiresAt = getFlag(parsed, 'expires') ?? null;
+        const readAliasIds = parseOptionalNonEmptyFlagList(parsed, 'read-aliases');
+        const identityAliasIds = parseOptionalNonEmptyFlagList(parsed, 'identity-aliases');
+        const replacesTokenId = getFlag(parsed, 'replaces')?.trim();
+        if (replacesTokenId?.length === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --replaces must be a non-empty token ID', {
+            field: 'replaces',
+          });
+        }
 
         if (scopes.length === 0) {
           throw new GatewayError('ERR_VALIDATION', 'Provide at least one scope via --scope');
         }
 
-        const canonicalParams = { name, accountIds, scopes, expiresAt };
+        const canonicalParams: Record<string, unknown> = { name, accountIds, scopes, expiresAt };
+        if (readAliasIds !== undefined) {
+          canonicalParams.readAliasIds = readAliasIds;
+        }
+        if (identityAliasIds !== undefined) {
+          canonicalParams.identityAliasIds = identityAliasIds;
+        }
+        if (replacesTokenId !== undefined) {
+          canonicalParams.replacesTokenId = replacesTokenId;
+        }
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
@@ -1066,11 +1341,19 @@ export async function runOwnerCli(
           return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
         }
 
-        const data = await client.post('/owner/tokens', {
+        const data = await client.post<Record<string, unknown>>('/owner/tokens', {
           ...canonicalParams,
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
-        return emitSuccess(data);
+
+        const hasReadScope = scopes.includes('read') || scopes.includes('media:download');
+        const warnings: string[] =
+          hasReadScope && readAliasIds === undefined ? [UNSCOPED_READ_TOKEN_WARNING] : [];
+        for (const warning of warnings) {
+          stderr(`Warning: ${warning}\n`);
+        }
+
+        return emitSuccess({ ...data, warnings });
       }
 
       if (action === 'list') {

@@ -1,4 +1,4 @@
-import { isGatewayError } from '@wa-mcp-gateway/core-contracts';
+import { isGatewayError, sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -114,6 +114,7 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
     const { store } = createTestStore();
     try {
       store.accounts.create({ id: 'acc_1', displayName: 'Work' });
+      const t0 = '2026-06-01T00:00:00.000Z';
 
       const v1 = store.mandates.create({
         accountId: 'acc_1',
@@ -121,8 +122,9 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
         aliasIds: ['als_1'],
         actions: ['send:text'],
         budgetTotal: 10,
-        expiresAt: '2027-01-01T00:00:00.000Z',
+        expiresAt: '2026-07-01T00:00:00.000Z',
         approvalMode: 'required',
+        now: t0,
       });
       expect(v1.version).toBe(1);
       expect(v1.previousMandateId).toBeNull();
@@ -131,8 +133,9 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
       const v2 = store.mandates.renew({
         previousMandateId: v1.id,
         budgetTotal: 25,
-        expiresAt: '2027-06-01T00:00:00.000Z',
+        expiresAt: '2026-08-01T00:00:00.000Z',
         approvalMode: 'auto',
+        now: t0,
       });
       expect(v2.version).toBe(2);
       expect(v2.previousMandateId).toBe(v1.id);
@@ -142,7 +145,8 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
 
       const v3 = store.mandates.renew({
         previousMandateId: v2.id,
-        expiresAt: '2028-01-01T00:00:00.000Z',
+        expiresAt: '2026-08-15T00:00:00.000Z',
+        now: t0,
       });
       expect(v3.version).toBe(3);
       expect(v3.previousMandateId).toBe(v2.id);
@@ -356,6 +360,272 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
       const remaining = store.audit.list({ accountId: 'acc_audit' });
       expect(remaining).toHaveLength(1);
       expect(remaining[0]?.eventId).toBe(evt.eventId);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('persists token readAliasIds, identityAliasIds, and principalId inheritance via replacesTokenId while rejecting empty arrays', () => {
+    const { store } = createTestStore();
+    try {
+      // Empty readAliasIds / identityAliasIds MUST be rejected fail-closed with ERR_VALIDATION.
+      for (const badInput of [
+        { readAliasIds: [] as string[] },
+        { identityAliasIds: [] as string[] },
+        { readAliasIds: ['   '] },
+      ]) {
+        try {
+          store.tokens.create({
+            name: 'bad-scope',
+            tokenHash: sha256(`bad-${JSON.stringify(badInput)}`),
+            scopes: ['read'],
+            accountIds: ['acc_1'],
+            ...badInput,
+          });
+          expect.unreachable('Expected ERR_VALIDATION for empty alias scope');
+        } catch (err) {
+          expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+        }
+      }
+
+      const tok1 = store.tokens.create({
+        id: 'tok_v1',
+        name: 'Expense Agent v1',
+        tokenHash: sha256('secret-v1'),
+        scopes: ['read', 'send:text'],
+        accountIds: ['acc_1'],
+        readAliasIds: ['als_group', 'als_group'],
+        identityAliasIds: ['als_alice', 'als_bob'],
+      });
+      expect(tok1.readAliasIds).toEqual(['als_group']);
+      expect(tok1.identityAliasIds).toEqual(['als_alice', 'als_bob']);
+      expect(tok1.principalId).toBe('tok_v1');
+
+      // Rotate tok_v1 -> tok_v2 -> tok_v3: principalId stays anchored to tok_v1 across multi-hop rotation.
+      const tok2 = store.tokens.create({
+        id: 'tok_v2',
+        name: 'Expense Agent v2',
+        tokenHash: sha256('secret-v2'),
+        scopes: ['read', 'send:text'],
+        accountIds: ['acc_1'],
+        readAliasIds: ['als_group'],
+        replacesTokenId: tok1.id,
+      });
+      expect(tok2.principalId).toBe('tok_v1');
+      expect(tok2.identityAliasIds).toBeNull();
+
+      const tok3 = store.tokens.create({
+        id: 'tok_v3',
+        name: 'Expense Agent v3',
+        tokenHash: sha256('secret-v3'),
+        scopes: ['read'],
+        accountIds: ['acc_1'],
+        replacesTokenId: tok2.id,
+      });
+      expect(tok3.principalId).toBe('tok_v1');
+
+      // Replacing a nonexistent token fails with ERR_NOT_FOUND.
+      try {
+        store.tokens.create({
+          name: 'orphan-replace',
+          tokenHash: sha256('secret-orphan'),
+          scopes: ['read'],
+          accountIds: ['acc_1'],
+          replacesTokenId: 'tok_does_not_exist',
+        });
+        expect.unreachable('Expected ERR_NOT_FOUND');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_NOT_FOUND').toBe(true);
+      }
+
+      // Specifying both replacesTokenId and principalId fails with ERR_VALIDATION.
+      try {
+        store.tokens.create({
+          name: 'conflict-principal',
+          tokenHash: sha256('secret-conflict'),
+          scopes: ['read'],
+          accountIds: ['acc_1'],
+          replacesTokenId: tok1.id,
+          principalId: 'prn_other',
+        });
+        expect.unreachable('Expected ERR_VALIDATION');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('enforces DM-only altJids, alias_jid_index uniqueness, fail-closed @lid guard, resolveByJids conflicts, and participant_alias_id cleanup on delete', () => {
+    const { store } = createTestStore();
+    try {
+      // Account without lidJid yet (unlinked LID)
+      store.accounts.create({
+        id: 'acc_unlinked_lid',
+        displayName: 'Unlinked LID',
+        pnJid: '15550001111@s.whatsapp.net',
+        lidJid: null,
+      });
+
+      // Adding an @lid altJid before account.lidJid is known MUST fail closed with ERR_ACCOUNT_NOT_LINKED.
+      try {
+        store.aliases.create({
+          accountId: 'acc_unlinked_lid',
+          alias: 'alice-early',
+          jid: '15552223333@s.whatsapp.net',
+          altJids: ['88776655@lid'],
+          type: 'dm',
+          displayName: 'Alice',
+        });
+        expect.unreachable('Expected ERR_ACCOUNT_NOT_LINKED for @lid altJid with unknown account LID');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_ACCOUNT_NOT_LINKED').toBe(true);
+      }
+
+      // Linked account with known PN + LID
+      store.accounts.create({
+        id: 'acc_1',
+        displayName: 'Linked',
+        pnJid: '15550001111@s.whatsapp.net',
+        lidJid: '11110000@lid',
+      });
+
+      // Group alias MUST reject non-empty altJids with ERR_VALIDATION.
+      try {
+        store.aliases.create({
+          accountId: 'acc_1',
+          alias: 'bad-group',
+          jid: '120363000111222@g.us',
+          altJids: ['22220000@lid'],
+          type: 'group',
+          displayName: 'Bad Group',
+        });
+        expect.unreachable('Expected ERR_VALIDATION for group altJids');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+
+      // Self-chat denial across altJids (both PN and LID, with device suffixes)
+      for (const selfAlt of ['15550001111:5@s.whatsapp.net', '11110000:3@lid']) {
+        try {
+          store.aliases.create({
+            accountId: 'acc_1',
+            alias: 'self-alt',
+            jid: '15552223333@s.whatsapp.net',
+            altJids: [selfAlt],
+            type: 'dm',
+            displayName: 'Self Alt',
+          });
+          expect.unreachable(`Expected ERR_FORBIDDEN_SELF_CHAT for altJid ${selfAlt}`);
+        } catch (err) {
+          expect(isGatewayError(err) && err.code === 'ERR_FORBIDDEN_SELF_CHAT').toBe(true);
+        }
+      }
+
+      // DM alias with primary PN JID + device-suffixed @lid altJid unifies cleanly in alias_jid_index.
+      const alice = store.aliases.create({
+        id: 'als_alice',
+        accountId: 'acc_1',
+        alias: 'alice',
+        jid: '15552223333:2@s.whatsapp.net',
+        altJids: ['22223333:9@lid', '15552223333@s.whatsapp.net'],
+        type: 'dm',
+        displayName: 'Alice',
+        allowlisted: true,
+      });
+      expect(alice.jid).toBe('15552223333@s.whatsapp.net');
+      expect(alice.altJids).toEqual(['22223333@lid']);
+
+      // Both primary and alt JID resolve to the exact same alias via getByJid and resolveByJids.
+      expect(store.aliases.getByJid('acc_1', '22223333:4@lid')?.id).toBe('als_alice');
+      expect(
+        store.aliases.resolveByJids('acc_1', ['999999@lid', '22223333:7@lid']),
+      ).toEqual({
+        status: 'matched',
+        alias: alice,
+        matchedJid: '22223333@lid',
+      });
+
+      // Second alias claiming Alice's primary OR alt JID MUST fail with ERR_VALIDATION.
+      for (const claimedJid of ['15552223333@s.whatsapp.net', '22223333:1@lid']) {
+        try {
+          store.aliases.create({
+            accountId: 'acc_1',
+            alias: 'duplicate-claim',
+            jid: claimedJid,
+            type: 'dm',
+            displayName: 'Dup',
+          });
+          expect.unreachable(`Expected duplicate JID rejection for ${claimedJid}`);
+        } catch (err) {
+          expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+        }
+      }
+
+      const bob = store.aliases.create({
+        id: 'als_bob',
+        accountId: 'acc_1',
+        alias: 'bob',
+        jid: '15554445555@s.whatsapp.net',
+        altJids: ['44445555@lid'],
+        type: 'dm',
+        displayName: 'Bob',
+      });
+
+      // resolveByJids returns explicit conflict when two JIDs resolve to different aliases.
+      const conflictRes = store.aliases.resolveByJids('acc_1', [
+        '15552223333@s.whatsapp.net',
+        '44445555@lid',
+      ]);
+      expect(conflictRes.status).toBe('conflict');
+      expect(conflictRes.alias).toBeNull();
+      if (conflictRes.status === 'conflict') {
+        expect(conflictRes.aliases.map((a) => a.id)).toEqual(['als_alice', 'als_bob']);
+      }
+
+      // Updating account self PN/LID to an already-registered alias JID fails closed with ERR_FORBIDDEN_SELF_CHAT.
+      try {
+        store.accounts.update('acc_1', { lidJid: '44445555@lid' });
+        expect.unreachable('Expected ERR_FORBIDDEN_SELF_CHAT when account LID collides with alias_jid_index');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_FORBIDDEN_SELF_CHAT').toBe(true);
+      }
+
+      // Updating DM alias to group while it still has altJids fails with ERR_VALIDATION.
+      try {
+        store.aliases.update(bob.id, { type: 'group' });
+        expect.unreachable('Expected ERR_VALIDATION when converting alias with altJids to group');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+
+      // Deleting an alias clears messages.participant_alias_id = NULL and removes alias_jid_index entries.
+      const grp = store.aliases.create({
+        id: 'als_grp',
+        accountId: 'acc_1',
+        alias: 'family',
+        jid: '120363000999888@g.us',
+        type: 'group',
+        displayName: 'Family',
+      });
+      const { record: groupMsg } = store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'grp-msg-1',
+        direction: 'inbound',
+        participantAliasId: alice.id,
+        timestamp: '2026-06-01T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'hi from alice' }),
+      });
+      expect(groupMsg.participantAliasId).toBe(alice.id);
+
+      expect(store.aliases.remove(alice.id)).toBe(true);
+      expect(store.aliases.getByJid('acc_1', '22223333@lid')).toBeNull();
+      expect(store.messages.getByMessageId('acc_1', 'grp-msg-1')?.participantAliasId).toBeUndefined();
+      expect(store.aliases.getExistingIds('acc_1', [alice.id, bob.id, grp.id])).toEqual(
+        new Set([bob.id, grp.id]),
+      );
     } finally {
       store.close();
     }

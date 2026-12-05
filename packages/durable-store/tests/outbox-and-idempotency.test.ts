@@ -15,14 +15,17 @@ function createTestStore() {
     blobsDir: path.join(dir, 'blobs'),
   });
   store.accounts.create({ id: 'acc_1', displayName: 'Work', slotId: 'slot-1' });
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
   const mandate = store.mandates.create({
     accountId: 'acc_1',
     tokenIds: ['tok_1'],
     aliasIds: ['als_1'],
     actions: ['send:text', 'send:media'],
     budgetTotal: 3,
-    expiresAt: '2027-01-01T00:00:00.000Z',
+    expiresAt,
     approvalMode: 'auto',
+    now: nowIso,
   });
   return { store, mandate };
 }
@@ -383,12 +386,15 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
     }
   });
 
-  it('enforces scoped (tokenId, toolName, idempotencyKey) RFC 8785 canonical JSON idempotency with 7-day TTL', () => {
+  it('enforces principal-scoped (principalId, accountId, aliasId, toolName, idempotencyKey) RFC 8785 idempotency with token-rotation replay and cross-principal isolation', () => {
     const { store, mandate } = createTestStore();
     try {
-      const t0 = new Date('2026-06-01T00:00:00.000Z');
+      const t0 = new Date();
       const first = store.idempotency.execute({
-        tokenId: 'tok_1',
+        principalId: 'prn_agent_a',
+        accountId: 'acc_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_a1',
         toolName: 'wa_send_text',
         idempotencyKey: 'idem-001',
         payload: { accountId: 'acc_1', aliasId: 'als_1', text: 'hello' },
@@ -397,7 +403,7 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
           const item = store.outbox.create({
             accountId: 'acc_1',
             aliasId: 'als_1',
-            tokenId: 'tok_1',
+            tokenId: 'tok_a1',
             mandateId: mandate.id,
             action: 'send:text',
             initialStatus: 'queued',
@@ -408,11 +414,16 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
         },
       });
       expect(first.replayed).toBe(false);
+      expect(first.record.principalId).toBe('prn_agent_a');
+      expect(first.record.tokenId).toBe('tok_a1');
       expect(store.mandates.getById(mandate.id)?.budgetRemaining).toBe(2);
 
-      // Reordered JSON keys produce identical RFC 8785 canonical hash -> replays without duplicate!
+      // Reordered JSON keys + rotated replacement token sharing principalId -> replays cleanly!
       const replay = store.idempotency.execute({
-        tokenId: 'tok_1',
+        principalId: 'prn_agent_a',
+        accountId: 'acc_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_a2_rotated',
         toolName: 'wa_send_text',
         idempotencyKey: 'idem-001',
         payload: { text: 'hello', aliasId: 'als_1', accountId: 'acc_1' },
@@ -423,12 +434,16 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
       });
       expect(replay.replayed).toBe(true);
       expect(replay.response).toEqual(first.response);
+      expect(replay.record.tokenId).toBe('tok_a1');
       expect(store.mandates.getById(mandate.id)?.budgetRemaining).toBe(2);
 
-      // Different payload on same key fails with ERR_IDEMPOTENCY_CONFLICT.
+      // Same principal with modified payload fails with ERR_IDEMPOTENCY_CONFLICT.
       try {
         store.idempotency.execute({
-          tokenId: 'tok_1',
+          principalId: 'prn_agent_a',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_a2_rotated',
           toolName: 'wa_send_text',
           idempotencyKey: 'idem-001',
           payload: { accountId: 'acc_1', aliasId: 'als_1', text: 'tampered' },
@@ -440,21 +455,56 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
         expect(isGatewayError(err) && err.code === 'ERR_IDEMPOTENCY_CONFLICT').toBe(true);
       }
 
-      // Different tokenId with same key is isolated.
-      const otherToken = store.idempotency.execute({
-        tokenId: 'tok_other',
+      // Distinct principal using SAME (accountId, aliasId, toolName, idempotencyKey) is a clean cache MISS
+      // (zero silent send loss and zero ERR_IDEMPOTENCY_CONFLICT probing oracle!).
+      const otherPrincipal = store.idempotency.execute({
+        principalId: 'prn_agent_b',
+        accountId: 'acc_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_b1',
         toolName: 'wa_send_text',
         idempotencyKey: 'idem-001',
-        payload: { accountId: 'acc_1', aliasId: 'als_1', text: 'different' },
+        payload: { accountId: 'acc_1', aliasId: 'als_1', text: 'different agent message' },
         now: t0,
-        create: () => ({ response: { outboxId: 'other' } }),
+        create: () => ({ response: { outboxId: 'other-principal-outbox' } }),
       });
-      expect(otherToken.replayed).toBe(false);
+      expect(otherPrincipal.replayed).toBe(false);
+      expect(otherPrincipal.response).toEqual({ outboxId: 'other-principal-outbox' });
+
+      // Non-alias tool uses sentinel aliasId = '' cleanly; send tool rejects empty aliasId.
+      const nonAlias = store.idempotency.execute({
+        principalId: 'prn_agent_a',
+        accountId: 'acc_1',
+        tokenId: 'tok_a1',
+        toolName: 'wa_media_stage',
+        idempotencyKey: 'stage-1',
+        payload: { sha256: 'abc' },
+        now: t0,
+        create: () => ({ response: { mediaRef: 'mref_1' } }),
+      });
+      expect(nonAlias.record.aliasId).toBe('');
+
+      try {
+        store.idempotency.check({
+          principalId: 'prn_agent_a',
+          accountId: 'acc_1',
+          aliasId: '',
+          toolName: 'wa_send_text',
+          idempotencyKey: 'missing-alias',
+          payload: { text: 'hi' },
+        });
+        expect.unreachable('Expected ERR_VALIDATION for send tool without aliasId');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
 
       // After 7-day TTL expires, same key can be reused with a new payload.
       const after8Days = new Date(t0.getTime() + 8 * 24 * 60 * 60 * 1000);
       const fresh = store.idempotency.execute({
-        tokenId: 'tok_1',
+        principalId: 'prn_agent_a',
+        accountId: 'acc_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_a1',
         toolName: 'wa_send_text',
         idempotencyKey: 'idem-001',
         payload: { accountId: 'acc_1', aliasId: 'als_1', text: 'after ttl' },
@@ -463,6 +513,336 @@ describe('Outbox 11-state lifecycle, atomic budget accounting, recovery, receipt
       });
       expect(fresh.replayed).toBe(false);
       expect(fresh.response).toEqual({ outboxId: 'new-after-ttl' });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('enforces create/renew-only 90-day mandate expiry cap (grandfathering V1 mandates), bounded rateLimit, and clearRateLimit on renew', () => {
+    const { store } = createTestStore();
+    try {
+      const t0 = '2026-06-01T00:00:00.000Z';
+      const plus90d = new Date(Date.parse(t0) + 90 * 86_400_000).toISOString();
+      const plus91d = new Date(Date.parse(t0) + 91 * 86_400_000).toISOString();
+      const plus180d = new Date(Date.parse(t0) + 180 * 86_400_000).toISOString();
+
+      // Creating > 90 days fails with ERR_VALIDATION.
+      try {
+        store.mandates.create({
+          accountId: 'acc_1',
+          tokenIds: ['tok_1'],
+          aliasIds: ['als_1'],
+          actions: ['send:text'],
+          budgetTotal: 10,
+          expiresAt: plus91d,
+          now: t0,
+        });
+        expect.unreachable('Expected ERR_VALIDATION for > 90d expiry');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+
+      // Invalid rateLimit bounds fail with ERR_VALIDATION.
+      for (const badRate of [
+        { count: 0, periodSeconds: 60 },
+        { count: 10_001, periodSeconds: 60 },
+        { count: 5, periodSeconds: 59 },
+        { count: 5, periodSeconds: 7_776_001 },
+      ]) {
+        try {
+          store.mandates.create({
+            accountId: 'acc_1',
+            tokenIds: ['tok_1'],
+            aliasIds: ['als_1'],
+            actions: ['send:text'],
+            budgetTotal: 10,
+            expiresAt: plus90d,
+            rateLimit: badRate,
+            now: t0,
+          });
+          expect.unreachable(`Expected ERR_VALIDATION for rateLimit ${JSON.stringify(badRate)}`);
+        } catch (err) {
+          expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+        }
+      }
+
+      // Exactly 90 days + valid rateLimit succeeds.
+      const m1 = store.mandates.create({
+        accountId: 'acc_1',
+        tokenIds: ['tok_1'],
+        aliasIds: ['als_1'],
+        actions: ['send:text'],
+        budgetTotal: 10,
+        expiresAt: plus90d,
+        rateLimit: { count: 2, periodSeconds: 3600 },
+        now: t0,
+      });
+      expect(m1.rateLimit).toEqual({ count: 2, periodSeconds: 3600 });
+
+      // Renew > 90 days fails with ERR_VALIDATION.
+      try {
+        store.mandates.renew({
+          previousMandateId: m1.id,
+          expiresAt: plus91d,
+          now: t0,
+        });
+        expect.unreachable('Expected ERR_VALIDATION on renew > 90d');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+
+      // Renew omitting rateLimit preserves previous rateLimit.
+      const m2 = store.mandates.renew({
+        previousMandateId: m1.id,
+        expiresAt: plus90d,
+        now: t0,
+      });
+      expect(m2.rateLimit).toEqual({ count: 2, periodSeconds: 3600 });
+
+      // Renew with BOTH rateLimit and clearRateLimit: true fails with ERR_VALIDATION.
+      try {
+        store.mandates.renew({
+          previousMandateId: m2.id,
+          expiresAt: plus90d,
+          rateLimit: { count: 5, periodSeconds: 300 },
+          clearRateLimit: true,
+          now: t0,
+        });
+        expect.unreachable('Expected ERR_VALIDATION for rateLimit + clearRateLimit');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
+      }
+
+      // Renew with clearRateLimit: true clears rateLimit to null.
+      const m3 = store.mandates.renew({
+        previousMandateId: m2.id,
+        expiresAt: plus90d,
+        clearRateLimit: true,
+        now: t0,
+      });
+      expect(m3.rateLimit).toBeNull();
+
+      // Grandfathered V1 mandate with 180-day expiry continues to work on read & outbox creation!
+      store.database.db
+        .prepare(
+          `INSERT INTO mandates (
+            id, version, previous_mandate_id, account_id, token_ids_json, alias_ids_json,
+            actions_json, budget_total, budget_remaining, expires_at, revoked_at, approval_mode, created_at
+          ) VALUES ('mnd_grandfathered', 1, NULL, 'acc_1', '["tok_1"]', '["als_1"]', '["send:text"]', 5, 5, ?, NULL, 'auto', ?)`,
+        )
+        .run(plus180d, t0);
+      const grandfathered = store.mandates.getById('mnd_grandfathered');
+      expect(grandfathered?.expiresAt).toBe(plus180d);
+      const obx = store.outbox.create({
+        accountId: 'acc_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_1',
+        mandateId: 'mnd_grandfathered',
+        action: 'send:text',
+        initialStatus: 'queued',
+        idempotencyKey: 'gf-1',
+        payload: { action: 'send:text', text: 'grandfathered works' },
+        now: t0,
+      });
+      expect(obx.mandateId).toBe('mnd_grandfathered');
+      expect(store.mandates.getById('mnd_grandfathered')?.budgetRemaining).toBe(4);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('enforces approval-burst-safe rolling rate limits, skips rate-limited rows at claim without cancelling, preserves message_id via COALESCE, and provides cross-account origin lookup', () => {
+    const { store } = createTestStore();
+    try {
+      store.accounts.update('acc_1', {
+        pnJid: '15550000001@s.whatsapp.net',
+        lidJid: '100000001@lid',
+      });
+      store.accounts.create({
+        id: 'acc_2',
+        displayName: 'Second',
+        pnJid: '15550000002@s.whatsapp.net',
+        lidJid: '100000002@lid',
+      });
+
+      const baseMs = Date.parse('2026-06-01T00:00:00.000Z');
+      const atHour = (h: number, extraSec = 0) =>
+        new Date(baseMs + h * 3_600_000 + extraSec * 1000).toISOString();
+
+      const rateMandate = store.mandates.create({
+        id: 'mnd_burst',
+        accountId: 'acc_1',
+        tokenIds: ['tok_1'],
+        aliasIds: ['als_1'],
+        actions: ['send:text'],
+        budgetTotal: 10,
+        expiresAt: new Date(baseMs + 30 * 86_400_000).toISOString(),
+        approvalMode: 'required',
+        rateLimit: { count: 2, periodSeconds: 3600 },
+        now: atHour(0),
+      });
+
+      // Create 5 older pending_approval rows spaced across earlier hours (2 at 0h, 2 at 2h, 1 at 4h).
+      const rows = [
+        store.outbox.create({
+          id: 'obx_b1',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: 'b-1',
+          payload: { action: 'send:text', text: 'b1' },
+          now: atHour(0, 1),
+        }),
+        store.outbox.create({
+          id: 'obx_b2',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: 'b-2',
+          payload: { action: 'send:text', text: 'b2' },
+          now: atHour(0, 2),
+        }),
+        store.outbox.create({
+          id: 'obx_b3',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: 'b-3',
+          payload: { action: 'send:text', text: 'b3' },
+          now: atHour(2, 1),
+        }),
+        store.outbox.create({
+          id: 'obx_b4',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: 'b-4',
+          payload: { action: 'send:text', text: 'b4' },
+          now: atHour(2, 2),
+        }),
+        store.outbox.create({
+          id: 'obx_b5',
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: 'b-5',
+          payload: { action: 'send:text', text: 'b5' },
+          now: atHour(4, 1),
+        }),
+      ];
+
+      // Synchronous creation cap check: a 3rd create inside hour 0 fails with ERR_RATE_LIMITED without debiting budget!
+      const budgetBefore = store.mandates.getById(rateMandate.id)?.budgetRemaining;
+      expect(budgetBefore).toBeDefined();
+      try {
+        store.outbox.create({
+          accountId: 'acc_1',
+          aliasId: 'als_1',
+          tokenId: 'tok_1',
+          mandateId: rateMandate.id,
+          action: 'send:text',
+          initialStatus: 'queued',
+          idempotencyKey: 'b-sync-limit',
+          payload: { action: 'send:text', text: 'over sync rate' },
+          now: atHour(0, 10),
+        });
+        expect.unreachable('Expected ERR_RATE_LIMITED on synchronous create');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_RATE_LIMITED').toBe(true);
+      }
+      expect(store.mandates.getById(rateMandate.id)?.budgetRemaining).toBe(budgetBefore);
+
+      // Owner approves ALL 5 simultaneously at hour 10!
+      for (const r of rows) {
+        store.outbox.approve(r.id, { now: atHour(10) });
+      }
+
+      // Also enqueue an unrelated row on acc_2 so we verify claimNext doesn't head-of-line block!
+      const otherRow = store.outbox.create({
+        id: 'obx_other_mandate',
+        accountId: 'acc_2',
+        aliasId: 'als_2',
+        tokenId: 'tok_2',
+        action: 'send:text',
+        initialStatus: 'queued',
+        idempotencyKey: 'other-1',
+        payload: { action: 'send:text', text: 'unrelated' },
+        now: atHour(10, 5),
+      });
+
+      // Claim 1 & 2 succeed at hour 10 and record claimedAt = atHour(10).
+      const c1 = store.outbox.claimNext({ now: atHour(10, 10) });
+      expect(c1.claimed?.id).toBe('obx_b1');
+      expect(c1.claimed?.claimedAt).toBe(atHour(10, 10));
+
+      const c2 = store.outbox.claimNext({ now: atHour(10, 11) });
+      expect(c2.claimed?.id).toBe('obx_b2');
+      expect(c2.claimed?.claimedAt).toBe(atHour(10, 11));
+
+      // Claim 3 MUST skip obx_b3, obx_b4, obx_b5 (leaving them 'queued', NEVER cancelled) and claim obx_other_mandate!
+      const c3 = store.outbox.claimNext({ now: atHour(10, 12) });
+      expect(c3.skippedRateLimitedIds).toEqual(['obx_b3', 'obx_b4', 'obx_b5']);
+      expect(c3.cancelled).toEqual([]);
+      expect(c3.claimed?.id).toBe(otherRow.id);
+
+      // Verify remaining 3 rows are STILL 'queued' (never cancelled, budget untouched).
+      for (const id of ['obx_b3', 'obx_b4', 'obx_b5']) {
+        expect(store.outbox.getById(id)?.status).toBe('queued');
+      }
+      expect(store.mandates.getById(rateMandate.id)?.budgetRemaining).toBe(5);
+
+      // Once rolling window opens at hour 11 + 12s, obx_b3 claims cleanly!
+      const c4 = store.outbox.claimNext({ now: atHour(11, 12) });
+      expect(c4.claimed?.id).toBe('obx_b3');
+      expect(c4.claimed?.claimedAt).toBe(atHour(11, 12));
+
+      // Verify COALESCE(message_id, ?) preserves an existing message_id on claim!
+      store.database.db
+        .prepare("UPDATE outbox SET message_id = '3EB0PRESERVED00000000000000000099' WHERE id = 'obx_b4'")
+        .run();
+      const preserved = store.outbox.claim('obx_b4', {
+        now: atHour(11, 15),
+        messageIdGenerator: () => '3EB0OVERWRITE00000000000000000000',
+      });
+      expect(preserved.status).toBe('claimed');
+      expect(preserved.messageId).toBe('3EB0PRESERVED00000000000000000099');
+
+      // Cross-account anti-forgery origin lookup: finds claimed/dispatched/etc. with sending account PN/LID,
+      // and returns null for failed_prewrite / failed / queued / unknown.
+      const c1MessageId = c1.claimed?.messageId ?? '';
+      expect(c1MessageId.length).toBeGreaterThan(0);
+      const candidate = store.outbox.findGatewayOriginCandidate(c1MessageId);
+      expect(candidate).toEqual({
+        outboxId: 'obx_b1',
+        accountId: 'acc_1',
+        status: 'claimed',
+        selfPnJid: '15550000001@s.whatsapp.net',
+        selfLidJid: '100000001@lid',
+      });
+
+      // Transition obx_b2 to failed_prewrite -> MUST return null from findGatewayOriginCandidate!
+      store.outbox.recordDispatchOutcome('obx_b2', {
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_TRANSPORT_DISCONNECTED',
+      });
+      const c2MessageId = c2.claimed?.messageId ?? '';
+      expect(c2MessageId.length).toBeGreaterThan(0);
+      expect(store.outbox.findGatewayOriginCandidate(c2MessageId)).toBeNull();
     } finally {
       store.close();
     }

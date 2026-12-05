@@ -10,6 +10,8 @@ import type {
   Mandate,
   MandateAction,
   MandateApprovalMode,
+  MandateRateLimit,
+  MessageOrigin,
   OutboxAction,
   OutboxApprovalReason,
   OutboxCancelReason,
@@ -58,6 +60,7 @@ export interface CreateAliasInput {
   readonly accountId: string;
   readonly alias: string;
   readonly jid: string;
+  readonly altJids?: readonly string[];
   readonly type: AliasType;
   readonly displayName: string;
   readonly allowlisted?: boolean;
@@ -67,6 +70,7 @@ export interface CreateAliasInput {
 export interface UpdateAliasInput {
   readonly alias?: string;
   readonly jid?: string;
+  readonly altJids?: readonly string[];
   readonly type?: AliasType;
   readonly displayName?: string;
   readonly allowlisted?: boolean;
@@ -74,6 +78,16 @@ export interface UpdateAliasInput {
 }
 
 export type AliasRecord = Alias;
+
+export type ResolveAliasByJidsResult =
+  | { readonly status: 'not_found'; readonly alias: null }
+  | { readonly status: 'matched'; readonly alias: AliasRecord; readonly matchedJid: string }
+  | {
+      readonly status: 'conflict';
+      readonly alias: null;
+      readonly aliases: readonly AliasRecord[];
+      readonly matchedJids: readonly string[];
+    };
 
 export interface PolicyQuotas {
   readonly maxMessagesPerMinute?: number;
@@ -111,6 +125,7 @@ export interface CreateMandateInput {
   readonly budgetTotal: number;
   readonly expiresAt: string;
   readonly approvalMode?: MandateApprovalMode;
+  readonly rateLimit?: MandateRateLimit | null;
   readonly now?: string;
 }
 
@@ -123,6 +138,8 @@ export interface RenewMandateInput {
   readonly budgetTotal?: number;
   readonly expiresAt: string;
   readonly approvalMode?: MandateApprovalMode;
+  readonly rateLimit?: MandateRateLimit;
+  readonly clearRateLimit?: boolean;
   readonly revokePrevious?: boolean;
   readonly now?: string;
 }
@@ -135,6 +152,9 @@ export interface TokenRecord {
   readonly tokenHash: string;
   readonly scopes: readonly TokenScope[];
   readonly accountIds: readonly string[];
+  readonly readAliasIds: readonly string[] | null;
+  readonly identityAliasIds: readonly string[] | null;
+  readonly principalId: string;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
@@ -148,6 +168,10 @@ export interface CreateTokenInput {
   readonly tokenHash: string;
   readonly scopes: readonly TokenScope[];
   readonly accountIds: readonly string[];
+  readonly readAliasIds?: readonly string[] | null;
+  readonly identityAliasIds?: readonly string[] | null;
+  readonly principalId?: string;
+  readonly replacesTokenId?: string;
   readonly expiresAt?: string | null;
   readonly now?: string;
 }
@@ -241,11 +265,19 @@ export interface AppendMessageInput {
   readonly aliasId: string;
   readonly messageId: string;
   readonly direction: 'inbound' | 'outbound';
+  readonly origin?: MessageOrigin;
+  readonly participantAliasId?: string | null;
+  readonly quotedMessageId?: string | null;
   readonly timestamp: string;
   readonly fields: UntrustedInboundFields;
   readonly media?: AgentMessageMediaMeta;
   readonly interactiveMenu?: ObservedInteractiveMenu;
   readonly now?: string;
+}
+
+export interface SameChatQuoteRef {
+  readonly aliasId: string;
+  readonly quotedMessageId: string;
 }
 
 export interface MediaQuotaConfig {
@@ -317,6 +349,21 @@ export interface OutboxRecord extends OutboxItem {
   readonly mediaSha256: string | null;
   readonly budgetDebited: boolean;
   readonly budgetRefunded: boolean;
+  readonly claimedAt: string | null;
+}
+
+export interface GatewayOriginCandidate {
+  readonly outboxId: string;
+  readonly accountId: string;
+  readonly status: OutboxStatus;
+  readonly selfPnJid: string | null;
+  readonly selfLidJid: string | null;
+}
+
+export interface ClaimNextOutboxResult {
+  readonly claimed: OutboxRecord | null;
+  readonly cancelled: readonly OutboxRecord[];
+  readonly skippedRateLimitedIds: readonly string[];
 }
 
 export interface CreateOutboxInput {
@@ -376,6 +423,9 @@ export interface ReconcileReceiptResult {
 }
 
 export interface IdempotencyRecord<TResponse = unknown> {
+  readonly principalId: string;
+  readonly accountId: string;
+  readonly aliasId: string;
   readonly tokenId: string;
   readonly toolName: string;
   readonly idempotencyKey: string;
@@ -390,6 +440,8 @@ export interface WaitForMessagesOptions {
   readonly tokenId: string;
   readonly accountId: string;
   readonly aliasId?: string;
+  readonly aliasIds?: readonly string[];
+  readonly allowedAliasIds?: readonly string[];
   readonly cursor?: string;
   readonly timeoutMs?: number;
   readonly limit?: number;
@@ -406,10 +458,16 @@ export interface WaitForMessagesResult {
   readonly messages: readonly StoredMessageRecord[];
   readonly cursor: string | null;
   readonly timedOut: boolean;
+  readonly cursorExpired: boolean;
 }
 
 export type OutboxReevalResult =
   | { readonly allowed: true }
-  | { readonly allowed: false; readonly errorCode?: ErrorCode; readonly reason?: string };
+  | {
+      readonly allowed: false;
+      readonly defer?: boolean;
+      readonly errorCode?: ErrorCode;
+      readonly reason?: string;
+    };
 
 export type CancelReasonInput = OutboxCancelReason;
