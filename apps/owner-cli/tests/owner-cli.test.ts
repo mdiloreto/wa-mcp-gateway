@@ -68,6 +68,7 @@ async function connectFakeSlot(
   port: number,
   slotId: string,
   secret: string,
+  options?: { readonly emitConnectedOnLinkQr?: boolean },
 ): Promise<ConnectedSlot> {
   const socket = createConnection({ host, port });
   socket.setNoDelay(true);
@@ -140,6 +141,21 @@ async function connectFakeSlot(
               payload: { qr: '2@CLI-E2E-QR-TOKEN' },
             };
             socket.write(encodeControlFrame(ev));
+            if (options?.emitConnectedOnLinkQr) {
+              setTimeout(() => {
+                const connEv: RpcPushEvent = {
+                  type: 'event',
+                  slotId,
+                  event: 'connected',
+                  timestamp: new Date().toISOString(),
+                  payload: {
+                    pnJid: '5491167243055@s.whatsapp.net',
+                    lidJid: '180075194519755@lid',
+                  },
+                };
+                socket.write(encodeControlFrame(connEv));
+              }, 15);
+            }
           }, 15);
         } else if (cmd.command === 'linkPairingCode') {
           sendOk({ pairingCode: 'CLIE-2E99' });
@@ -1505,5 +1521,91 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(allHuman.stdout).toContain(m3.id);
     expect(allHuman.stdout).toContain('rateLimit=none');
     expect(allHuman.stdout).toContain('rateUsedInWindow=n/a');
+  });
+
+  it('prints confirmation line when account link receives connected event in non-JSON mode', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-conn-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const slotSecret = 'cli-conn-slot-secret-0123456789abcdef';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep = broker.slotRpc.getSlotEndpoint('slot-1');
+    if (ep === null) {
+      throw new Error('slot-1 endpoint missing');
+    }
+    const slot = await connectFakeSlot(ep.host, ep.port, 'slot-1', slotSecret, {
+      emitConnectedOnLinkQr: true,
+    });
+
+    cleanups.push(async () => {
+      await slot.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'ops-primary',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'acct_primary',
+      '--slot',
+      'slot-1',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+
+    const linkRes = await execCli(
+      socketPath,
+      [
+        'account',
+        'link',
+        '--account',
+        'acct_primary',
+        '--max-events',
+        '5',
+        '--timeout-ms',
+        '3000',
+        '--stepup-passphrase',
+        PASSPHRASE,
+      ],
+      { renderQr: (qr) => `[QR:${qr}]` },
+    );
+    expect(linkRes.result.exitCode).toBe(0);
+    expect(linkRes.stdout).toContain("[QR:2@CLI-E2E-QR-TOKEN]");
+    expect(linkRes.stdout).toContain("Account 'acct_primary' connected.\n");
   });
 });

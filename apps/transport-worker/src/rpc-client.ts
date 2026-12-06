@@ -52,7 +52,7 @@ function toSafeErrorEnvelope(error: unknown): ErrorEnvelope {
  * Connects to the Broker's slot RPC TCP endpoint using `core-contracts` binary framing,
  * completes the HMAC-SHA256 challenge-response handshake using the slot secret,
  * dispatches all 11 RPC commands to `AccountTransport`, streams `blobStream` chunks
- * bidirectionally, and pushes all 5 `TransportPushEvent` types to the broker.
+ * bidirectionally, and pushes all 6 `TransportPushEvent` types to the broker.
  */
 export class TransportRpcWorker {
   private readonly slotId: string;

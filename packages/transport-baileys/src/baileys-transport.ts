@@ -16,6 +16,7 @@ import {
   classifyDisconnectCode,
   isGatewayError,
   normalizeE164Digits,
+  normalizeJid,
   type AccountTransport,
   type ErrorCode,
   type TransportDownloadMediaInput,
@@ -185,6 +186,17 @@ function makeCacheKey(remoteJid: string, messageId: string): string {
   return `${remoteJid}:${messageId}`;
 }
 
+function tryNormalizeJid(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    return normalizeJid(raw);
+  } catch {
+    return undefined;
+  }
+}
+
 function createChunkedAsyncIterable(
   buffer: Buffer,
   chunkSize: number = RPC_BLOB_CHUNK_BYTES,
@@ -320,7 +332,13 @@ export class BaileysAccountTransport implements AccountTransport {
 
   public async connect(): Promise<void> {
     this.assertNotClosed();
-    if (this.state === 'open' || this.state === 'connecting') {
+    if (this.state === 'open') {
+      if (this.socket !== null) {
+        this.emitConnected(this.socket);
+      }
+      return;
+    }
+    if (this.state === 'connecting') {
       return;
     }
     this.clearReconnectTimer();
@@ -699,6 +717,21 @@ export class BaileysAccountTransport implements AccountTransport {
     }
   }
 
+  private emitConnected(sock: BaileysSocketLike): void {
+    const pnJid =
+      tryNormalizeJid(sock.user?.id) ?? tryNormalizeJid(this.authStore.creds.me?.id);
+    const lidJid =
+      tryNormalizeJid(sock.user?.lid) ?? tryNormalizeJid(this.authStore.creds.me?.lid);
+    this.emitEvent({
+      event: 'connected',
+      payload: {
+        ...(pnJid !== undefined ? { pnJid } : {}),
+        ...(lidJid !== undefined ? { lidJid } : {}),
+      },
+      timestamp: this.isoNow(),
+    });
+  }
+
   private getFetchRequestInit(): RequestInit {
     // Undici's dispatcher option routes native fetch requests through `fetchAgent`
     const dispatcher: unknown = this.proxyAgents.fetchAgent;
@@ -1033,6 +1066,7 @@ export class BaileysAccountTransport implements AccountTransport {
       if (update.connection === 'open') {
         this.state = 'open';
         this.reconnectAttempt = 0;
+        this.emitConnected(sock);
         return;
       }
 

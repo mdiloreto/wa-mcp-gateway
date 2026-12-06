@@ -10,6 +10,7 @@ import {
   createValidPngBytes,
   ownerUnixNdjsonStream,
   ownerUnixRequest,
+  waitUntil,
   type TestBrokerHarness,
 } from './helpers.js';
 
@@ -923,5 +924,224 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(expiringMandates[0]?.expiringSoon).toBe(true);
     expect(expiringMandates[0]?.lowBudget).toBe(true);
     expect(expiringMandates[0]?.rateUsedInWindow).toBe(0);
+  });
+
+  it('transitions account from restart_required disconnect to connected, populates normalized pnJid/lidJid and linkedAt, audits account_connected, and ends account link stream', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    const connectedTimestamp = '2026-12-06T12:34:56.000Z';
+    const slot1 = await h.connectSlot('slot-1', {
+      onLinkQr: () => {
+        setTimeout(() => {
+          slot1.emitEvent({
+            type: 'event',
+            slotId: 'slot-1',
+            event: 'qr',
+            timestamp: '2026-12-06T12:34:50.000Z',
+            payload: { qr: '2@REAL-PAIRING-QR' },
+          });
+        }, 15);
+        setTimeout(() => {
+          slot1.emitEvent({
+            type: 'event',
+            slotId: 'slot-1',
+            event: 'disconnect',
+            timestamp: '2026-12-06T12:34:53.000Z',
+            payload: {
+              disconnect: {
+                code: 515,
+                rawCode: 515,
+                reason: 'restart_required',
+                action: 'reconnect_clean',
+                ownerAlert: false,
+              },
+              quarantined: false,
+            },
+          });
+        }, 30);
+        setTimeout(() => {
+          slot1.emitEvent({
+            type: 'event',
+            slotId: 'slot-1',
+            event: 'connected',
+            timestamp: connectedTimestamp,
+            payload: {
+              pnJid: '5491167243055:6@S.WHATSAPP.NET',
+              lidJid: '180075194519755:6@LID',
+            },
+          });
+        }, 50);
+      },
+    });
+
+    const addRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct_primary',
+      displayName: 'Primary',
+      slotId: 'slot-1',
+    });
+    expect(addRes.status).toBe(201);
+
+    const linkStepUp = await createStepUpCred(h.socketPath, 'account:link', {
+      accountId: 'acct_primary',
+      mode: 'qr',
+    });
+    const stream = await ownerUnixNdjsonStream(h.socketPath, '/owner/accounts/acct_primary/link', {
+      mode: 'qr',
+      stream: true,
+      maxEvents: 5,
+      timeoutMs: 3_000,
+      stepUp: linkStepUp,
+    });
+
+    expect(stream.status).toBe(200);
+    expect(stream.events).toEqual([
+      { type: 'qr', qr: '2@REAL-PAIRING-QR' },
+      {
+        type: 'connected',
+        pnJid: '5491167243055@s.whatsapp.net',
+        lidJid: '180075194519755@lid',
+      },
+      { type: 'done' },
+    ]);
+
+    const account = h.broker.store.accounts.getById('acct_primary');
+    expect(account).toMatchObject({
+      id: 'acct_primary',
+      status: 'connected',
+      disconnectReason: null,
+      pnJid: '5491167243055@s.whatsapp.net',
+      lidJid: '180075194519755@lid',
+      linkedAt: connectedTimestamp,
+    });
+
+    const connectedAudits = h.broker.store.audit.list({
+      accountId: 'acct_primary',
+      eventType: 'account_connected',
+    });
+    expect(connectedAudits).toHaveLength(1);
+    expect(connectedAudits[0]).toMatchObject({
+      severity: 'info',
+      actorType: 'transport',
+      actorId: 'slot-1',
+      accountId: 'acct_primary',
+      metadata: {
+        hasPnJid: true,
+        hasLidJid: true,
+      },
+    });
+
+    // Subsequent connected event omitting pnJid/lidJid preserves existing values and original linkedAt
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'connected',
+      timestamp: '2026-12-06T13:00:00.000Z',
+      payload: {},
+    });
+    await waitUntil(
+      () =>
+        h.broker.store.audit.list({ accountId: 'acct_primary', eventType: 'account_connected' })
+          .length === 2,
+    );
+    const afterReconnect = h.broker.store.accounts.getById('acct_primary');
+    expect(afterReconnect).toMatchObject({
+      status: 'connected',
+      disconnectReason: null,
+      pnJid: '5491167243055@s.whatsapp.net',
+      lidJid: '180075194519755@lid',
+      linkedAt: connectedTimestamp,
+    });
+  });
+
+  it('auto-reconnects previously linked or restart_required accounts on slot online, but skips fresh unlinked and halted accounts', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    // 1. Fresh bound account (disconnected, linkedAt: null, disconnectReason: null) -> NO auto-connect
+    let slot1 = await h.connectSlot('slot-1');
+    h.broker.core.ownerAddAccount({ id: 'acct_fresh', slotId: 'slot-1' });
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+
+    const freshConnectCalls: string[] = [];
+    slot1 = await h.connectSlot('slot-1', {
+      onConnect: (accountId) => {
+        freshConnectCalls.push(accountId);
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(freshConnectCalls).toEqual([]);
+
+    // 2. Previously linked account (linkedAt != null) -> auto-connects on slot reconnect
+    h.broker.store.accounts.update('acct_fresh', {
+      status: 'disconnected',
+      linkedAt: '2026-12-06T10:00:00.000Z',
+      disconnectReason: 'connection_closed',
+    });
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+
+    const linkedConnectCalls: string[] = [];
+    slot1 = await h.connectSlot('slot-1', {
+      onConnect: (accountId) => {
+        linkedConnectCalls.push(accountId);
+      },
+    });
+    await waitUntil(() => linkedConnectCalls.length === 1);
+    expect(linkedConnectCalls).toEqual(['acct_fresh']);
+
+    // 3. Account in restart_required (even with linkedAt: null) -> auto-connects on slot reconnect
+    const slot2 = await h.connectSlot('slot-2');
+    h.broker.core.ownerAddAccount({ id: 'acct_515', slotId: 'slot-2' });
+    h.broker.store.accounts.update('acct_515', {
+      status: 'disconnected',
+      disconnectReason: 'restart_required',
+    });
+    await slot2.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-2'));
+
+    const restartConnectCalls: string[] = [];
+    await h.connectSlot('slot-2', {
+      onConnect: (accountId) => {
+        restartConnectCalls.push(accountId);
+      },
+    });
+    await waitUntil(() => restartConnectCalls.length === 1);
+    expect(restartConnectCalls).toEqual(['acct_515']);
+
+    // 4. Halted account (even with linkedAt != null) -> NEVER auto-connects
+    h.broker.store.accounts.update('acct_fresh', {
+      status: 'halted',
+      disconnectReason: 'connection_replaced',
+    });
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+
+    const haltedConnectCalls: string[] = [];
+    slot1 = await h.connectSlot('slot-1', {
+      onConnect: (accountId) => {
+        haltedConnectCalls.push(accountId);
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(haltedConnectCalls).toEqual([]);
+
+    // 5. Unlinked account (status: 'unlinked', even with linkedAt != null) -> NEVER auto-connects
+    h.broker.store.accounts.update('acct_fresh', {
+      status: 'unlinked',
+      disconnectReason: 'logged_out',
+    });
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+
+    const unlinkedConnectCalls: string[] = [];
+    await h.connectSlot('slot-1', {
+      onConnect: (accountId) => {
+        unlinkedConnectCalls.push(accountId);
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(unlinkedConnectCalls).toEqual([]);
   });
 });

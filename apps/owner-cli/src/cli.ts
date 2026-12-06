@@ -903,15 +903,15 @@ export async function runOwnerCli(
           },
           (rawEv) => {
             events.push(rawEv);
-            if (
-              !jsonMode &&
-              typeof rawEv === 'object' &&
-              rawEv !== null &&
-              (rawEv as { type?: unknown }).type === 'qr' &&
-              typeof (rawEv as { qr?: unknown }).qr === 'string'
-            ) {
+            if (jsonMode || typeof rawEv !== 'object' || rawEv === null) {
+              return;
+            }
+            const ev = rawEv as { type?: unknown; qr?: unknown };
+            if (ev.type === 'qr' && typeof ev.qr === 'string') {
               stdout(`Scan QR code to link account '${accountId}':\n`);
-              stdout(`${renderQr((rawEv as { qr: string }).qr)}\n`);
+              stdout(`${renderQr(ev.qr)}\n`);
+            } else if (ev.type === 'connected') {
+              stdout(`Account '${accountId}' connected.\n`);
             }
           },
         );

@@ -13,7 +13,9 @@ import {
   RpcHandshakeChallengeSchema,
   RpcHandshakeResponseSchema,
   RpcPushEventSchema,
+  TransportConnectedEventPayloadSchema,
   TransportInboundMessageEventPayloadSchema,
+  TransportPushEventSchema,
   TransportSendMediaPayloadSchema,
   buildOutboxCancelPath,
   buildOutboxStatusPath,
@@ -197,7 +199,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
     expect(verifyHandshakeHmac(secret, response.slotId, response.nonce, 'not-hex')).toBe(false);
   });
 
-  it('enumerates all 11 RPC commands and 5 push events and validates DTOs', () => {
+  it('enumerates all 11 RPC commands and 6 push events and validates DTOs', () => {
     expect(RPC_COMMAND_NAMES).toEqual([
       'connect',
       'disconnect',
@@ -211,7 +213,14 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       'tombstoneOutbox',
       'wipeAuth',
     ]);
-    expect(RPC_EVENT_NAMES).toEqual(['qr', 'pairingCode', 'inboundMessage', 'receipt', 'disconnect']);
+    expect(RPC_EVENT_NAMES).toEqual([
+      'qr',
+      'pairingCode',
+      'inboundMessage',
+      'receipt',
+      'disconnect',
+      'connected',
+    ]);
 
     const cmd = RpcCommandRequestSchema.parse({
       type: 'command',
@@ -263,6 +272,35 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       timestamp: '2026-12-04T12:00:00.000Z',
     });
     expect(inboundEvt.event).toBe('inboundMessage');
+
+    const connectedPayload = {
+      pnJid: '5491167243055@s.whatsapp.net',
+      lidJid: '180075194519755@lid',
+    };
+    expect(TransportConnectedEventPayloadSchema.parse(connectedPayload)).toEqual(connectedPayload);
+    expect(TransportConnectedEventPayloadSchema.parse({})).toEqual({});
+    expect(
+      TransportConnectedEventPayloadSchema.safeParse({
+        ...connectedPayload,
+        extra: 'rejected',
+      }).success,
+    ).toBe(false);
+
+    const transportConnected = TransportPushEventSchema.parse({
+      event: 'connected',
+      payload: connectedPayload,
+      timestamp: '2026-12-06T12:00:00.000Z',
+    });
+    expect(transportConnected.event).toBe('connected');
+
+    const rpcConnected = RpcPushEventSchema.parse({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'connected',
+      payload: connectedPayload,
+      timestamp: '2026-12-06T12:00:00.000Z',
+    });
+    expect(rpcConnected.event).toBe('connected');
   });
 
   it('defines exact Broker Agent HTTP API v1 paths for introspection and all 12 tools', () => {

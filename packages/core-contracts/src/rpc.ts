@@ -29,6 +29,7 @@ import {
   WaSendTextOutputSchema,
 } from './schemas.js';
 import {
+  TransportConnectedEventPayloadSchema,
   TransportDisconnectEventPayloadSchema,
   TransportDownloadMediaInputSchema,
   TransportInboundMessageEventPayloadSchema,
@@ -324,7 +325,7 @@ export function verifyHandshakeHmac(
 }
 
 // ============================================================================
-// Transport RPC Commands (11) & Server-Push Events (5)
+// Transport RPC Commands (11) & Server-Push Events (6)
 // ============================================================================
 
 export const RPC_COMMAND_NAMES = [
@@ -350,6 +351,7 @@ export const RPC_EVENT_NAMES = [
   'inboundMessage',
   'receipt',
   'disconnect',
+  'connected',
 ] as const;
 
 export const RpcEventNameSchema = z.enum(RPC_EVENT_NAMES);
@@ -505,6 +507,13 @@ export const RpcPushEventSchema = z.discriminatedUnion('event', [
     slotId: z.string().min(1),
     event: z.literal('disconnect'),
     payload: TransportDisconnectEventPayloadSchema,
+    timestamp: z.string().min(1),
+  }),
+  z.strictObject({
+    type: z.literal('event'),
+    slotId: z.string().min(1),
+    event: z.literal('connected'),
+    payload: TransportConnectedEventPayloadSchema,
     timestamp: z.string().min(1),
   }),
 ]);
