@@ -52,6 +52,7 @@ import {
   decodeMessageCursor,
   formatSameChatQuoteKey,
   validateBackupFilename,
+  type AccountRecord,
   type AuditEventRecord,
   type AuditSeverity,
   type BackupResult,
@@ -111,6 +112,7 @@ import type {
 export type AccountLinkStreamEvent =
   | { readonly type: 'qr'; readonly qr: string; readonly expiresAt?: string }
   | { readonly type: 'pairingCode'; readonly pairingCode: string }
+  | { readonly type: 'connected'; readonly pnJid?: string; readonly lidJid?: string }
   | { readonly type: 'done' }
   | { readonly type: 'error'; readonly code: ErrorCode; readonly message: string };
 
@@ -272,6 +274,21 @@ function toAgentAlias(alias: Alias): AgentAlias {
   };
 }
 
+function shouldAutoReconnectAccount(account: AccountRecord): boolean {
+  if (
+    account.status === 'unlinked' ||
+    account.status === 'halted' ||
+    account.status === 'unbound'
+  ) {
+    return false;
+  }
+  return (
+    account.status === 'connected' ||
+    account.linkedAt !== null ||
+    account.disconnectReason === 'restart_required'
+  );
+}
+
 /**
  * Authoritative broker business logic shared by the Owner Unix Socket API,
  * Broker Agent HTTP API v1, Transport RPC event pipeline, and outbox dispatcher.
@@ -333,6 +350,26 @@ export class BrokerCore {
         reason: violation.reason,
       },
     });
+  }
+
+  public handleSlotOnline(slotId: string): void {
+    if (this.stopped) {
+      return;
+    }
+    const account = this.store.accounts.getBySlotId(slotId);
+    if (account !== null && shouldAutoReconnectAccount(account)) {
+      void this.slotRpc.connect(slotId, account.id).catch((err: unknown) => {
+        this.logger.warn(
+          {
+            slotId,
+            accountId: account.id,
+            err: err instanceof Error ? err.message : 'unknown',
+          },
+          'Auto-reconnect for bound slot failed',
+        );
+      });
+    }
+    this.triggerOutboxDispatch();
   }
 
   public handleTransportEvent(authenticatedSlotId: string, event: RpcPushEvent): void {
@@ -542,6 +579,53 @@ export class BrokerCore {
             },
           });
         }
+        return;
+      }
+      case 'connected': {
+        let updated: AccountRecord;
+        try {
+          updated = this.store.accounts.update(account.id, {
+            status: 'connected',
+            disconnectReason: null,
+            linkedAt: account.linkedAt ?? event.timestamp,
+            ...(event.payload.pnJid !== undefined ? { pnJid: event.payload.pnJid } : {}),
+            ...(event.payload.lidJid !== undefined ? { lidJid: event.payload.lidJid } : {}),
+          });
+        } catch (err) {
+          this.logger.error(
+            {
+              slotId: authenticatedSlotId,
+              accountId: account.id,
+              err: err instanceof Error ? err.message : 'unknown',
+            },
+            'Failed to apply transport connected event to account',
+          );
+          if (isGatewayError(err)) {
+            this.emitLinkEvent(account.id, {
+              type: 'error',
+              code: err.code,
+              message: err.message,
+            });
+          }
+          return;
+        }
+        this.store.audit.append({
+          severity: 'info',
+          eventType: 'account_connected',
+          actorType: 'transport',
+          actorId: authenticatedSlotId,
+          accountId: updated.id,
+          metadata: {
+            hasPnJid: updated.pnJid !== null,
+            hasLidJid: updated.lidJid !== null,
+          },
+        });
+        this.emitLinkEvent(updated.id, {
+          type: 'connected',
+          ...(updated.pnJid !== null ? { pnJid: updated.pnJid } : {}),
+          ...(updated.lidJid !== null ? { lidJid: updated.lidJid } : {}),
+        });
+        this.triggerOutboxDispatch();
         return;
       }
     }

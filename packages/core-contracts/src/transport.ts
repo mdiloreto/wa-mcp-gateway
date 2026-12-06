@@ -267,6 +267,12 @@ export const TransportDisconnectEventPayloadSchema = z.strictObject({
 });
 export type TransportDisconnectEventPayload = z.infer<typeof TransportDisconnectEventPayloadSchema>;
 
+export const TransportConnectedEventPayloadSchema = z.strictObject({
+  pnJid: z.string().min(1).optional(),
+  lidJid: z.string().min(1).optional(),
+});
+export type TransportConnectedEventPayload = z.infer<typeof TransportConnectedEventPayloadSchema>;
+
 export const TransportPushEventSchema = z.discriminatedUnion('event', [
   z.strictObject({
     event: z.literal('qr'),
@@ -291,6 +297,11 @@ export const TransportPushEventSchema = z.discriminatedUnion('event', [
   z.strictObject({
     event: z.literal('disconnect'),
     payload: TransportDisconnectEventPayloadSchema,
+    timestamp: z.string().min(1),
+  }),
+  z.strictObject({
+    event: z.literal('connected'),
+    payload: TransportConnectedEventPayloadSchema,
     timestamp: z.string().min(1),
   }),
 ]);

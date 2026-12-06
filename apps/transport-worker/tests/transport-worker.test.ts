@@ -346,7 +346,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
     expect(broker.authFailures.length).toBe(1);
   });
 
-  it('authenticates via HMAC-SHA256, dispatches all 11 RPC commands, verifies blobStream SHA-256, routes downloads through proxy, and pushes all 5 events', async () => {
+  it('authenticates via HMAC-SHA256, dispatches all 11 RPC commands, verifies blobStream SHA-256, routes downloads through proxy, and pushes all 6 events', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'wa-worker-e2e-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
@@ -614,7 +614,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
     const reassembled = Buffer.concat(broker.downloadedBlobs.get('dl-stream-1') ?? []);
     expect(reassembled.equals(proxyAndUpstream.payload)).toBe(true);
 
-    // Emit receipt and disconnect events to verify all 5 push event types
+    // Emit receipt and disconnect events to verify all 6 push event types
     sockets[0]?.emit('messages.update', [
       {
         key: { id: 'MSG-RPC-1', remoteJid: '15559998888@s.whatsapp.net', fromMe: true },
@@ -629,7 +629,14 @@ describe('transport-worker authenticated slot RPC integration', () => {
     });
 
     // Wait deterministically for push events to flush over TCP
-    const expectedEvents = new Set(['qr', 'pairingCode', 'inboundMessage', 'receipt', 'disconnect']);
+    const expectedEvents = new Set([
+      'qr',
+      'pairingCode',
+      'connected',
+      'inboundMessage',
+      'receipt',
+      'disconnect',
+    ]);
     for (let i = 0; i < 50; i += 1) {
       const seen = new Set(broker.events.map((e) => e.event));
       if ([...expectedEvents].every((k) => seen.has(k))) break;

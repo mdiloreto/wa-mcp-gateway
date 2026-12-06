@@ -321,7 +321,9 @@ describe('BaileysAccountTransport', () => {
       text: 'hello world',
     });
     expect(written).toEqual({ outcome: 'written' });
-    expect(events).toHaveLength(0);
+    expect(events.filter((e) => e.event === 'receipt')).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.event).toBe('connected');
     expect(fakeSocket.relayed).toHaveLength(1);
 
     // Duplicate outboxId rejected before relay
@@ -994,6 +996,95 @@ describe('BaileysAccountTransport', () => {
     expect('participantJid' in (dmPayload ?? {})).toBe(false);
     expect('participantAltJid' in (dmPayload ?? {})).toBe(false);
     expect('quotedMessageId' in (dmPayload ?? {})).toBe(false);
+  });
+
+  it('emits connected event with normalized pnJid and lidJid on open, including after 515 restart_required reconnect', async () => {
+    const authDir = await makeTempDir();
+    const sockets: FakeSocketController[] = [];
+    const scheduled: { delayMs: number; fn: () => void }[] = [];
+    const events: TransportPushEvent[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      socketFactory: (cfg) => {
+        const ctrl = createFakeSocket();
+        if (sockets.length === 0) {
+          // First socket during pairing has device-suffixed user JIDs on reconnect, none yet
+          (ctrl.socket as { user?: { id?: string; lid?: string } }).user = undefined;
+        } else if (sockets.length === 1) {
+          // Reconnected socket after 515 exposes device-suffixed PN and LID
+          (ctrl.socket as { user?: { id?: string; lid?: string } }).user = {
+            id: '5491167243055:6@S.WHATSAPP.NET',
+            lid: '180075194519755:6@LID',
+          };
+        } else {
+          // Third socket omits sock.user so transport falls back to authStore.creds.me
+          (ctrl.socket as { user?: { id?: string; lid?: string } }).user = undefined;
+          cfg.auth.creds.me = {
+            id: '5491167243055:9@s.whatsapp.net',
+            lid: '180075194519755:9@lid',
+          };
+        }
+        sockets.push(ctrl);
+        return ctrl.socket;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        scheduled.push({ delayMs, fn });
+        return scheduled.length as unknown as TimerHandle;
+      },
+      cancelReconnect: () => {
+        // manual scheduler
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    await transport.linkQr();
+    sockets[0]?.emit('connection.update', { qr: '2@PAIRING-QR' });
+
+    // Pairing triggers WA stream error 515 (restart_required)
+    const err515 = Object.assign(new Error('restart required'), { output: { statusCode: 515 } });
+    sockets[0]?.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: err515 },
+    });
+    await waitFor(
+      () => events.some((e) => e.event === 'disconnect'),
+      '515 disconnect event emitted',
+    );
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]?.delayMs).toBe(0);
+
+    // Run scheduled reconnect and open the new socket
+    scheduled[0]?.fn();
+    await waitFor(() => sockets.length === 2, 'reconnected socket created');
+    sockets[1]?.emit('connection.update', { connection: 'open' });
+
+    const connectedEvents = events.filter((e) => e.event === 'connected');
+    expect(connectedEvents).toHaveLength(1);
+    expect(connectedEvents[0]?.payload).toEqual({
+      pnJid: '5491167243055@s.whatsapp.net',
+      lidJid: '180075194519755@lid',
+    });
+
+    // Calling connect() while already open re-emits connected without tearing down socket
+    await transport.connect();
+    expect(sockets).toHaveLength(2);
+    expect(events.filter((e) => e.event === 'connected')).toHaveLength(2);
+
+    // Disconnect and reconnect with fallback to authStore.creds.me
+    await transport.disconnect();
+    await transport.connect();
+    expect(sockets).toHaveLength(3);
+    sockets[2]?.emit('connection.update', { connection: 'open' });
+
+    const allConnected = events.filter((e) => e.event === 'connected');
+    expect(allConnected).toHaveLength(3);
+    expect(allConnected[2]?.payload).toEqual({
+      pnJid: '5491167243055@s.whatsapp.net',
+      lidJid: '180075194519755@lid',
+    });
   });
 });
 

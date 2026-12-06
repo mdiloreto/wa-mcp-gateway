@@ -100,8 +100,8 @@ export class BrokerDaemon {
       onEvent: (slotId, event) => {
         coreRef?.handleTransportEvent(slotId, event);
       },
-      onSlotOnline: () => {
-        coreRef?.triggerOutboxDispatch();
+      onSlotOnline: (slotId) => {
+        coreRef?.handleSlotOnline(slotId);
       },
       onSecurityViolation: (violation) => {
         coreRef?.handleSlotSecurityViolation(violation);
