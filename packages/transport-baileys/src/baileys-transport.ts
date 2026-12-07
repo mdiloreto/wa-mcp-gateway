@@ -128,6 +128,7 @@ export interface BaileysTransportConfig {
   readonly downloadMediaStream?: DownloadMediaStreamFn;
   readonly initialBackoffMs?: number;
   readonly maxBackoffMs?: number;
+  readonly haltedRetryMs?: number;
   readonly connectTimeoutMs?: number;
   readonly relayTimeoutMs?: number;
   readonly seenOutboxTtlMs?: number;
@@ -141,6 +142,7 @@ export interface BaileysTransportConfig {
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_HALTED_RETRY_MS = 300_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 45_000;
 const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
 const DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
@@ -340,6 +342,7 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly downloadMediaStream: DownloadMediaStreamFn;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly haltedRetryMs: number;
   private readonly connectTimeoutMs: number;
   private readonly relayTimeoutMs: number;
   private readonly maxInboundCacheSize: number;
@@ -384,6 +387,7 @@ export class BaileysAccountTransport implements AccountTransport {
     this.downloadMediaStream = config.downloadMediaStream ?? this.defaultDownloadMediaStream.bind(this);
     this.initialBackoffMs = config.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
     this.maxBackoffMs = config.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.haltedRetryMs = config.haltedRetryMs ?? DEFAULT_HALTED_RETRY_MS;
     this.connectTimeoutMs = config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.relayTimeoutMs = config.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS;
     this.maxInboundCacheSize = config.maxInboundCacheSize ?? DEFAULT_MAX_INBOUND_CACHE_SIZE;
@@ -1364,6 +1368,9 @@ export class BaileysAccountTransport implements AccountTransport {
           payload: { disconnect, quarantined: false },
           timestamp: this.isoNow(),
         });
+        if (disconnect.code !== 440 && this.authStore.creds.registered) {
+          this.scheduleReconnectAttempt(this.haltedRetryMs);
+        }
         break;
       }
       case 'halt_quarantine_unlink': {
@@ -1443,7 +1450,11 @@ export class BaileysAccountTransport implements AccountTransport {
     this.clearReconnectTimer();
     this.reconnectTimer = this.scheduleReconnect(() => {
       this.reconnectTimer = null;
-      if (this.state === 'reconnecting' && !this.intentionalDisconnect) {
+      if (this.intentionalDisconnect || this.state === 'closed') {
+        return;
+      }
+      if (this.state === 'reconnecting' || this.state === 'halted') {
+        this.state = 'reconnecting';
         void this.openSocket().catch((error: unknown) => {
           this.logger.error(
             { err: error instanceof Error ? error.message : 'unknown' },
