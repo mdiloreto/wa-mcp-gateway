@@ -713,6 +713,103 @@ describe('Egress Proxy end-to-end TCP server', () => {
       reason: 'domain_not_allowed',
     });
   });
+
+  it('returns HTTP 503 for transient dns_resolution_failed while preserving HTTP 403 for policy denials', async () => {
+    let dialCount = 0;
+    let dnsMode: 'transient_fail' | 'private_ip' | 'no_records' = 'transient_fail';
+
+    const makeDnsErr = (code: string): NodeJS.ErrnoException => {
+      const err = new Error(code) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
+    };
+
+    const { port, logs, proxy } = await startProxy({
+      resolver: {
+        resolve4: () => {
+          if (dnsMode === 'transient_fail') {
+            return Promise.reject(makeDnsErr('EAI_AGAIN'));
+          }
+          if (dnsMode === 'private_ip') {
+            return Promise.resolve(['10.0.0.5']);
+          }
+          return Promise.reject(makeNoDataError());
+        },
+        resolve6: () => {
+          if (dnsMode === 'transient_fail') {
+            return Promise.reject(makeDnsErr('ETIMEOUT'));
+          }
+          return Promise.reject(makeNoDataError());
+        },
+      },
+      dialer: () => {
+        dialCount += 1;
+        return Promise.reject(new Error('must never dial'));
+      },
+    });
+
+    // 1. Transient DNS outage -> HTTP 503 Service Unavailable
+    const transientRes = await sendRawRequestAndReadResponse(
+      port,
+      'CONNECT web.whatsapp.com:443 HTTP/1.1\r\n\r\n',
+    );
+    expect(transientRes).toContain('HTTP/1.1 503 Service Unavailable\r\n');
+    expect(logs.at(-1)).toMatchObject({
+      domain: 'web.whatsapp.com',
+      port: 443,
+      decision: 'deny',
+      status: 503,
+      reason: 'dns_resolution_failed',
+    });
+    expect(proxy.getActiveTunnelCount()).toBe(0);
+
+    // 2. Private IP DNS answer -> HTTP 403 Forbidden
+    dnsMode = 'private_ip';
+    const privateIpRes = await sendRawRequestAndReadResponse(
+      port,
+      'CONNECT web.whatsapp.com:443 HTTP/1.1\r\n\r\n',
+    );
+    expect(privateIpRes).toContain('HTTP/1.1 403 Forbidden\r\n');
+    expect(logs.at(-1)).toMatchObject({
+      domain: 'web.whatsapp.com',
+      port: 443,
+      decision: 'deny',
+      status: 403,
+      reason: 'non_global_unicast_ip',
+    });
+
+    // 3. No valid DNS records (ENODATA) -> HTTP 403 Forbidden
+    dnsMode = 'no_records';
+    const noRecordsRes = await sendRawRequestAndReadResponse(
+      port,
+      'CONNECT web.whatsapp.com:443 HTTP/1.1\r\n\r\n',
+    );
+    expect(noRecordsRes).toContain('HTTP/1.1 403 Forbidden\r\n');
+    expect(logs.at(-1)).toMatchObject({
+      domain: 'web.whatsapp.com',
+      port: 443,
+      decision: 'deny',
+      status: 403,
+      reason: 'dns_no_valid_ips',
+    });
+
+    // 4. Non-allowlisted domain -> HTTP 403 Forbidden
+    const blockedDomainRes = await sendRawRequestAndReadResponse(
+      port,
+      'CONNECT evil.example:443 HTTP/1.1\r\n\r\n',
+    );
+    expect(blockedDomainRes).toContain('HTTP/1.1 403 Forbidden\r\n');
+    expect(logs.at(-1)).toMatchObject({
+      domain: 'evil.example',
+      port: 443,
+      decision: 'deny',
+      status: 403,
+      reason: 'domain_not_allowed',
+    });
+
+    expect(dialCount).toBe(0);
+    expect(proxy.getActiveTunnelCount()).toBe(0);
+  });
 });
 
 describe('main.ts env configuration', () => {

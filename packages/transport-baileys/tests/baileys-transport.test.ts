@@ -1086,6 +1086,342 @@ describe('BaileysAccountTransport', () => {
       lidJid: '180075194519755@lid',
     });
   });
+
+  it('triggers connecting watchdog for registered sessions when reconnect hangs silently and recovers once network returns', async () => {
+    const authDir = await makeTempDir();
+    const sockets: FakeSocketController[] = [];
+    const reconnectTimers: { id: number; delayMs: number; fn: () => void; cancelled: boolean }[] = [];
+    const watchdogTimers: { id: number; delayMs: number; fn: () => void; cancelled: boolean }[] = [];
+    const events: TransportPushEvent[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      initialBackoffMs: 1_000,
+      maxBackoffMs: 4_000,
+      connectTimeoutMs: 45_000,
+      socketFactory: (cfg) => {
+        // Simulate an already-registered (linked) session
+        cfg.auth.creds.registered = true;
+        const ctrl = createFakeSocket();
+        sockets.push(ctrl);
+        return ctrl.socket;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        const entry = { id: reconnectTimers.length + 1, delayMs, fn, cancelled: false };
+        reconnectTimers.push(entry);
+        return entry.id as unknown as TimerHandle;
+      },
+      cancelReconnect: (handle) => {
+        const target = reconnectTimers.find((t) => (t.id as unknown as TimerHandle) === handle);
+        if (target !== undefined) {
+          target.cancelled = true;
+        }
+      },
+      scheduleConnectTimeout: (fn, delayMs) => {
+        const entry = { id: watchdogTimers.length + 1, delayMs, fn, cancelled: false };
+        watchdogTimers.push(entry);
+        return entry.id as unknown as TimerHandle;
+      },
+      cancelConnectTimeout: (handle) => {
+        const target = watchdogTimers.find((t) => (t.id as unknown as TimerHandle) === handle);
+        if (target !== undefined) {
+          target.cancelled = true;
+        }
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    // Initial connect opens cleanly and cancels its connecting watchdog
+    await transport.connect();
+    expect(sockets).toHaveLength(1);
+    expect(watchdogTimers).toHaveLength(1);
+    expect(watchdogTimers[0]?.delayMs).toBe(45_000);
+    expect(watchdogTimers[0]?.cancelled).toBe(false);
+
+    sockets[0]?.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+    expect(watchdogTimers[0]?.cancelled).toBe(true);
+
+    // Overnight drop: 408 timed_out schedules reconnect after 1000ms
+    const err408 = Object.assign(new Error('timed out'), { output: { statusCode: 408 } });
+    sockets[0]?.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: err408 },
+    });
+    await waitFor(() => reconnectTimers.length === 1, 'initial 408 reconnect scheduled');
+    expect(reconnectTimers[0]?.delayMs).toBe(1_000);
+
+    // Reconnect attempt opens socket #2 while internet is still down; Baileys hangs silently (no open/close)
+    reconnectTimers[0]?.fn();
+    await waitFor(() => sockets.length === 2, 'second socket opened');
+    expect(transport.getState()).toBe('connecting');
+    expect(watchdogTimers).toHaveLength(2);
+    expect(watchdogTimers[1]?.cancelled).toBe(false);
+
+    // Connecting watchdog fires -> tears down stuck socket #2, emits transient 408 disconnect, backs off to 2000ms
+    const disconnectEventsBefore = events.filter((e) => e.event === 'disconnect').length;
+    watchdogTimers[1]?.fn();
+    await waitFor(
+      () => events.filter((e) => e.event === 'disconnect').length > disconnectEventsBefore,
+      'watchdog disconnect event emitted',
+    );
+    expect(sockets[1]?.ended).toBe(true);
+    expect(transport.getState()).toBe('reconnecting');
+    expect(events.at(-1)).toMatchObject({
+      event: 'disconnect',
+      payload: {
+        disconnect: { code: 408, reason: 'timed_out', action: 'reconnect_backoff', ownerAlert: false },
+        quarantined: false,
+      },
+    });
+    expect(reconnectTimers).toHaveLength(2);
+    expect(reconnectTimers[1]?.delayMs).toBe(2_000);
+
+    // Network returns -> next backoff attempt opens socket #3 and connects cleanly
+    reconnectTimers[1]?.fn();
+    await waitFor(() => sockets.length === 3, 'third socket opened');
+    expect(watchdogTimers).toHaveLength(3);
+    expect(watchdogTimers[2]?.cancelled).toBe(false);
+
+    sockets[2]?.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+    expect(watchdogTimers[2]?.cancelled).toBe(true);
+    expect(events.at(-1)?.event).toBe('connected');
+
+    // Verify disconnect() also cancels an armed connecting watchdog
+    await transport.disconnect();
+    await transport.connect();
+    expect(watchdogTimers).toHaveLength(4);
+    expect(watchdogTimers[3]?.cancelled).toBe(false);
+    await transport.disconnect();
+    expect(watchdogTimers[3]?.cancelled).toBe(true);
+  });
+
+  it('does NOT arm the connecting watchdog for unregistered accounts during QR linking', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const watchdogTimers: { delayMs: number; fn: () => void }[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      connectTimeoutMs: 1_000,
+      socketFactory: (cfg) => {
+        expect(cfg.auth.creds.registered).toBe(false);
+        return fakeSocket.socket;
+      },
+      scheduleConnectTimeout: (fn, delayMs) => {
+        watchdogTimers.push({ delayMs, fn });
+        return watchdogTimers.length as unknown as TimerHandle;
+      },
+      cancelConnectTimeout: () => {
+        // no-op
+      },
+    });
+    transports.push(transport);
+
+    await transport.linkQr();
+    expect(transport.getState()).toBe('connecting');
+    expect(watchdogTimers).toHaveLength(0);
+
+    fakeSocket.emit('connection.update', { qr: '2@UNREGISTERED-QR' });
+    expect(transport.getState()).toBe('connecting');
+    expect(watchdogTimers).toHaveLength(0);
+  });
+
+  it('classifies transient network and proxy errors as reconnect_backoff while preserving genuine WhatsApp halts and 401 quarantine', async () => {
+    const authDir = await makeTempDir();
+    const sockets: FakeSocketController[] = [];
+    const scheduled: { delayMs: number; fn: () => void }[] = [];
+    const events: TransportPushEvent[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      initialBackoffMs: 1_000,
+      maxBackoffMs: 30_000,
+      socketFactory: () => {
+        const ctrl = createFakeSocket();
+        sockets.push(ctrl);
+        return ctrl.socket;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        scheduled.push({ delayMs, fn });
+        return scheduled.length as unknown as TimerHandle;
+      },
+      cancelReconnect: () => {
+        // manual scheduler
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    const emitErrorClose = async (error: Error | undefined): Promise<void> => {
+      const active = sockets.at(-1);
+      expect(active).toBeDefined();
+      const eventsBefore = events.length;
+      active?.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: error !== undefined ? { error } : {},
+      });
+      await waitFor(() => events.length > eventsBefore, 'disconnect event emitted');
+    };
+
+    await transport.connect();
+
+    const transientErrors: Error[] = [
+      Object.assign(new Error('getaddrinfo EAI_AGAIN web.whatsapp.com'), { code: 'EAI_AGAIN' }),
+      Object.assign(new Error('getaddrinfo ENOTFOUND web.whatsapp.com'), { code: 'ENOTFOUND' }),
+      new Error('Unexpected server response: 503'),
+      Object.assign(new Error('WebSocket Error (Unexpected server response: 502)'), {
+        output: { statusCode: 502 },
+      }),
+      Object.assign(
+        new Error('WebSocket Error (Proxy connection ended before receiving CONNECT response)'),
+        { output: { statusCode: 500 } },
+      ),
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:3128'), { code: 'ECONNREFUSED' }),
+      new Error('Connection was lost'),
+    ];
+
+    for (const transientErr of transientErrors) {
+      const scheduledBefore = scheduled.length;
+      await emitErrorClose(transientErr);
+      expect(transport.getState()).toBe('reconnecting');
+      expect(scheduled.length).toBe(scheduledBefore + 1);
+      expect(events.at(-1)).toMatchObject({
+        event: 'disconnect',
+        payload: {
+          disconnect: {
+            code: 503,
+            reason: 'service_unavailable',
+            action: 'reconnect_backoff',
+            ownerAlert: false,
+          },
+          quarantined: false,
+        },
+      });
+      const socketsBefore = sockets.length;
+      scheduled.at(-1)?.fn();
+      await waitFor(() => sockets.length > socketsBefore, 'reconnected socket created');
+    }
+
+    // Genuine WhatsApp halt codes (440, 403, 500 bad_session) and unknown non-network errors MUST still halt_alert
+    const haltCases: { error: Error; expectedCode: number | 'unknown' }[] = [
+      { error: Object.assign(new Error('conflict'), { output: { statusCode: 440 } }), expectedCode: 440 },
+      { error: Object.assign(new Error('forbidden'), { output: { statusCode: 403 } }), expectedCode: 403 },
+      { error: Object.assign(new Error('bad session'), { output: { statusCode: 500 } }), expectedCode: 500 },
+      { error: new Error('unclassified internal bug'), expectedCode: 'unknown' },
+    ];
+
+    for (const { error, expectedCode } of haltCases) {
+      const scheduledBefore = scheduled.length;
+      await emitErrorClose(error);
+      expect(transport.getState()).toBe('halted');
+      expect(scheduled.length).toBe(scheduledBefore);
+      expect(events.at(-1)).toMatchObject({
+        event: 'disconnect',
+        payload: {
+          disconnect: {
+            code: expectedCode,
+            action: 'halt_alert',
+            ownerAlert: true,
+          },
+          quarantined: false,
+        },
+      });
+      await transport.connect();
+    }
+
+    // Genuine WhatsApp 401 still triggers halt_quarantine_unlink
+    sockets.at(-1)?.emit('creds.update', { registered: true });
+    await waitFor(() => fileExists(join(authDir, CREDS_FILENAME)), 'creds persisted before 401');
+    const scheduledBefore401 = scheduled.length;
+    await emitErrorClose(Object.assign(new Error('logged out'), { output: { statusCode: 401 } }));
+    expect(transport.getState()).toBe('halted');
+    expect(scheduled.length).toBe(scheduledBefore401);
+    expect(events.at(-1)).toMatchObject({
+      event: 'disconnect',
+      payload: {
+        disconnect: {
+          code: 401,
+          reason: 'logged_out',
+          action: 'halt_quarantine_unlink',
+          ownerAlert: true,
+        },
+        quarantined: true,
+      },
+    });
+  });
+
+  it('reschedules exponential backoff when openSocket() rejects during scheduleReconnectAttempt and recovers cleanly', async () => {
+    const authDir = await makeTempDir();
+    const sockets: FakeSocketController[] = [];
+    const scheduled: { delayMs: number; fn: () => void }[] = [];
+    const events: TransportPushEvent[] = [];
+    let factoryCalls = 0;
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      initialBackoffMs: 1_000,
+      maxBackoffMs: 4_000,
+      socketFactory: () => {
+        factoryCalls += 1;
+        // Fail reconnect attempts #2 and #3, succeed on #1 and #4
+        if (factoryCalls === 2 || factoryCalls === 3) {
+          throw new Error(`socket factory transient failure #${factoryCalls}`);
+        }
+        const ctrl = createFakeSocket();
+        sockets.push(ctrl);
+        return ctrl.socket;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        scheduled.push({ delayMs, fn });
+        return scheduled.length as unknown as TimerHandle;
+      },
+      cancelReconnect: () => {
+        // manual scheduler
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    await transport.connect();
+    expect(sockets).toHaveLength(1);
+    sockets[0]?.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+
+    // Disconnect triggers first backoff (1000ms)
+    sockets[0]?.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: Object.assign(new Error('timed out'), { output: { statusCode: 408 } }) },
+    });
+    await waitFor(() => scheduled.length === 1, 'first reconnect scheduled');
+    expect(scheduled[0]?.delayMs).toBe(1_000);
+
+    // Attempt #2 rejects inside openSocket() -> must reschedule at 2000ms instead of stranding
+    scheduled[0]?.fn();
+    await waitFor(() => scheduled.length === 2, 'rescheduled after first openSocket rejection');
+    expect(transport.getState()).toBe('reconnecting');
+    expect(scheduled[1]?.delayMs).toBe(2_000);
+
+    // Attempt #3 also rejects inside openSocket() -> must reschedule capped at 4000ms
+    scheduled[1]?.fn();
+    await waitFor(() => scheduled.length === 3, 'rescheduled after second openSocket rejection');
+    expect(transport.getState()).toBe('reconnecting');
+    expect(scheduled[2]?.delayMs).toBe(4_000);
+
+    // Attempt #4 succeeds and transitions to open
+    scheduled[2]?.fn();
+    await waitFor(() => sockets.length === 2, 'recovery socket created');
+    expect(transport.getState()).toBe('connecting');
+    sockets[1]?.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+    expect(events.at(-1)?.event).toBe('connected');
+  });
 });
 
 describe('mapInboundWAMessage alt-JID and quotedMessageId extraction', () => {
