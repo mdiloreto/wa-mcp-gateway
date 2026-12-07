@@ -35,7 +35,7 @@ export interface BrokerDaemonOptions {
   readonly commandTimeoutMs?: number;
   readonly dispatchPollIntervalMs?: number;
   readonly gcIntervalMs?: number;
-  readonly accountDownAlert?: { accountId: string; thresholdMs?: number; checkIntervalMs?: number };
+  readonly accountDownAlert?: { accountId: string; thresholdMs: number };
   readonly runStartupRecovery?: boolean;
   readonly logLevel?: string;
   readonly logDestination?: DestinationStream;
@@ -45,7 +45,6 @@ export interface BrokerDaemonOptions {
 const DEFAULT_DISPATCH_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_GC_INTERVAL_MS = 60_000;
 const DEFAULT_ACCOUNT_DOWN_ALERT_INTERVAL_MS = 60_000;
-const DEFAULT_ACCOUNT_DOWN_ALERT_THRESHOLD_MS = 600_000;
 
 /**
  * Top-level Broker Daemon process orchestrator.
@@ -64,7 +63,6 @@ export class BrokerDaemon {
 
   private readonly dispatchPollIntervalMs: number;
   private readonly gcIntervalMs: number;
-  private readonly accountDownAlertIntervalMs: number;
   private readonly runStartupRecoveryOnStart: boolean;
   private readonly accountDownAlerter: AccountDownAlerter | null;
   private dispatchTimer: ReturnType<typeof setInterval> | null = null;
@@ -147,8 +145,6 @@ export class BrokerDaemon {
     this.dispatchPollIntervalMs =
       options.dispatchPollIntervalMs ?? DEFAULT_DISPATCH_POLL_INTERVAL_MS;
     this.gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
-    this.accountDownAlertIntervalMs =
-      options.accountDownAlert?.checkIntervalMs ?? DEFAULT_ACCOUNT_DOWN_ALERT_INTERVAL_MS;
     this.accountDownAlerter =
       options.accountDownAlert !== undefined
         ? new AccountDownAlerter({
@@ -156,8 +152,7 @@ export class BrokerDaemon {
             slotRpc: this.slotRpc,
             logger: this.logger,
             alertAccountId: options.accountDownAlert.accountId,
-            thresholdMs:
-              options.accountDownAlert.thresholdMs ?? DEFAULT_ACCOUNT_DOWN_ALERT_THRESHOLD_MS,
+            thresholdMs: options.accountDownAlert.thresholdMs,
           })
         : null;
     this.runStartupRecoveryOnStart = options.runStartupRecovery ?? true;
@@ -202,7 +197,7 @@ export class BrokerDaemon {
       this.gcTimer.unref();
     }
 
-    if (this.accountDownAlerter !== null && this.accountDownAlertIntervalMs > 0) {
+    if (this.accountDownAlerter !== null) {
       const accountDownAlerter = this.accountDownAlerter;
       this.accountDownAlertTimer = setInterval(() => {
         if (this.accountDownAlertCheckRunning) {
@@ -220,7 +215,7 @@ export class BrokerDaemon {
           .finally(() => {
             this.accountDownAlertCheckRunning = false;
           });
-      }, this.accountDownAlertIntervalMs);
+      }, DEFAULT_ACCOUNT_DOWN_ALERT_INTERVAL_MS);
       this.accountDownAlertTimer.unref();
     }
 

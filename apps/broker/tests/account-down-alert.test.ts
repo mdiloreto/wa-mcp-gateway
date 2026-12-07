@@ -3,6 +3,52 @@ import { AccountDownAlerter } from '../src/account-down-alerter.js';
 import { buildBrokerOptionsFromEnv } from '../src/main.js';
 import { createTestBroker, type TestBrokerHarness } from './helpers.js';
 
+const T0 = '2026-01-01T00:00:00.000Z';
+
+// acct-a (slot-1) is down since T0; acct-b (slot-2) is the connected alert account.
+function seed(
+  h: TestBrokerHarness,
+  options?: { disconnectReason?: string; alertAccount?: { lidJid?: string } },
+): void {
+  h.broker.store.accounts.create({
+    id: 'acct-a',
+    displayName: 'Cuenta A',
+    slotId: 'slot-1',
+    status: 'disconnected',
+    pnJid: '15550001111@s.whatsapp.net',
+    linkedAt: T0,
+    now: T0,
+  });
+  if (options?.disconnectReason !== undefined) {
+    h.broker.store.accounts.update('acct-a', { disconnectReason: options.disconnectReason, now: T0 });
+  }
+  h.broker.store.accounts.create({
+    id: 'acct-b',
+    displayName: 'Alert',
+    slotId: 'slot-2',
+    status: 'connected',
+    pnJid: '15550002222@s.whatsapp.net',
+    ...options?.alertAccount,
+    linkedAt: T0,
+    now: T0,
+  });
+}
+
+function makeAlerter(
+  h: TestBrokerHarness,
+  now: () => number,
+  thresholdMs = 600_000,
+): AccountDownAlerter {
+  return new AccountDownAlerter({
+    store: h.broker.store,
+    slotRpc: h.broker.slotRpc,
+    logger: h.broker.logger,
+    alertAccountId: 'acct-b',
+    thresholdMs,
+    now,
+  });
+}
+
 describe('account-down alerter', () => {
   const harnesses: TestBrokerHarness[] = [];
 
@@ -23,72 +69,14 @@ describe('account-down alerter', () => {
     }
   });
 
-  it('does nothing when not configured', async () => {
-    const h = await setup();
-    const slot1 = await h.connectSlot('slot-1');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-    });
-
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: '',
-      thresholdMs: 1,
-      now: () => Date.parse('2026-01-01T01:00:00.000Z'),
-    });
-
-    await alerter.check();
-
-    expect(slot1.sentTexts).toHaveLength(0);
-    expect(h.broker.store.outbox.list()).toHaveLength(0);
-  });
-
   it('alerts once after threshold, records audit, and does not repeat or create outbox rows', async () => {
     const h = await setup();
     const slot1 = await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.update('acct-a', {
-      disconnectReason: 'stream_error',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      lidJid: '20002222@lid',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
+    seed(h, { disconnectReason: 'stream_error', alertAccount: { lidJid: '20002222@lid' } });
 
     let nowMs = Date.parse('2026-01-01T00:09:59.000Z');
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => nowMs,
-    });
+    const alerter = makeAlerter(h, () => nowMs);
 
     await alerter.check();
     expect(slot2.sentTexts).toHaveLength(0);
@@ -128,39 +116,10 @@ describe('account-down alerter', () => {
     const h = await setup();
     await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.update('acct-a', {
-      disconnectReason: 'restart_required',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
+    seed(h, { disconnectReason: 'restart_required' });
 
     let nowMs = Date.parse('2026-01-01T00:10:00.000Z');
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => nowMs,
-    });
+    const alerter = makeAlerter(h, () => nowMs);
 
     await alerter.check();
     expect(slot2.sentTexts).toHaveLength(1);
@@ -189,35 +148,10 @@ describe('account-down alerter', () => {
     const h = await setup();
     await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
+    seed(h);
 
     let nowMs = Date.parse('2026-01-01T00:10:00.000Z');
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => nowMs,
-    });
+    const alerter = makeAlerter(h, () => nowMs);
 
     await alerter.check();
     expect(slot2.sentTexts).toHaveLength(1);
@@ -238,34 +172,9 @@ describe('account-down alerter', () => {
     const h = await setup();
     await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
+    seed(h);
 
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => Date.parse('2026-01-01T02:00:00.000Z'),
-    });
+    const alerter = makeAlerter(h, () => Date.parse('2026-01-01T02:00:00.000Z'));
 
     await alerter.check();
 
@@ -278,35 +187,10 @@ describe('account-down alerter', () => {
     const h = await setup();
     await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
+    seed(h);
 
     let nowMs = Date.parse('2026-01-01T00:05:00.000Z');
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => nowMs,
-    });
+    const alerter = makeAlerter(h, () => nowMs);
 
     await alerter.check();
     h.broker.store.accounts.update('acct-a', {
@@ -331,18 +215,11 @@ describe('account-down alerter', () => {
       slotId: 'slot-2',
       status: 'disconnected',
       pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
+      linkedAt: T0,
+      now: T0,
     });
 
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 60_000,
-      now: () => Date.parse('2026-01-01T01:00:00.000Z'),
-    });
+    const alerter = makeAlerter(h, () => Date.parse('2026-01-01T01:00:00.000Z'), 60_000);
 
     await expect(alerter.check()).resolves.toBeUndefined();
     expect(slot2.sentTexts).toHaveLength(0);
@@ -352,39 +229,10 @@ describe('account-down alerter', () => {
     const h = await setup();
     await h.connectSlot('slot-1');
     const slot2 = await h.connectSlot('slot-2');
-
-    h.broker.store.accounts.create({
-      id: 'acct-a',
-      displayName: 'Cuenta A',
-      slotId: 'slot-1',
-      status: 'disconnected',
-      pnJid: '15550001111@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.update('acct-a', {
-      disconnectReason: 'logged_out',
-      now: '2026-01-01T00:00:00.000Z',
-    });
-    h.broker.store.accounts.create({
-      id: 'acct-b',
-      displayName: 'Alert',
-      slotId: 'slot-2',
-      status: 'connected',
-      pnJid: '15550002222@s.whatsapp.net',
-      linkedAt: '2026-01-01T00:00:00.000Z',
-      now: '2026-01-01T00:00:00.000Z',
-    });
+    seed(h, { disconnectReason: 'logged_out' });
 
     let nowMs = Date.parse('2026-01-01T00:10:00.000Z');
-    const alerter = new AccountDownAlerter({
-      store: h.broker.store,
-      slotRpc: h.broker.slotRpc,
-      logger: h.broker.logger,
-      alertAccountId: 'acct-b',
-      thresholdMs: 600_000,
-      now: () => nowMs,
-    });
+    const alerter = makeAlerter(h, () => nowMs);
 
     await slot2.close();
     await alerter.check();

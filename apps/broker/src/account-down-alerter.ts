@@ -33,10 +33,6 @@ type AccountRecord = ReturnType<DurableStore['accounts']['list']>[number];
 
 const DOWN_STATUSES = new Set(['disconnected', 'connecting', 'halted', 'unlinked']);
 
-function isDownStatus(status: string): boolean {
-  return DOWN_STATUSES.has(status);
-}
-
 function minutesSince(downSinceMs: number, nowMs: number): number {
   return Math.max(0, Math.floor((nowMs - downSinceMs) / 60_000));
 }
@@ -76,7 +72,7 @@ export class AccountDownAlerter {
   private readonly thresholdMs: number;
   private readonly now: () => number;
   private readonly tracked = new Map<string, TrackedDownAccount>();
-  private disabled = false;
+  private warnedMissing = false;
 
   public constructor(options: AccountDownAlerterOptions) {
     this.store = options.store;
@@ -85,29 +81,21 @@ export class AccountDownAlerter {
     this.alertAccountId = options.alertAccountId;
     this.thresholdMs = options.thresholdMs;
     this.now = options.now ?? (() => Date.now());
-
-    const alertAccount = this.store.accounts.getById(this.alertAccountId);
-    if (alertAccount === null) {
-      this.disabled = true;
-      this.logger.warn(
-        { alertAccountId: this.alertAccountId },
-        'Account-down alert account not found; feature disabled',
-      );
-    }
   }
 
   public async check(): Promise<void> {
-    if (this.disabled) {
-      return;
-    }
-
     const nowMs = this.now();
-    const nowIso = new Date(nowMs).toISOString();
     const accounts = this.store.accounts.list();
     const alertAccount = accounts.find((a) => a.id === this.alertAccountId);
 
     if (alertAccount === undefined) {
-      // Deleted after startup; the constructor already warned for the missing-at-start case.
+      if (!this.warnedMissing) {
+        this.warnedMissing = true;
+        this.logger.warn(
+          { alertAccountId: this.alertAccountId },
+          'Account-down alert account not found; no alerts until it exists',
+        );
+      }
       return;
     }
 
@@ -125,11 +113,11 @@ export class AccountDownAlerter {
         continue;
       }
 
-      if (!isDownStatus(account.status)) {
+      if (!DOWN_STATUSES.has(account.status)) {
         const tracked = this.tracked.get(account.id);
         if (tracked?.alerted && account.status === 'connected') {
           // sendRecovery forgets the account only once the text is delivered, so a failure retries.
-          await this.sendRecovery(alertAccount, account, tracked, nowMs, nowIso);
+          await this.sendRecovery(alertAccount, account, tracked, nowMs);
           continue;
         }
         this.tracked.delete(account.id);
@@ -162,17 +150,15 @@ export class AccountDownAlerter {
     text: string,
   ): Promise<boolean> {
     const recipientJid = alertAccount.pnJid ?? alertAccount.lidJid;
-    if (alertAccount.slotId === null || recipientJid === null || alertAccount.status !== 'connected') {
+    if (
+      alertAccount.slotId === null ||
+      recipientJid === null ||
+      alertAccount.status !== 'connected' ||
+      !this.slotRpc.isSlotOnline(alertAccount.slotId)
+    ) {
       this.logger.warn(
         { alertAccountId: this.alertAccountId, downAccountId: aboutAccountId },
         'Owner alert delivery unavailable; will retry',
-      );
-      return false;
-    }
-    if (!this.slotRpc.isSlotOnline(alertAccount.slotId)) {
-      this.logger.warn(
-        { alertAccountId: this.alertAccountId, downAccountId: aboutAccountId },
-        'Owner alert slot offline; will retry',
       );
       return false;
     }
@@ -231,18 +217,11 @@ export class AccountDownAlerter {
     }
 
     tracked.alerted = true;
-    this.store.audit.append({
-      severity: 'info',
-      eventType: 'owner_alert_sent',
-      actorType: 'broker',
-      actorId: 'broker',
-      accountId: downAccount.id,
-      metadata: {
-        kind: 'account_down',
-        downSinceIso,
-        status: downAccount.status,
-        disconnectReason: downAccount.disconnectReason,
-      },
+    this.appendAudit(downAccount.id, {
+      kind: 'account_down',
+      downSinceIso,
+      status: downAccount.status,
+      disconnectReason: downAccount.disconnectReason,
     });
   }
 
@@ -251,7 +230,6 @@ export class AccountDownAlerter {
     recoveredAccount: AccountRecord,
     tracked: TrackedDownAccount,
     nowMs: number,
-    nowIso: string,
   ): Promise<void> {
     const text = buildRecoveryMessage({
       displayName: recoveredAccount.displayName,
@@ -264,18 +242,22 @@ export class AccountDownAlerter {
     }
 
     this.tracked.delete(recoveredAccount.id);
+    this.appendAudit(recoveredAccount.id, {
+      kind: 'account_recovered',
+      downSinceIso: new Date(tracked.downSinceMs).toISOString(),
+      recoveredAtIso: new Date(nowMs).toISOString(),
+      status: recoveredAccount.status,
+    });
+  }
+
+  private appendAudit(accountId: string, metadata: Record<string, unknown>): void {
     this.store.audit.append({
       severity: 'info',
       eventType: 'owner_alert_sent',
       actorType: 'broker',
       actorId: 'broker',
-      accountId: recoveredAccount.id,
-      metadata: {
-        kind: 'account_recovered',
-        downSinceIso: new Date(tracked.downSinceMs).toISOString(),
-        recoveredAtIso: nowIso,
-        status: recoveredAccount.status,
-      },
+      accountId,
+      metadata,
     });
   }
 }

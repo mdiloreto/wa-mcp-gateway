@@ -42,11 +42,8 @@ function parsePositiveIntegerEnv(
     return fallback;
   }
   const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new GatewayError('ERR_VALIDATION', `Invalid positive integer in ${name}`);
-  }
   const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num <= 0) {
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num <= 0) {
     throw new GatewayError('ERR_VALIDATION', `Invalid positive integer in ${name}`);
   }
   return num;
