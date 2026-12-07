@@ -1,9 +1,22 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccountDownAlerter } from '../src/account-down-alerter.js';
 import { buildBrokerOptionsFromEnv } from '../src/main.js';
 import { createTestBroker, type TestBrokerHarness } from './helpers.js';
 
 const T0 = '2026-01-01T00:00:00.000Z';
+
+function seedAlertAccount(h: TestBrokerHarness, extra?: { lidJid?: string }): void {
+  h.broker.store.accounts.create({
+    id: 'acct-b',
+    displayName: 'Alert',
+    slotId: 'slot-2',
+    status: 'connected',
+    pnJid: '15550002222@s.whatsapp.net',
+    ...extra,
+    linkedAt: T0,
+    now: T0,
+  });
+}
 
 // acct-a (slot-1) is down since T0; acct-b (slot-2) is the connected alert account.
 function seed(
@@ -22,16 +35,7 @@ function seed(
   if (options?.disconnectReason !== undefined) {
     h.broker.store.accounts.update('acct-a', { disconnectReason: options.disconnectReason, now: T0 });
   }
-  h.broker.store.accounts.create({
-    id: 'acct-b',
-    displayName: 'Alert',
-    slotId: 'slot-2',
-    status: 'connected',
-    pnJid: '15550002222@s.whatsapp.net',
-    ...options?.alertAccount,
-    linkedAt: T0,
-    now: T0,
-  });
+  seedAlertAccount(h, options?.alertAccount);
 }
 
 function makeAlerter(
@@ -203,6 +207,44 @@ describe('account-down alerter', () => {
 
     expect(slot2.sentTexts).toHaveLength(0);
     expect(h.broker.store.audit.list({ eventType: 'owner_alert_sent' })).toHaveLength(0);
+  });
+
+  it('warns once while the alert account is missing and alerts once it exists', async () => {
+    const h = await setup();
+    await h.connectSlot('slot-1');
+    const slot2 = await h.connectSlot('slot-2');
+    h.broker.store.accounts.create({
+      id: 'acct-a',
+      displayName: 'Cuenta A',
+      slotId: 'slot-1',
+      status: 'disconnected',
+      pnJid: '15550001111@s.whatsapp.net',
+      linkedAt: T0,
+      now: T0,
+    });
+    const warn = vi.spyOn(h.broker.logger, 'warn');
+    try {
+      const alerter = makeAlerter(h, () => Date.parse('2026-01-01T02:00:00.000Z'));
+
+      await alerter.check();
+      await alerter.check();
+
+      expect(slot2.sentTexts).toHaveLength(0);
+      expect(h.broker.store.audit.list({ eventType: 'owner_alert_sent' })).toHaveLength(0);
+      const missingWarns = warn.mock.calls.filter((call) =>
+        String(call[1]).includes('alert account not found'),
+      );
+      expect(missingWarns).toHaveLength(1);
+
+      seedAlertAccount(h);
+      await alerter.check();
+
+      expect(slot2.sentTexts).toHaveLength(1);
+      expect(slot2.sentTexts[0]?.recipientJid).toBe('15550002222@s.whatsapp.net');
+      expect(h.broker.store.audit.list({ eventType: 'owner_alert_sent' })).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('does not alert about the alert account itself', async () => {
