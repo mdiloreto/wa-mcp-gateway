@@ -26,7 +26,7 @@ export async function startTransportWorker(
   const transport = await BaileysAccountTransport.create({
     authDir: config.authDir,
     proxyUrl: config.proxyUrl,
-    waVersion: config.waVersion,
+    ...(config.waVersion !== undefined ? { waVersion: config.waVersion } : {}),
     logger,
     ...transportOverrides,
   });

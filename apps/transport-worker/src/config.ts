@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import {
-  DEFAULT_PINNED_WA_VERSION,
   parseWaVersionString,
   validateProxyUrl,
 } from '@wa-mcp-gateway/transport-baileys';
@@ -14,7 +13,8 @@ export interface TransportWorkerConfig {
   readonly slotSecret: string;
   readonly authDir: string;
   readonly proxyUrl: string;
-  readonly waVersion: WAVersion;
+  /** Explicit operator pin; when omitted the transport resolves the live version. */
+  readonly waVersion?: WAVersion;
   readonly handshakeTimeoutMs: number;
   readonly logLevel: string;
 }
@@ -78,7 +78,7 @@ export async function loadWorkerConfigFromEnv(
   const waVersion =
     rawVersion !== undefined && rawVersion.length > 0
       ? parseWaVersionString(rawVersion)
-      : DEFAULT_PINNED_WA_VERSION;
+      : undefined;
 
   const timeoutRaw = env.RPC_HANDSHAKE_TIMEOUT_MS?.trim();
   const handshakeTimeoutMs =
@@ -100,7 +100,7 @@ export async function loadWorkerConfigFromEnv(
     slotSecret,
     authDir,
     proxyUrl,
-    waVersion,
+    ...(waVersion !== undefined ? { waVersion } : {}),
     handshakeTimeoutMs,
     logLevel,
   };

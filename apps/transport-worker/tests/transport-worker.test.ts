@@ -346,6 +346,30 @@ describe('transport-worker authenticated slot RPC integration', () => {
     expect(broker.authFailures.length).toBe(1);
   });
 
+  it('leaves waVersion undefined unless WA_VERSION is set, so the transport resolves it live', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-cfg-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const secretFile = join(dir, 'slot-1.secret');
+    await writeFile(secretFile, 'slot-1-secret-0123456789abcdef0123456789abcdef\n', { mode: 0o400 });
+    const baseEnv = {
+      SLOT_ID: 'slot-1',
+      BROKER_RPC_HOST: '127.0.0.1',
+      BROKER_RPC_PORT: '9',
+      SLOT_SECRET_FILE: secretFile,
+      AUTH_DIR: join(dir, 'auth'),
+      EGRESS_PROXY_URL: 'http://127.0.0.1:3128',
+    };
+
+    const unset = await loadWorkerConfigFromEnv({ env: baseEnv });
+    expect(unset.waVersion).toBeUndefined();
+    const blank = await loadWorkerConfigFromEnv({ env: { ...baseEnv, WA_VERSION: '  ' } });
+    expect(blank.waVersion).toBeUndefined();
+    const pinned = await loadWorkerConfigFromEnv({
+      env: { ...baseEnv, WA_VERSION: '2.3000.1020000000' },
+    });
+    expect(pinned.waVersion).toEqual([2, 3000, 1020000000]);
+  });
+
   it('authenticates via HMAC-SHA256, dispatches all 11 RPC commands, verifies blobStream SHA-256, routes downloads through proxy, and pushes all 6 events', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'wa-worker-e2e-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));

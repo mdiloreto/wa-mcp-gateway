@@ -8,7 +8,7 @@ This document defines the threat model, trust boundaries, fail-closed policy inv
 | --- | --- | --- |
 | **Owner Plane** | Human operator via host-installed `wa-owner` CLI -> `/run/wa-gateway/owner.sock` (`0600`, owner UID) | Full lifecycle administration (linking accounts, managing aliases/policies/mandates/tokens, approving/resolving outbox items, backups). All 14 sensitive owner operations require operation-bound step-up confirmation. |
 | **Agent Plane** | AI agents / MCP clients -> `apps/mcp-server` (loopback Streamable HTTP or `stdio` bridge) -> Broker Agent HTTP API v1 | Curated 12-tool surface only, zero raw JIDs, zero owner commands, zero broker super-credential. Every JSON-RPC call forwards the caller's 256-bit capability token to `broker`, where `policy-guard` verifies digest, expiry, revocation, `TokenScope`, and account scope on every request. |
-| **Transport Plane** | Pre-provisioned `transport-slot-k` containers (`baileys@7.0.1`) | Highest-risk attack surface (external WhatsApp connectivity + protobuf/media parsing). Isolated per slot (`auth-slot-k`, `rpc-slot-k`, `egress-slot-k`, unique `0400` HMAC secret), read-only root, non-root, `cap_drop: ALL`, egress restricted to `whatsapp.com`/`whatsapp.net:443` via `egress-proxy`. |
+| **Transport Plane** | Pre-provisioned `transport-slot-k` containers (`baileys@7.1.1`) | Highest-risk attack surface (external WhatsApp connectivity + protobuf/media parsing). Isolated per slot (`auth-slot-k`, `rpc-slot-k`, `egress-slot-k`, unique `0400` HMAC secret), read-only root, non-root, `cap_drop: ALL`, egress restricted to `whatsapp.com`/`whatsapp.net:443` via `egress-proxy`. |
 
 ### Dedicated Agent OS User Requirement
 

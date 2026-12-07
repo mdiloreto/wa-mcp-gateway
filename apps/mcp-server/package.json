@@ -23,7 +23,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@wa-mcp-gateway/core-contracts": "0.1.0",
-    "pino": "9.14.0",
+    "pino": "10.4.0",
     "zod": "4.6.7"
   }
 }
