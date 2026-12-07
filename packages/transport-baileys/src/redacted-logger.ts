@@ -67,7 +67,14 @@ export function installConsoleRedaction(): () => void {
   CONSOLE_METHODS.forEach((method, index) => {
     const original = originals[index] as (...args: unknown[]) => void;
     Reflect.set(console, method, (...args: unknown[]): void => {
-      original.apply(console, args.map(redactConsoleArg));
+      if (method === 'table') {
+        // Column filters are meaningless once the data is redacted, and Node rejects a non-array.
+        original.call(console, redactConsoleArg(args[0]));
+      } else if (method === 'assert') {
+        original.call(console, Boolean(args[0]), ...args.slice(1).map(redactConsoleArg));
+      } else {
+        original.apply(console, args.map(redactConsoleArg));
+      }
     });
   });
   const uninstall = (): void => {

@@ -92,14 +92,19 @@ describe('installConsoleRedaction', () => {
     try {
       console.dir(secret);
       console.table(secret);
+      console.table(secret, ['privKey']);
       console.assert(false, secret);
+      console.assert(new Error(''), secret);
     } finally {
       uninstall();
     }
 
     expect(dir.mock.calls).toEqual([['[redacted]']]);
-    expect(table.mock.calls).toEqual([['[redacted]']]);
-    expect(assertSpy.mock.calls).toEqual([[false, '[redacted]']]);
+    expect(table.mock.calls).toEqual([['[redacted]'], ['[redacted]']]);
+    expect(assertSpy.mock.calls).toEqual([
+      [false, '[redacted]'],
+      [true, '[redacted]'],
+    ]);
   });
 
   it('restores the originals on uninstall and does not double-wrap', () => {
