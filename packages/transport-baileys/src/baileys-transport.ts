@@ -32,6 +32,7 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import makeWASocket, {
   downloadMediaMessage,
+  fetchLatestWaWebVersion,
   generateWAMessage,
   generateWAMessageFromContent,
   normalizeMessageContent,
@@ -59,6 +60,7 @@ import {
 import {
   DEFAULT_PINNED_WA_VERSION,
   createDualProxyAgents,
+  isValidWaVersionTuple,
   type DualProxyAgents,
 } from './proxy-agents.js';
 import { createRedactedTransportLogger } from './redacted-logger.js';
@@ -112,7 +114,12 @@ export type TimerHandle = ReturnType<typeof setTimeout>;
 export interface BaileysTransportConfig {
   readonly authDir: string;
   readonly proxyUrl: string;
+  /** Explicit operator pin; when set, live WhatsApp Web version lookup is skipped. */
   readonly waVersion?: WAVersion;
+  readonly fetchWaWebVersion?: (
+    options?: RequestInit,
+  ) => Promise<{ version: WAVersion; isLatest: boolean; error?: unknown }>;
+  readonly waVersionFetchTimeoutMs?: number;
   readonly logger?: Logger;
   readonly fsOps?: AtomicFsOps;
   readonly mediaTmpDir?: string;
@@ -136,6 +143,7 @@ const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 45_000;
 const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
+const DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -322,7 +330,9 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly authStore: AtomicAuthStore;
   private readonly seenOutboxStore: SeenOutboxStore;
   private readonly proxyAgents: DualProxyAgents;
-  private readonly waVersion: WAVersion;
+  private readonly explicitWaVersion: WAVersion | undefined;
+  private readonly fetchWaWebVersion: NonNullable<BaileysTransportConfig['fetchWaWebVersion']>;
+  private readonly waVersionFetchTimeoutMs: number;
   private readonly logger: Logger;
   private readonly mediaTmpDir: string;
   private readonly socketFactory: BaileysSocketFactory;
@@ -361,7 +371,10 @@ export class BaileysAccountTransport implements AccountTransport {
     this.authStore = authStore;
     this.seenOutboxStore = seenOutboxStore;
     this.proxyAgents = proxyAgents;
-    this.waVersion = config.waVersion ?? DEFAULT_PINNED_WA_VERSION;
+    this.explicitWaVersion = config.waVersion;
+    this.fetchWaWebVersion = config.fetchWaWebVersion ?? fetchLatestWaWebVersion;
+    this.waVersionFetchTimeoutMs =
+      config.waVersionFetchTimeoutMs ?? DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS;
     this.logger = config.logger ?? createRedactedTransportLogger();
     this.mediaTmpDir = config.mediaTmpDir ?? tmpdir();
     this.socketFactory = config.socketFactory ?? ((socketConfig) => makeWASocket(socketConfig));
@@ -1090,9 +1103,46 @@ export class BaileysAccountTransport implements AccountTransport {
     return stream as AsyncIterable<Uint8Array>;
   }
 
+  /**
+   * Resolves the WhatsApp Web version via `web.whatsapp.com/sw.js` through egress-proxy,
+   * falling back to the pinned default. Never uses `fetchLatestBaileysVersion` (GitHub egress).
+   */
+  private async resolveWaVersion(): Promise<WAVersion> {
+    if (this.explicitWaVersion !== undefined) {
+      return this.explicitWaVersion;
+    }
+    try {
+      const result = await this.fetchWaWebVersion({
+        ...this.getFetchRequestInit(),
+        signal: AbortSignal.timeout(this.waVersionFetchTimeoutMs),
+      });
+      if (result.isLatest && isValidWaVersionTuple(result.version)) {
+        this.logger.info({ waVersion: result.version.join('.') }, 'resolved live WhatsApp Web version');
+        return result.version;
+      }
+    } catch {
+      // fall through to the pinned fallback
+    }
+    this.logger.warn(
+      { fallbackWaVersion: DEFAULT_PINNED_WA_VERSION.join('.') },
+      'live WhatsApp Web version unavailable; using pinned fallback',
+    );
+    return DEFAULT_PINNED_WA_VERSION;
+  }
+
+  /** Method form so TypeScript re-reads mutable state after an `await`. */
+  private isShutDown(): boolean {
+    return this.intentionalDisconnect || this.state === 'closed';
+  }
+
   private async openSocket(): Promise<void> {
     await this.teardownSocket();
     if (this.intentionalDisconnect || this.state === 'closed') {
+      return;
+    }
+    const version = await this.resolveWaVersion();
+    // disconnect()/close() may have landed while the version lookup was in flight.
+    if (this.isShutDown()) {
       return;
     }
     this.state = 'connecting';
@@ -1100,7 +1150,7 @@ export class BaileysAccountTransport implements AccountTransport {
     const wsAgent: unknown = this.proxyAgents.agent;
     const fetchDispatcher: unknown = this.proxyAgents.fetchAgent;
     const socketConfig: UserFacingSocketConfig = {
-      version: this.waVersion,
+      version,
       agent: wsAgent as Agent,
       // Undici ProxyAgent exposes `.dispatch()` consumed by Baileys native fetch media calls
       fetchAgent: fetchDispatcher as Agent,

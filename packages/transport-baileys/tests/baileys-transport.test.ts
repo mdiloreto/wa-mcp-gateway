@@ -20,6 +20,7 @@ import {
   type MessageRelayOptions,
   type UserFacingSocketConfig,
   type WAMessage,
+  type WAVersion,
   type proto,
 } from 'baileys';
 import { HttpsProxyAgent } from 'https-proxy-agent';
@@ -55,6 +56,10 @@ interface FakeSocketController {
     ) => Promise<string>,
   ): void;
 }
+
+/** Keeps tests offline: never reach web.whatsapp.com; resolves to the pinned fallback. */
+const offlineWaVersionFetch = (): Promise<{ version: WAVersion; isLatest: boolean }> =>
+  Promise.resolve({ version: DEFAULT_PINNED_WA_VERSION, isLatest: false });
 
 function createFakeSocket(): FakeSocketController {
   const emitter = new EventEmitter();
@@ -282,6 +287,97 @@ describe('BaileysAccountTransport', () => {
     expect(fakeGen.calls[0]?.content).toMatchObject({ linkPreview: null });
   });
 
+  describe('WhatsApp Web version resolution', () => {
+    const LIVE_VERSION: WAVersion = [2, 3000, 1099999999];
+
+    async function connectWith(
+      fetchWaWebVersion: NonNullable<
+        Parameters<typeof BaileysAccountTransport.create>[0]['fetchWaWebVersion']
+      >,
+      extra: { waVersion?: WAVersion } = {},
+    ): Promise<{ configs: UserFacingSocketConfig[]; transport: BaileysAccountTransport }> {
+      const configs: UserFacingSocketConfig[] = [];
+      const fakeSocket = createFakeSocket();
+      const transport = await BaileysAccountTransport.create({
+        authDir: await makeTempDir(),
+        proxyUrl: 'http://127.0.0.1:3128',
+        fetchWaWebVersion,
+        ...extra,
+        socketFactory: (cfg) => {
+          configs.push(cfg);
+          return fakeSocket.socket;
+        },
+        generateMessage: makeFakeGenerateMessage().fn,
+      });
+      transports.push(transport);
+      await transport.connect();
+      return { configs, transport };
+    }
+
+    it('uses the live version via the egress-proxy dispatcher when isLatest is true', async () => {
+      const fetchSpy = vi.fn((_options?: RequestInit) =>
+        Promise.resolve({ version: LIVE_VERSION, isLatest: true }),
+      );
+      const { configs } = await connectWith(fetchSpy);
+      expect(configs[0]?.version).toEqual(LIVE_VERSION);
+      const init = fetchSpy.mock.calls[0]?.[0];
+      expect(init?.dispatcher).toBeInstanceOf(ProxyAgent);
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it('falls back to the pinned version when isLatest is false', async () => {
+      const { configs } = await connectWith(() =>
+        Promise.resolve({ version: LIVE_VERSION, isLatest: false }),
+      );
+      expect(configs[0]?.version).toEqual(DEFAULT_PINNED_WA_VERSION);
+    });
+
+    it('falls back to the pinned version when the live tuple is invalid', async () => {
+      const { configs } = await connectWith(() =>
+        Promise.resolve({ version: [2, 3000] as unknown as WAVersion, isLatest: true }),
+      );
+      expect(configs[0]?.version).toEqual(DEFAULT_PINNED_WA_VERSION);
+    });
+
+    it('falls back to the pinned version when the lookup rejects', async () => {
+      const { configs } = await connectWith(() => Promise.reject(new Error('boom')));
+      expect(configs[0]?.version).toEqual(DEFAULT_PINNED_WA_VERSION);
+    });
+
+    it('skips the lookup when an explicit waVersion is pinned', async () => {
+      const fetchSpy = vi.fn(() => Promise.resolve({ version: LIVE_VERSION, isLatest: true }));
+      const pinned: WAVersion = [2, 3000, 1020000000];
+      const { configs } = await connectWith(fetchSpy, { waVersion: pinned });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(configs[0]?.version).toEqual(pinned);
+    });
+
+    it('does not open a zombie socket when disconnect() lands during the lookup', async () => {
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const factory = vi.fn(() => createFakeSocket().socket);
+      const transport = await BaileysAccountTransport.create({
+        authDir: await makeTempDir(),
+        proxyUrl: 'http://127.0.0.1:3128',
+        fetchWaWebVersion: async () => {
+          await gate;
+          return { version: LIVE_VERSION, isLatest: true };
+        },
+        socketFactory: factory,
+        generateMessage: makeFakeGenerateMessage().fn,
+      });
+      transports.push(transport);
+
+      const connecting = transport.connect();
+      await transport.disconnect();
+      release?.();
+      await connecting;
+      expect(factory).not.toHaveBeenCalled();
+    });
+  });
+
   it('enforces durable seenOutboxIds deduplication, pre-write vs post-write classification, and server-only receipts', async () => {
     const authDir = await makeTempDir();
     const fakeSocket = createFakeSocket();
@@ -291,6 +387,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       relayTimeoutMs: 60,
       socketFactory: () => fakeSocket.socket,
       generateMessage: fakeGen.fn,
@@ -467,6 +564,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       initialBackoffMs: 1000,
       maxBackoffMs: 4000,
       socketFactory: () => {
@@ -617,6 +715,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       logger,
       socketFactory: () => fakeSocket.socket,
     });
@@ -686,6 +785,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       socketFactory: () => fakeSocket.socket,
       generateMessage: fakeGen.fn,
       downloadMediaStream: (msg, options) => {
@@ -927,6 +1027,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       socketFactory: () => fakeSocket.socket,
     });
     transports.push(transport);
@@ -1007,6 +1108,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       socketFactory: (cfg) => {
         const ctrl = createFakeSocket();
         if (sockets.length === 0) {
@@ -1097,6 +1199,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       initialBackoffMs: 1_000,
       maxBackoffMs: 4_000,
       connectTimeoutMs: 45_000,
@@ -1207,6 +1310,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       connectTimeoutMs: 1_000,
       socketFactory: (cfg) => {
         expect(cfg.auth.creds.registered).toBe(false);
@@ -1240,6 +1344,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       initialBackoffMs: 1_000,
       maxBackoffMs: 30_000,
       socketFactory: () => {
@@ -1366,6 +1471,7 @@ describe('BaileysAccountTransport', () => {
     const transport = await BaileysAccountTransport.create({
       authDir,
       proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
       initialBackoffMs: 1_000,
       maxBackoffMs: 4_000,
       socketFactory: () => {

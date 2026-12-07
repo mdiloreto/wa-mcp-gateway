@@ -7,7 +7,7 @@ Implements the pluggable `AccountTransport` contract on pinned `baileys@7.0.1` i
 ## Requirements
 
 ### Requirement: Verified dual proxy plumbing and pinned WA Web version
-The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST pin the WhatsApp Web protocol `version` in config without ever calling `fetchLatestBaileysVersion`.
+The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST resolve the WhatsApp Web protocol `version` live via `fetchLatestWaWebVersion` (only `web.whatsapp.com/sw.js`, routed through `fetchAgent`/egress-proxy) with a pinned fallback and optional operator pin, without ever calling `fetchLatestBaileysVersion`.
 
 #### Scenario: Startup and messaging perform zero non-WhatsApp fetches
 - **WHEN** the worker initializes and connects to WhatsApp

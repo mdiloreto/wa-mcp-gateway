@@ -33,7 +33,7 @@ Connecting an AI agent directly to WhatsApp creates a classic **lethal trifecta*
 - **Agent-Mesh Ready (V1.1, Pull-Only & Domain-Agnostic)**: Keeps the exact **12-tool** pull-only MCP surface (zero webhooks, push callbacks, routing tables, or domain schemas in the gateway) while adding `readAliasIds`/`identityAliasIds` token scoping, `principalId` rotation-safe idempotency, DM `--alt-jid` LID/PN unification, `participantAliasId`, anti-forgery `origin`, same-chat `quotedMessageId`, multi-alias `aliasIds` wait/list filtering, per-alias `cursorExpired` gap signals, rolling-rate mandates + lifecycle signals, canonical send `messageId`, and `gatewayCapabilities` advertisement on `wa_accounts_list`.
 - **Crash-Safe *At-Most-Once* Delivery**: Random 128-bit `messageId` persisted under SQLite `journal_mode=WAL` + `synchronous=FULL` (with `/proc/self/mountinfo` WAL-safety guard), `fsync`'d `seenOutboxIds` deduplication on `auth-slot-k`, startup `queryOutboxSeen`/`tombstoneOutbox` recovery, approve/claim policy re-evaluation with atomic budget refunds, and monotonic server-evidence receipt reconciliation (`server_ack < delivered < read`).
 - **Universal MCP Surface**: Stateless per-request **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) guarded by pre-SDK `Origin`/`Host` `403` middleware and a `6 MiB` raw body parser (for `4 MiB` decoded media), plus a thin `stdio` bridge (`wa-mcp-stdio`) for subprocess-only MCP clients.
-- **Pluggable `AccountTransport`**: V1 isolates `baileys@7.0.1` strictly inside `packages/transport-baileys` and `apps/transport-worker`. Alternative transports (`whatsmeow`, WAHA, official Meta Cloud API) plug into the `AccountTransport` contract without modifying `broker`, `policy-guard`, `durable-store`, or `mcp-server`.
+- **Pluggable `AccountTransport`**: V1 isolates `baileys@7.1.1` strictly inside `packages/transport-baileys` and `apps/transport-worker`. Alternative transports (`whatsmeow`, WAHA, official Meta Cloud API) plug into the `AccountTransport` contract without modifying `broker`, `policy-guard`, `durable-store`, or `mcp-server`.
 
 ---
 
@@ -313,7 +313,7 @@ On a network-enabled host, run `WA_LIVE_NETWORK_TEST=1 npm run test:sandbox` to 
 
 ## Unofficial WhatsApp Web Protocol Notice (Baileys ToS Disclaimer)
 
-`wa-mcp-gateway` V1 uses [`baileys@7.0.1`](https://github.com/WhiskeySockets/Baileys) to speak the unofficial WhatsApp Web multi-device protocol. This project is **not** affiliated with, endorsed by, or supported by WhatsApp LLC or Meta Platforms, Inc. Automated use of unofficial WhatsApp Web clients may violate WhatsApp's Terms of Service and can result in temporary or permanent account suspension. Use responsibly for personal or explicitly controlled automation; official Meta Cloud API and alternative transports are planned behind the `AccountTransport` interface in V2.
+`wa-mcp-gateway` V1 uses [`baileys@7.1.1`](https://github.com/WhiskeySockets/Baileys) to speak the unofficial WhatsApp Web multi-device protocol. This project is **not** affiliated with, endorsed by, or supported by WhatsApp LLC or Meta Platforms, Inc. Automated use of unofficial WhatsApp Web clients may violate WhatsApp's Terms of Service and can result in temporary or permanent account suspension. Use responsibly for personal or explicitly controlled automation; official Meta Cloud API and alternative transports are planned behind the `AccountTransport` interface in V2.
 
 ---
 
