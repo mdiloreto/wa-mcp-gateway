@@ -1054,7 +1054,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     });
   });
 
-  it('auto-reconnects previously linked or restart_required accounts on slot online, but skips fresh unlinked and halted accounts', async () => {
+  it('auto-reconnects previously linked or restart_required accounts on slot online, but skips fresh unlinked accounts and halted accounts whose connection was replaced', async () => {
     const h = await setup();
     await h.initPassphrase();
 
@@ -1110,7 +1110,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     await waitUntil(() => restartConnectCalls.length === 1);
     expect(restartConnectCalls).toEqual(['acct_515']);
 
-    // 4. Halted account (even with linkedAt != null) -> NEVER auto-connects
+    // 4. Halted account replaced by another session (even with linkedAt != null) -> NEVER auto-connects
     h.broker.store.accounts.update('acct_fresh', {
       status: 'halted',
       disconnectReason: 'connection_replaced',
@@ -1126,6 +1126,23 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     });
     await new Promise((r) => setTimeout(r, 80));
     expect(haltedConnectCalls).toEqual([]);
+
+    // 4b. Halted account for any other reason -> auto-connects, so the slow retry survives a worker restart
+    h.broker.store.accounts.update('acct_fresh', {
+      status: 'halted',
+      disconnectReason: 'forbidden',
+    });
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+
+    const haltedRetryConnectCalls: string[] = [];
+    slot1 = await h.connectSlot('slot-1', {
+      onConnect: (accountId) => {
+        haltedRetryConnectCalls.push(accountId);
+      },
+    });
+    await waitUntil(() => haltedRetryConnectCalls.length === 1);
+    expect(haltedRetryConnectCalls).toEqual(['acct_fresh']);
 
     // 5. Unlinked account (status: 'unlinked', even with linkedAt != null) -> NEVER auto-connects
     h.broker.store.accounts.update('acct_fresh', {

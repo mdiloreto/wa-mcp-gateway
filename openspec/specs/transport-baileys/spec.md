@@ -65,12 +65,12 @@ The worker MUST construct messages with `generateWAMessage` and wrap `relayMessa
 - **THEN** the worker returns `{ outcome: "written" }` and emits zero `server_ack` events until WhatsApp sends a server-originated `messages.update` or receipt
 
 ### Requirement: Complete disconnect taxonomy and 401 auth quarantine
-The worker MUST classify close codes explicitly: `515` (`restart_required`) triggers automatic clean reconnect; `408`, `428`, and `503` trigger bounded backoff reconnect; `440`, `403`, `411`, `500`, and any unknown/unclassified code halt automatic reconnect and emit a structured owner alert; `401` (`logged_out`) halts reconnect, quarantines the auth state, and notifies the broker to mark the account unlinked.
+The worker MUST classify close codes explicitly: `515` (`restart_required`) triggers automatic clean reconnect; `408`, `428`, and `503` trigger bounded backoff reconnect; `440` (`connection_replaced`) halts automatic reconnect and emits a structured owner alert with no automatic retry; `403`, `411`, `500`, and any unknown/unclassified code halt and emit a structured owner alert, then retry at a slow fixed interval (default 5 minutes) until the account reconnects; `401` (`logged_out`) halts reconnect, quarantines the auth state, and notifies the broker to mark the account unlinked.
 
-#### Scenario: Code 503 triggers backoff while unknown code halts and alerts
+#### Scenario: Code 503 triggers backoff while unknown code halts, alerts, and retries slowly
 - **WHEN** WhatsApp closes the socket with status `503`
 - **THEN** the worker schedules a bounded backoff reconnect
-- **AND** when WhatsApp closes with an unknown status code such as `499`, the worker halts automatic reconnect and emits an owner alert
+- **AND** when WhatsApp closes with an unknown status code such as `499`, the worker halts, emits an owner alert, and schedules a slow fixed-interval retry (no retry for `440`)
 
 #### Scenario: Code 401 quarantines auth state and unlinks account
 - **WHEN** WhatsApp closes the socket with status `401`

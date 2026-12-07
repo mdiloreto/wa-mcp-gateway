@@ -152,5 +152,6 @@ Alternative transports (e.g., `whatsmeow`, WAHA, Meta Cloud API in V2) implement
 - **Disconnect taxonomy (`classifyDisconnectCode`)**:
   - `515`: `reconnect_clean` (no owner alert)
   - `408`, `428`, `503`: `reconnect_backoff` (no owner alert)
-  - `440`, `403`, `411`, `500`, `unknown`: `halt_alert` (owner alert)
+  - `440`: `halt_alert` (owner alert, no automatic reconnect)
+  - `403`, `411`, `500`, `unknown`: `halt_alert` (owner alert, retry at a slow fixed interval, default 5 minutes, until reconnected)
   - `401`: `halt_quarantine_unlink` (quarantine auth state, unlink account, owner alert)

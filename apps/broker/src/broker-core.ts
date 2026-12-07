@@ -277,7 +277,7 @@ function toAgentAlias(alias: Alias): AgentAlias {
 function shouldAutoReconnectAccount(account: AccountRecord): boolean {
   if (
     account.status === 'unlinked' ||
-    account.status === 'halted' ||
+    (account.status === 'halted' && account.disconnectReason === 'connection_replaced') ||
     account.status === 'unbound'
   ) {
     return false;
