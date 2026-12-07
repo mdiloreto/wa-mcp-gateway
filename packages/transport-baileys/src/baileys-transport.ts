@@ -1308,7 +1308,7 @@ export class BaileysAccountTransport implements AccountTransport {
           payload: { disconnect, quarantined: false },
           timestamp: this.isoNow(),
         });
-        if (disconnect.code !== 440) {
+        if (disconnect.code !== 440 && this.authStore.creds.registered) {
           this.scheduleReconnectAttempt(this.haltedRetryMs);
         }
         break;

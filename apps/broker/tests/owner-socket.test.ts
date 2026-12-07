@@ -1161,4 +1161,40 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     await new Promise((r) => setTimeout(r, 80));
     expect(unlinkedConnectCalls).toEqual([]);
   });
+
+  it('writes one account_halted audit row per halt episode and a new row when the reason changes', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    const slot1 = await h.connectSlot('slot-1');
+    h.broker.core.ownerAddAccount({ id: 'acct_halt', slotId: 'slot-1' });
+
+    const emitHalt = (code: number, reason: string, second: number): void => {
+      slot1.emitEvent({
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'disconnect',
+        timestamp: `2026-12-06T12:00:0${second}.000Z`,
+        payload: {
+          disconnect: { code, rawCode: code, reason, action: 'halt_alert', ownerAlert: true },
+          quarantined: false,
+        },
+      });
+    };
+    const haltedRows = (): number =>
+      h.broker.store.audit.list({ accountId: 'acct_halt', eventType: 'account_halted' }).length;
+
+    emitHalt(403, 'forbidden', 1);
+    await waitUntil(() => haltedRows() === 1);
+    emitHalt(403, 'forbidden', 2);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(haltedRows()).toBe(1);
+
+    emitHalt(500, 'bad_session', 3);
+    await waitUntil(() => haltedRows() === 2);
+    expect(h.broker.store.accounts.getById('acct_halt')).toMatchObject({
+      status: 'halted',
+      disconnectReason: 'bad_session',
+    });
+  });
 });
