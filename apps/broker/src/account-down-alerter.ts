@@ -263,6 +263,7 @@ export class AccountDownAlerter {
       return;
     }
 
+    this.tracked.delete(recoveredAccount.id);
     this.store.audit.append({
       severity: 'info',
       eventType: 'owner_alert_sent',
@@ -276,6 +277,5 @@ export class AccountDownAlerter {
         status: recoveredAccount.status,
       },
     });
-    this.tracked.delete(recoveredAccount.id);
   }
 }

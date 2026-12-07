@@ -234,6 +234,46 @@ describe('account-down alerter', () => {
     expect(h.broker.store.audit.list({ eventType: 'owner_alert_sent' })).toHaveLength(1);
   });
 
+  it('alerts on the first check after a restart, using the stored updatedAt as down-since', async () => {
+    const h = await setup();
+    await h.connectSlot('slot-1');
+    const slot2 = await h.connectSlot('slot-2');
+
+    h.broker.store.accounts.create({
+      id: 'acct-a',
+      displayName: 'Cuenta A',
+      slotId: 'slot-1',
+      status: 'disconnected',
+      pnJid: '15550001111@s.whatsapp.net',
+      linkedAt: '2026-01-01T00:00:00.000Z',
+      now: '2026-01-01T00:00:00.000Z',
+    });
+    h.broker.store.accounts.create({
+      id: 'acct-b',
+      displayName: 'Alert',
+      slotId: 'slot-2',
+      status: 'connected',
+      pnJid: '15550002222@s.whatsapp.net',
+      linkedAt: '2026-01-01T00:00:00.000Z',
+      now: '2026-01-01T00:00:00.000Z',
+    });
+
+    const alerter = new AccountDownAlerter({
+      store: h.broker.store,
+      slotRpc: h.broker.slotRpc,
+      logger: h.broker.logger,
+      alertAccountId: 'acct-b',
+      thresholdMs: 600_000,
+      now: () => Date.parse('2026-01-01T02:00:00.000Z'),
+    });
+
+    await alerter.check();
+
+    expect(slot2.sentTexts).toHaveLength(1);
+    expect(slot2.sentTexts[0]?.text).toContain('2026-01-01T00:00:00.000Z');
+    expect(slot2.sentTexts[0]?.text).toContain('120 min');
+  });
+
   it('sends nothing when the account recovers before the threshold', async () => {
     const h = await setup();
     await h.connectSlot('slot-1');
