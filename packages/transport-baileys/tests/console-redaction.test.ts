@@ -83,6 +83,25 @@ describe('installConsoleRedaction', () => {
     expect(spies.get('log')?.mock.calls[0]).toEqual(['[redacted]', '[redacted]', '[redacted]']);
   });
 
+  it('redacts console.dir, table and assert', () => {
+    const dir = vi.spyOn(console, 'dir').mockImplementation(() => undefined);
+    const table = vi.spyOn(console, 'table').mockImplementation(() => undefined);
+    const assertSpy = vi.spyOn(console, 'assert').mockImplementation(() => undefined);
+    const secret = { privKey: Buffer.alloc(4, 0xaa) };
+    const uninstall = installConsoleRedaction();
+    try {
+      console.dir(secret);
+      console.table(secret);
+      console.assert(false, secret);
+    } finally {
+      uninstall();
+    }
+
+    expect(dir.mock.calls).toEqual([['[redacted]']]);
+    expect(table.mock.calls).toEqual([['[redacted]']]);
+    expect(assertSpy.mock.calls).toEqual([[false, '[redacted]']]);
+  });
+
   it('restores the originals on uninstall and does not double-wrap', () => {
     const originals = snapshot();
     const uninstallFirst = installConsoleRedaction();

@@ -31,7 +31,21 @@ export function createRedactedTransportLogger(level = 'info'): Logger {
   });
 }
 
-const CONSOLE_METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
+const CONSOLE_METHODS = [
+  'log',
+  'info',
+  'warn',
+  'error',
+  'debug',
+  'trace',
+  'dir',
+  'dirxml',
+  'table',
+  'assert',
+  'group',
+  'groupCollapsed',
+  'timeLog',
+] as const;
 const CONSOLE_PLACEHOLDER = '[redacted]';
 
 function redactConsoleArg(arg: unknown): unknown {
@@ -52,14 +66,14 @@ export function installConsoleRedaction(): () => void {
   );
   CONSOLE_METHODS.forEach((method, index) => {
     const original = originals[index] as (...args: unknown[]) => void;
-    console[method] = (...args: unknown[]): void => {
+    Reflect.set(console, method, (...args: unknown[]): void => {
       original.apply(console, args.map(redactConsoleArg));
-    };
+    });
   });
   const uninstall = (): void => {
     if (activeUninstall !== uninstall) return;
     CONSOLE_METHODS.forEach((method, index) => {
-      console[method] = originals[index] as never;
+      Reflect.set(console, method, originals[index]);
     });
     activeUninstall = undefined;
   };
