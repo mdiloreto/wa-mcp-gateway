@@ -6,6 +6,7 @@ import {
   type OutboxRecoveryReport,
 } from '@wa-mcp-gateway/durable-store';
 import type { DestinationStream, Logger } from 'pino';
+import { AccountDownAlerter } from './account-down-alerter.js';
 import { AgentHttpServer } from './agent-http-server.js';
 import { BrokerCore } from './broker-core.js';
 import { createBrokerLogger } from './logger.js';
@@ -34,6 +35,7 @@ export interface BrokerDaemonOptions {
   readonly commandTimeoutMs?: number;
   readonly dispatchPollIntervalMs?: number;
   readonly gcIntervalMs?: number;
+  readonly accountDownAlert?: { accountId: string; thresholdMs?: number; checkIntervalMs?: number };
   readonly runStartupRecovery?: boolean;
   readonly logLevel?: string;
   readonly logDestination?: DestinationStream;
@@ -42,6 +44,8 @@ export interface BrokerDaemonOptions {
 
 const DEFAULT_DISPATCH_POLL_INTERVAL_MS = 1_000;
 const DEFAULT_GC_INTERVAL_MS = 60_000;
+const DEFAULT_ACCOUNT_DOWN_ALERT_INTERVAL_MS = 60_000;
+const DEFAULT_ACCOUNT_DOWN_ALERT_THRESHOLD_MS = 600_000;
 
 /**
  * Top-level Broker Daemon process orchestrator.
@@ -60,9 +64,13 @@ export class BrokerDaemon {
 
   private readonly dispatchPollIntervalMs: number;
   private readonly gcIntervalMs: number;
+  private readonly accountDownAlertIntervalMs: number;
   private readonly runStartupRecoveryOnStart: boolean;
+  private readonly accountDownAlerter: AccountDownAlerter | null;
   private dispatchTimer: ReturnType<typeof setInterval> | null = null;
   private gcTimer: ReturnType<typeof setInterval> | null = null;
+  private accountDownAlertTimer: ReturnType<typeof setInterval> | null = null;
+  private accountDownAlertCheckRunning = false;
   private started = false;
 
   public constructor(options: BrokerDaemonOptions) {
@@ -139,6 +147,19 @@ export class BrokerDaemon {
     this.dispatchPollIntervalMs =
       options.dispatchPollIntervalMs ?? DEFAULT_DISPATCH_POLL_INTERVAL_MS;
     this.gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
+    this.accountDownAlertIntervalMs =
+      options.accountDownAlert?.checkIntervalMs ?? DEFAULT_ACCOUNT_DOWN_ALERT_INTERVAL_MS;
+    this.accountDownAlerter =
+      options.accountDownAlert !== undefined
+        ? new AccountDownAlerter({
+            store: this.store,
+            slotRpc: this.slotRpc,
+            logger: this.logger,
+            alertAccountId: options.accountDownAlert.accountId,
+            thresholdMs:
+              options.accountDownAlert.thresholdMs ?? DEFAULT_ACCOUNT_DOWN_ALERT_THRESHOLD_MS,
+          })
+        : null;
     this.runStartupRecoveryOnStart = options.runStartupRecovery ?? true;
   }
 
@@ -181,6 +202,28 @@ export class BrokerDaemon {
       this.gcTimer.unref();
     }
 
+    if (this.accountDownAlerter !== null && this.accountDownAlertIntervalMs > 0) {
+      const accountDownAlerter = this.accountDownAlerter;
+      this.accountDownAlertTimer = setInterval(() => {
+        if (this.accountDownAlertCheckRunning) {
+          return;
+        }
+        this.accountDownAlertCheckRunning = true;
+        void accountDownAlerter
+          .check()
+          .catch((err: unknown) => {
+            this.logger.warn(
+              { err: err instanceof Error ? err.message : 'unknown' },
+              'Account-down alert check failed',
+            );
+          })
+          .finally(() => {
+            this.accountDownAlertCheckRunning = false;
+          });
+      }, this.accountDownAlertIntervalMs);
+      this.accountDownAlertTimer.unref();
+    }
+
     this.logger.info(
       {
         ownerSocketPath: this.ownerSocket.socketPath,
@@ -201,6 +244,10 @@ export class BrokerDaemon {
     if (this.gcTimer !== null) {
       clearInterval(this.gcTimer);
       this.gcTimer = null;
+    }
+    if (this.accountDownAlertTimer !== null) {
+      clearInterval(this.accountDownAlertTimer);
+      this.accountDownAlertTimer = null;
     }
     this.core.stop();
 

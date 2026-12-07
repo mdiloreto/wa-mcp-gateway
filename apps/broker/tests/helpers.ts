@@ -596,7 +596,13 @@ export async function createTestBroker(
   overrides?: Partial<
     Pick<
       BrokerDaemonOptions,
-      'slots' | 'mediaQuotas' | 'rateLimiter' | 'dispatchPollIntervalMs' | 'gcIntervalMs' | 'runStartupRecovery'
+      | 'slots'
+      | 'mediaQuotas'
+      | 'rateLimiter'
+      | 'dispatchPollIntervalMs'
+      | 'gcIntervalMs'
+      | 'accountDownAlert'
+      | 'runStartupRecovery'
     >
   >,
 ): Promise<TestBrokerHarness> {
@@ -639,6 +645,9 @@ export async function createTestBroker(
     dispatchPollIntervalMs: overrides?.dispatchPollIntervalMs ?? 0,
     gcIntervalMs: overrides?.gcIntervalMs ?? 0,
     runStartupRecovery: overrides?.runStartupRecovery ?? false,
+    ...(overrides?.accountDownAlert !== undefined
+      ? { accountDownAlert: overrides.accountDownAlert }
+      : {}),
     ...(overrides?.mediaQuotas !== undefined ? { mediaQuotas: overrides.mediaQuotas } : {}),
     ...(overrides?.rateLimiter !== undefined ? { rateLimiter: overrides.rateLimiter } : {}),
     logLevel: 'debug',
