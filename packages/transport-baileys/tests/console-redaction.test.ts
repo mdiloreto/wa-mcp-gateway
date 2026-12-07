@@ -1,16 +1,6 @@
-import { createRequire } from 'node:module';
 import { format } from 'node:util';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { installConsoleRedaction } from '../src/redacted-logger.js';
-
-const require = createRequire(import.meta.url);
-const SessionRecord = require('libsignal/src/session_record.js') as {
-  new (): {
-    closeSession(entry: unknown): void;
-    openSession(entry: unknown): void;
-  };
-  createEntry(): { indexInfo: unknown; currentRatchet: unknown };
-};
 
 type Spy = MockInstance<(...args: unknown[]) => void>;
 const METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
@@ -32,19 +22,19 @@ describe('installConsoleRedaction', () => {
     return spies;
   }
 
-  it('redacts libsignal SessionEntry output but keeps the message text', () => {
+  it('redacts SessionEntry-shaped output but keeps the message text', () => {
     const spies = spyAll();
     const uninstall = installConsoleRedaction();
 
-    const entry = SessionRecord.createEntry();
-    entry.indexInfo = { closed: -1, baseKey: Buffer.alloc(4, 0xbb), used: Date.now() };
-    entry.currentRatchet = {
-      ephemeralKeyPair: { pubKey: Buffer.alloc(4, 0xbb), privKey: Buffer.alloc(4, 0xaa) },
+    // The shape libsignal 6 printed when it closed or opened a session.
+    const entry = {
+      indexInfo: { closed: -1, baseKey: Buffer.alloc(4, 0xbb), used: Date.now() },
+      currentRatchet: {
+        ephemeralKeyPair: { pubKey: Buffer.alloc(4, 0xbb), privKey: Buffer.alloc(4, 0xaa) },
+      },
     };
-    const record = new SessionRecord();
-    record.closeSession(entry);
-    (entry.indexInfo as { closed: number }).closed = -1;
-    record.openSession(entry);
+    console.info('Closing session:', entry);
+    console.info('Opening session:', entry);
     uninstall();
 
     const calls = [...spies.values()].flatMap((spy) => spy.mock.calls);
