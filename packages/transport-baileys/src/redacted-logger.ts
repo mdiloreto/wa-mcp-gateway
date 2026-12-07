@@ -56,16 +56,12 @@ function redactConsoleArg(arg: unknown): unknown {
   return CONSOLE_PLACEHOLDER;
 }
 
-let activeUninstall: (() => void) | undefined;
-
 // Dependencies such as libsignal console.* whole session objects, private keys included.
 export function installConsoleRedaction(): () => void {
-  if (activeUninstall) return activeUninstall;
   const originals = CONSOLE_METHODS.map(
-    (method) => Reflect.get(console, method) as (...args: unknown[]) => void,
+    (method) => [method, Reflect.get(console, method) as (...args: unknown[]) => void] as const,
   );
-  CONSOLE_METHODS.forEach((method, index) => {
-    const original = originals[index] as (...args: unknown[]) => void;
+  for (const [method, original] of originals) {
     Reflect.set(console, method, (...args: unknown[]): void => {
       if (method === 'table') {
         // Column filters are meaningless once the data is redacted, and Node rejects a non-array.
@@ -76,14 +72,10 @@ export function installConsoleRedaction(): () => void {
         original.apply(console, args.map(redactConsoleArg));
       }
     });
-  });
-  const uninstall = (): void => {
-    if (activeUninstall !== uninstall) return;
-    CONSOLE_METHODS.forEach((method, index) => {
-      Reflect.set(console, method, originals[index]);
-    });
-    activeUninstall = undefined;
+  }
+  return (): void => {
+    for (const [method, original] of originals) {
+      Reflect.set(console, method, original);
+    }
   };
-  activeUninstall = uninstall;
-  return uninstall;
 }

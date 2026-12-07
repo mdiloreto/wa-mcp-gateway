@@ -107,17 +107,12 @@ describe('installConsoleRedaction', () => {
     ]);
   });
 
-  it('restores the originals on uninstall and does not double-wrap', () => {
+  it('restores the originals on uninstall', () => {
     const originals = snapshot();
-    const uninstallFirst = installConsoleRedaction();
-    const wrapped = snapshot();
-    const uninstallSecond = installConsoleRedaction();
+    const uninstall = installConsoleRedaction();
 
-    expect(snapshot()).toEqual(wrapped);
-    expect(wrapped[0]).not.toBe(originals[0]);
-
-    uninstallSecond();
-    uninstallFirst();
+    expect(snapshot()[0]).not.toBe(originals[0]);
+    uninstall();
     expect(snapshot()).toEqual(originals);
   });
 });
