@@ -211,6 +211,45 @@ describe('BaileysAccountTransport', () => {
     return dir;
   }
 
+  async function createRetryHarness({ registered = true }: { registered?: boolean } = {}) {
+    const authDir = await makeTempDir();
+    const sockets: FakeSocketController[] = [];
+    const scheduled: { delayMs: number; fn: () => void }[] = [];
+    const events: TransportPushEvent[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      haltedRetryMs: 300_000,
+      socketFactory: (cfg) => {
+        cfg.auth.creds.registered = registered;
+        const ctrl = createFakeSocket();
+        sockets.push(ctrl);
+        return ctrl.socket;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        scheduled.push({ delayMs, fn });
+        return scheduled.length as unknown as TimerHandle;
+      },
+      cancelReconnect: () => {
+        // no-op for manual scheduler
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    const emitClose = async (code: number): Promise<void> => {
+      const eventsBefore = events.length;
+      sockets.at(-1)?.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: Object.assign(new Error(`close-${code}`), { output: { statusCode: code } }) },
+      });
+      await waitFor(() => events.length > eventsBefore, `disconnect event for ${code}`);
+    };
+
+    return { transport, sockets, scheduled, events, emitClose };
+  }
+
   afterEach(async () => {
     while (transports.length > 0) {
       const transport = transports.pop();
@@ -602,42 +641,10 @@ describe('BaileysAccountTransport', () => {
   });
 
   it('retries a halted 403 at the configured slow interval and reconnects when the timer fires', async () => {
-    const authDir = await makeTempDir();
-    const sockets: FakeSocketController[] = [];
-    const scheduled: { delayMs: number; fn: () => void }[] = [];
-    const events: TransportPushEvent[] = [];
-
-    const transport = await BaileysAccountTransport.create({
-      authDir,
-      proxyUrl: 'http://127.0.0.1:3128',
-      haltedRetryMs: 300_000,
-      socketFactory: (cfg) => {
-        cfg.auth.creds.registered = true;
-        const ctrl = createFakeSocket();
-        sockets.push(ctrl);
-        return ctrl.socket;
-      },
-      scheduleReconnect: (fn, delayMs) => {
-        scheduled.push({ delayMs, fn });
-        return scheduled.length as unknown as TimerHandle;
-      },
-      cancelReconnect: () => {
-        // no-op for manual scheduler
-      },
-    });
-    transports.push(transport);
-    transport.onEvent((ev) => events.push(ev));
+    const { transport, sockets, scheduled, events, emitClose } = await createRetryHarness();
 
     await transport.connect();
-
-    const active = sockets.at(-1);
-    expect(active).toBeDefined();
-    const eventsBefore = events.length;
-    active?.emit('connection.update', {
-      connection: 'close',
-      lastDisconnect: { error: Object.assign(new Error('close-403'), { output: { statusCode: 403 } }) },
-    });
-    await waitFor(() => events.length > eventsBefore, 'disconnect event for 403 halt');
+    await emitClose(403);
 
     expect(transport.getState()).toBe('halted');
     expect(scheduled.at(-1)?.delayMs).toBe(300_000);
@@ -657,40 +664,7 @@ describe('BaileysAccountTransport', () => {
   });
 
   it('keeps slow-retrying a linked account that halts again, and stops on 440', async () => {
-    const authDir = await makeTempDir();
-    const sockets: FakeSocketController[] = [];
-    const scheduled: { delayMs: number; fn: () => void }[] = [];
-    const events: TransportPushEvent[] = [];
-
-    const transport = await BaileysAccountTransport.create({
-      authDir,
-      proxyUrl: 'http://127.0.0.1:3128',
-      haltedRetryMs: 300_000,
-      socketFactory: (cfg) => {
-        cfg.auth.creds.registered = true;
-        const ctrl = createFakeSocket();
-        sockets.push(ctrl);
-        return ctrl.socket;
-      },
-      scheduleReconnect: (fn, delayMs) => {
-        scheduled.push({ delayMs, fn });
-        return scheduled.length as unknown as TimerHandle;
-      },
-      cancelReconnect: () => {
-        // no-op for manual scheduler
-      },
-    });
-    transports.push(transport);
-    transport.onEvent((ev) => events.push(ev));
-
-    const emitClose = async (code: number): Promise<void> => {
-      const eventsBefore = events.length;
-      sockets.at(-1)?.emit('connection.update', {
-        connection: 'close',
-        lastDisconnect: { error: Object.assign(new Error(`close-${code}`), { output: { statusCode: code } }) },
-      });
-      await waitFor(() => events.length > eventsBefore, `disconnect event for ${code}`);
-    };
+    const { transport, sockets, scheduled, emitClose } = await createRetryHarness();
 
     await transport.connect();
     await emitClose(403);
@@ -715,39 +689,7 @@ describe('BaileysAccountTransport', () => {
   });
 
   it('does not slow-retry an unregistered account that halts, so pairing attempts do not reopen QR sessions', async () => {
-    const authDir = await makeTempDir();
-    const sockets: FakeSocketController[] = [];
-    const scheduled: { delayMs: number; fn: () => void }[] = [];
-    const events: TransportPushEvent[] = [];
-
-    const transport = await BaileysAccountTransport.create({
-      authDir,
-      proxyUrl: 'http://127.0.0.1:3128',
-      haltedRetryMs: 300_000,
-      socketFactory: () => {
-        const ctrl = createFakeSocket();
-        sockets.push(ctrl);
-        return ctrl.socket;
-      },
-      scheduleReconnect: (fn, delayMs) => {
-        scheduled.push({ delayMs, fn });
-        return scheduled.length as unknown as TimerHandle;
-      },
-      cancelReconnect: () => {
-        // no-op for manual scheduler
-      },
-    });
-    transports.push(transport);
-    transport.onEvent((ev) => events.push(ev));
-
-    const emitClose = async (code: number): Promise<void> => {
-      const eventsBefore = events.length;
-      sockets.at(-1)?.emit('connection.update', {
-        connection: 'close',
-        lastDisconnect: { error: Object.assign(new Error(`close-${code}`), { output: { statusCode: code } }) },
-      });
-      await waitFor(() => events.length > eventsBefore, `disconnect event for ${code}`);
-    };
+    const { transport, scheduled, events, emitClose } = await createRetryHarness({ registered: false });
 
     await transport.connect();
     await emitClose(403);
@@ -757,39 +699,11 @@ describe('BaileysAccountTransport', () => {
   });
 
   it('does not reconnect a halted slow retry after disconnect() when the stale timer fires', async () => {
-    const authDir = await makeTempDir();
-    const sockets: FakeSocketController[] = [];
-    const scheduled: { delayMs: number; fn: () => void }[] = [];
-
-    const transport = await BaileysAccountTransport.create({
-      authDir,
-      proxyUrl: 'http://127.0.0.1:3128',
-      haltedRetryMs: 300_000,
-      socketFactory: (cfg) => {
-        cfg.auth.creds.registered = true;
-        const ctrl = createFakeSocket();
-        sockets.push(ctrl);
-        return ctrl.socket;
-      },
-      scheduleReconnect: (fn, delayMs) => {
-        scheduled.push({ delayMs, fn });
-        return scheduled.length as unknown as TimerHandle;
-      },
-      cancelReconnect: () => {
-        // no-op for manual scheduler
-      },
-    });
-    transports.push(transport);
+    const { transport, sockets, scheduled, emitClose } = await createRetryHarness();
 
     await transport.connect();
-
-    const active = sockets.at(-1);
-    expect(active).toBeDefined();
-    active?.emit('connection.update', {
-      connection: 'close',
-      lastDisconnect: { error: Object.assign(new Error('close-403'), { output: { statusCode: 403 } }) },
-    });
-    await waitFor(() => transport.getState() === 'halted', 'transport halted after 403');
+    await emitClose(403);
+    expect(transport.getState()).toBe('halted');
 
     const staleFn = scheduled.at(-1)?.fn;
     expect(staleFn).toBeDefined();
@@ -1522,18 +1436,18 @@ describe('BaileysAccountTransport', () => {
 
     // Genuine WhatsApp halt codes (440, 403, 500 bad_session) and unknown non-network errors MUST still halt_alert.
     // 440 (connection replaced) must not auto-retry; other halt_alert codes schedule a slow fixed retry.
-    const haltCases: { error: Error; expectedCode: number | 'unknown'; expectSlowRetry: boolean }[] = [
-      { error: Object.assign(new Error('conflict'), { output: { statusCode: 440 } }), expectedCode: 440, expectSlowRetry: false },
-      { error: Object.assign(new Error('forbidden'), { output: { statusCode: 403 } }), expectedCode: 403, expectSlowRetry: true },
-      { error: Object.assign(new Error('bad session'), { output: { statusCode: 500 } }), expectedCode: 500, expectSlowRetry: true },
-      { error: new Error('unclassified internal bug'), expectedCode: 'unknown', expectSlowRetry: true },
+    const haltCases: { error: Error; expectedCode: number | 'unknown' }[] = [
+      { error: Object.assign(new Error('conflict'), { output: { statusCode: 440 } }), expectedCode: 440 },
+      { error: Object.assign(new Error('forbidden'), { output: { statusCode: 403 } }), expectedCode: 403 },
+      { error: Object.assign(new Error('bad session'), { output: { statusCode: 500 } }), expectedCode: 500 },
+      { error: new Error('unclassified internal bug'), expectedCode: 'unknown' },
     ];
 
-    for (const { error, expectedCode, expectSlowRetry } of haltCases) {
+    for (const { error, expectedCode } of haltCases) {
       const scheduledBefore = scheduled.length;
       await emitErrorClose(error);
       expect(transport.getState()).toBe('halted');
-      if (expectSlowRetry) {
+      if (expectedCode !== 440) {
         expect(scheduled.length).toBe(scheduledBefore + 1);
         expect(scheduled.at(-1)?.delayMs).toBe(300_000);
       } else {
