@@ -352,6 +352,67 @@ describe('BaileysAccountTransport', () => {
       expect(configs[0]?.version).toEqual(pinned);
     });
 
+    function gatedTransport(factory: () => BaileysSocketLike): {
+      create: () => Promise<BaileysAccountTransport>;
+      release: () => void;
+      lookups: () => number;
+    } {
+      let lookups = 0;
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return {
+        release: () => {
+          release();
+        },
+        lookups: () => lookups,
+        create: async () => {
+          const t = await BaileysAccountTransport.create({
+            authDir: await makeTempDir(),
+            proxyUrl: 'http://127.0.0.1:3128',
+            fetchWaWebVersion: async () => {
+              lookups += 1;
+              await gate;
+              return { version: LIVE_VERSION, isLatest: true };
+            },
+            socketFactory: factory,
+            generateMessage: makeFakeGenerateMessage().fn,
+          });
+          transports.push(t);
+          return t;
+        },
+      };
+    }
+
+    it('opens a single socket for concurrent connect() calls during the lookup', async () => {
+      const factory = vi.fn(() => createFakeSocket().socket);
+      const g = gatedTransport(factory);
+      const transport = await g.create();
+
+      const first = transport.connect();
+      const second = transport.connect();
+      expect(transport.getState()).toBe('connecting');
+      g.release();
+      await Promise.all([first, second]);
+      expect(g.lookups()).toBe(1);
+      expect(factory).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens one socket for connect() -> disconnect() -> connect() during the lookup', async () => {
+      const factory = vi.fn(() => createFakeSocket().socket);
+      const g = gatedTransport(factory);
+      const transport = await g.create();
+
+      const first = transport.connect();
+      await transport.disconnect();
+      const second = transport.connect();
+      g.release();
+      await Promise.all([first, second]);
+      expect(factory).toHaveBeenCalledTimes(1);
+      expect(transport.getState()).toBe('connecting');
+    });
+
     it('does not open a zombie socket when disconnect() lands during the lookup', async () => {
       let release: (() => void) | undefined;
       const gate = new Promise<void>((resolve) => {

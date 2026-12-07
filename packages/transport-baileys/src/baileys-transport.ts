@@ -360,6 +360,8 @@ export class BaileysAccountTransport implements AccountTransport {
   private connectWatchdogTimer: TimerHandle | null = null;
   private reconnectAttempt = 0;
   private intentionalDisconnect = false;
+  /** Bumped by every openSocket()/disconnect() so a stale in-flight version lookup cannot open a socket. */
+  private openGeneration = 0;
   private lastSocketConfig: UserFacingSocketConfig | null = null;
 
   private constructor(
@@ -469,6 +471,7 @@ export class BaileysAccountTransport implements AccountTransport {
     this.clearReconnectTimer();
     this.clearConnectWatchdog();
     this.intentionalDisconnect = true;
+    this.openGeneration += 1;
     await this.teardownSocket();
     if (this.state !== 'closed') {
       this.state = 'idle';
@@ -1136,16 +1139,23 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   private async openSocket(): Promise<void> {
-    await this.teardownSocket();
-    if (this.intentionalDisconnect || this.state === 'closed') {
-      return;
-    }
-    const version = await this.resolveWaVersion();
-    // disconnect()/close() may have landed while the version lookup was in flight.
     if (this.isShutDown()) {
       return;
     }
+    // Claim the open synchronously so concurrent connect()/linkQr() calls see 'connecting'
+    // and a stale in-flight open (superseded generation) never creates a socket.
+    this.openGeneration += 1;
+    const generation = this.openGeneration;
     this.state = 'connecting';
+    await this.teardownSocket();
+    if (this.isShutDown() || this.openGeneration !== generation) {
+      return;
+    }
+    const version = await this.resolveWaVersion();
+    // disconnect()/close() or a newer openSocket() may have landed during the lookup.
+    if (this.isShutDown() || this.openGeneration !== generation) {
+      return;
+    }
 
     const wsAgent: unknown = this.proxyAgents.agent;
     const fetchDispatcher: unknown = this.proxyAgents.fetchAgent;
