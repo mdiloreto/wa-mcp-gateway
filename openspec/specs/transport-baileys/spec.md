@@ -2,16 +2,16 @@
 
 ## Purpose
 
-Implements the pluggable `AccountTransport` contract on pinned `baileys@7.0.1` inside `apps/transport-worker` with explicit proxy routing, pinned WA Web version, SQLite exclusive-lock atomic auth storage, `seenOutboxIds` deduplication, `relayMessage` pre-write classification, full disconnect taxonomy, server-push linking, auth wipe on unlink, and RPC media streaming.
+Implements the pluggable `AccountTransport` contract on `baileys@7.1.1` inside `apps/transport-worker` with explicit proxy routing, live WA Web version resolution via egress-proxy with pinned fallback, SQLite exclusive-lock atomic auth storage, `seenOutboxIds` deduplication, `relayMessage` pre-write classification, full disconnect taxonomy, server-push linking, auth wipe on unlink, and RPC media streaming.
 
 ## Requirements
 
-### Requirement: Verified dual proxy plumbing and pinned WA Web version
+### Requirement: Verified dual proxy plumbing and live WA Web version resolution
 The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST resolve the WhatsApp Web protocol `version` live via `fetchLatestWaWebVersion` (only `web.whatsapp.com/sw.js`, routed through `fetchAgent`/egress-proxy) with a pinned fallback and optional operator pin, without ever calling `fetchLatestBaileysVersion`.
 
 #### Scenario: Startup and messaging perform zero non-WhatsApp fetches
 - **WHEN** the worker initializes and connects to WhatsApp
-- **THEN** it uses the pinned WA Web version without contacting GitHub and routes all WebSocket and media HTTP traffic through `agent` and `fetchAgent`
+- **THEN** it resolves the WA Web version live via `fetchLatestWaWebVersion` (`web.whatsapp.com/sw.js` through `fetchAgent`, falling back to the pinned version, or using an explicit `WA_VERSION` override) without ever contacting GitHub, and routes all WebSocket and media HTTP traffic through `agent` and `fetchAgent`
 
 ### Requirement: Hardened Baileys flags, zero auto-download, and thumbnail omission
 The worker MUST configure `generateHighQualityLinkPreview: false` (without installing `link-preview-js`), `syncFullHistory: false`, `markOnlineOnConnect: false`, `emitOwnEvents: false`, zero automatic download of unapproved inbound media, and MUST omit native thumbnail addons (`sharp`/`jimp`) by passing precomputed `jpegThumbnail` or omitting thumbnails.
