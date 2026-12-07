@@ -33,6 +33,22 @@ function parsePortEnv(raw: string | undefined, fallback: number, name: string): 
   return num;
 }
 
+function parsePositiveIntegerEnv(
+  raw: string | undefined,
+  fallback: number,
+  name: string,
+): number {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  const num = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num <= 0) {
+    throw new GatewayError('ERR_VALIDATION', `Invalid positive integer in ${name}`);
+  }
+  return num;
+}
+
 export function loadSlotConfigsFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SlotListenerConfig[] {
@@ -76,6 +92,12 @@ export function buildBrokerOptionsFromEnv(
   const agentHttpPort = parsePortEnv(env.BROKER_HTTP_PORT, 8080, 'BROKER_HTTP_PORT');
   const logLevel = env.LOG_LEVEL?.trim() ?? 'info';
   const slots = loadSlotConfigsFromEnv(env);
+  const accountDownAlertAccountId = env.BROKER_ACCOUNT_DOWN_ALERT_ACCOUNT_ID?.trim();
+  const accountDownAlertAfterMs = parsePositiveIntegerEnv(
+    env.BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS,
+    600_000,
+    'BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS',
+  );
 
   return {
     dbPath,
@@ -87,6 +109,14 @@ export function buildBrokerOptionsFromEnv(
     agentHttpPort,
     slots,
     logLevel,
+    ...(accountDownAlertAccountId !== undefined && accountDownAlertAccountId.length > 0
+      ? {
+          accountDownAlert: {
+            accountId: accountDownAlertAccountId,
+            thresholdMs: accountDownAlertAfterMs,
+          },
+        }
+      : {}),
   };
 }
 
