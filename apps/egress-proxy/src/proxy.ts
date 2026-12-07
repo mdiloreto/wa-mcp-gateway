@@ -426,18 +426,19 @@ export function createEgressProxy(options: EgressProxyOptions = {}): EgressProxy
             clientSocket.off('data', onConnectingData);
             clientSocket.off('close', onConnectingClose);
             releaseConcurrencySlot();
+            const status = resolution.reason === 'dns_resolution_failed' ? 503 : 403;
             emitAudit({
               slot: attributedSlot,
               domain: parsed.host,
               port: parsed.port,
               decision: 'deny',
-              status: 403,
+              status,
               pinnedIp: null,
               bytesTransferred: 0,
               durationMs: Date.now() - startTimeMs,
               reason: resolution.reason,
             });
-            sendErrorAndClose(clientSocket, 403);
+            sendErrorAndClose(clientSocket, status);
             return;
           }
 

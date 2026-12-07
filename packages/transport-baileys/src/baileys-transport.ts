@@ -121,30 +121,127 @@ export interface BaileysTransportConfig {
   readonly downloadMediaStream?: DownloadMediaStreamFn;
   readonly initialBackoffMs?: number;
   readonly maxBackoffMs?: number;
+  readonly connectTimeoutMs?: number;
   readonly relayTimeoutMs?: number;
   readonly seenOutboxTtlMs?: number;
   readonly maxInboundCacheSize?: number;
   readonly now?: () => number;
   readonly scheduleReconnect?: (fn: () => void, delayMs: number) => TimerHandle;
   readonly cancelReconnect?: (handle: TimerHandle) => void;
+  readonly scheduleConnectTimeout?: (fn: () => void, delayMs: number) => TimerHandle;
+  readonly cancelConnectTimeout?: (handle: TimerHandle) => void;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 45_000;
 const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
+
+const TRANSIENT_NETWORK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ETIMEOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'ECONNABORTED',
+  'EPIPE',
+]);
+
+const TRANSIENT_NETWORK_MESSAGE_PATTERNS: readonly RegExp[] = [
+  /unexpected server response:\s*(502|503|504)\b/i,
+  /proxy.*(502|503|504|closed|ended|timeout)/i,
+  /connection was lost/i,
+];
+
+function isTransientNetworkError(error: unknown): boolean {
+  const queue: unknown[] = [error];
+  const visited = new Set<object>();
+  let steps = 0;
+
+  while (queue.length > 0 && steps < 8) {
+    const current = queue.shift();
+    if (typeof current !== 'object' || current === null || visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
+    steps += 1;
+
+    const record = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      data?: unknown;
+      errors?: unknown;
+    };
+
+    if (
+      typeof record.code === 'string' &&
+      TRANSIENT_NETWORK_ERROR_CODES.has(record.code.toUpperCase())
+    ) {
+      return true;
+    }
+
+    if (typeof record.message === 'string') {
+      for (const pattern of TRANSIENT_NETWORK_MESSAGE_PATTERNS) {
+        if (pattern.test(record.message)) {
+          return true;
+        }
+      }
+    }
+
+    if (record.cause !== undefined && record.cause !== null) {
+      queue.push(record.cause);
+    }
+    if (record.data !== undefined && record.data !== null) {
+      queue.push(record.data);
+    }
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        queue.push(nested);
+      }
+    }
+  }
+
+  return false;
+}
 
 function extractDisconnectStatusCode(error: unknown): number | undefined {
   if (typeof error !== 'object' || error === null) {
     return undefined;
   }
   const withOutput = error as { output?: { statusCode?: unknown }; statusCode?: unknown };
-  if (typeof withOutput.output?.statusCode === 'number' && Number.isInteger(withOutput.output.statusCode)) {
-    return withOutput.output.statusCode;
+  let explicitCode: number | undefined;
+  if (
+    typeof withOutput.output?.statusCode === 'number' &&
+    Number.isInteger(withOutput.output.statusCode)
+  ) {
+    explicitCode = withOutput.output.statusCode;
+  } else if (
+    typeof withOutput.statusCode === 'number' &&
+    Number.isInteger(withOutput.statusCode)
+  ) {
+    explicitCode = withOutput.statusCode;
   }
-  if (typeof withOutput.statusCode === 'number' && Number.isInteger(withOutput.statusCode)) {
-    return withOutput.statusCode;
+
+  if (explicitCode !== undefined) {
+    if (explicitCode === 502 || explicitCode === 504) {
+      return 503;
+    }
+    if (explicitCode === 500 && isTransientNetworkError(error)) {
+      return 503;
+    }
+    return explicitCode;
   }
+
+  if (isTransientNetworkError(error)) {
+    return 503;
+  }
+
   return undefined;
 }
 
@@ -233,11 +330,14 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly downloadMediaStream: DownloadMediaStreamFn;
   private readonly initialBackoffMs: number;
   private readonly maxBackoffMs: number;
+  private readonly connectTimeoutMs: number;
   private readonly relayTimeoutMs: number;
   private readonly maxInboundCacheSize: number;
   private readonly now: () => number;
   private readonly scheduleReconnect: (fn: () => void, delayMs: number) => TimerHandle;
   private readonly cancelReconnect: (handle: TimerHandle) => void;
+  private readonly scheduleConnectTimeout: (fn: () => void, delayMs: number) => TimerHandle;
+  private readonly cancelConnectTimeout: (handle: TimerHandle) => void;
 
   private readonly eventListeners = new Set<(event: TransportPushEvent) => void>();
   private readonly inboundMessageCache = new Map<string, WAMessage>();
@@ -247,6 +347,7 @@ export class BaileysAccountTransport implements AccountTransport {
   private socket: BaileysSocketLike | null = null;
   private detachSocketListeners: (() => void) | null = null;
   private reconnectTimer: TimerHandle | null = null;
+  private connectWatchdogTimer: TimerHandle | null = null;
   private reconnectAttempt = 0;
   private intentionalDisconnect = false;
   private lastSocketConfig: UserFacingSocketConfig | null = null;
@@ -268,11 +369,16 @@ export class BaileysAccountTransport implements AccountTransport {
     this.downloadMediaStream = config.downloadMediaStream ?? this.defaultDownloadMediaStream.bind(this);
     this.initialBackoffMs = config.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
     this.maxBackoffMs = config.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.connectTimeoutMs = config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.relayTimeoutMs = config.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS;
     this.maxInboundCacheSize = config.maxInboundCacheSize ?? DEFAULT_MAX_INBOUND_CACHE_SIZE;
     this.now = config.now ?? (() => Date.now());
     this.scheduleReconnect = config.scheduleReconnect ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.cancelReconnect = config.cancelReconnect ?? ((handle) => { clearTimeout(handle); });
+    this.scheduleConnectTimeout =
+      config.scheduleConnectTimeout ?? ((fn, delayMs) => setTimeout(fn, delayMs));
+    this.cancelConnectTimeout =
+      config.cancelConnectTimeout ?? ((handle) => { clearTimeout(handle); });
   }
 
   /**
@@ -348,6 +454,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
   public async disconnect(): Promise<void> {
     this.clearReconnectTimer();
+    this.clearConnectWatchdog();
     this.intentionalDisconnect = true;
     await this.teardownSocket();
     if (this.state !== 'closed') {
@@ -985,6 +1092,9 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private async openSocket(): Promise<void> {
     await this.teardownSocket();
+    if (this.intentionalDisconnect || this.state === 'closed') {
+      return;
+    }
     this.state = 'connecting';
 
     const wsAgent: unknown = this.proxyAgents.agent;
@@ -1009,6 +1119,9 @@ export class BaileysAccountTransport implements AccountTransport {
     this.instrumentSendNode(sock);
     this.socket = sock;
     this.attachSocketListeners(sock);
+    if (this.authStore.creds.registered) {
+      this.startConnectWatchdog(sock);
+    }
   }
 
   private instrumentSendNode(sock: BaileysSocketLike): void {
@@ -1064,6 +1177,7 @@ export class BaileysAccountTransport implements AccountTransport {
       }
 
       if (update.connection === 'open') {
+        this.clearConnectWatchdog();
         this.state = 'open';
         this.reconnectAttempt = 0;
         this.emitConnected(sock);
@@ -1155,6 +1269,10 @@ export class BaileysAccountTransport implements AccountTransport {
 
     await this.teardownSocket();
 
+    if (this.isSocketTransitionInterrupted()) {
+      return;
+    }
+
     switch (disconnect.action) {
       case 'reconnect_clean': {
         this.reconnectAttempt = 0;
@@ -1168,11 +1286,7 @@ export class BaileysAccountTransport implements AccountTransport {
         break;
       }
       case 'reconnect_backoff': {
-        const delayMs = Math.min(
-          this.maxBackoffMs,
-          this.initialBackoffMs * 2 ** this.reconnectAttempt,
-        );
-        this.reconnectAttempt += 1;
+        const delayMs = this.computeNextBackoffDelayMs();
         this.state = 'reconnecting';
         this.emitEvent({
           event: 'disconnect',
@@ -1206,6 +1320,65 @@ export class BaileysAccountTransport implements AccountTransport {
     }
   }
 
+  private computeNextBackoffDelayMs(): number {
+    const exponent = Math.min(this.reconnectAttempt, 30);
+    const delayMs = Math.min(this.maxBackoffMs, this.initialBackoffMs * 2 ** exponent);
+    this.reconnectAttempt += 1;
+    return delayMs;
+  }
+
+  private startConnectWatchdog(sock: BaileysSocketLike): void {
+    this.clearConnectWatchdog();
+    if (this.connectTimeoutMs <= 0) {
+      return;
+    }
+    this.connectWatchdogTimer = this.scheduleConnectTimeout(() => {
+      this.connectWatchdogTimer = null;
+      void this.handleConnectTimeout(sock);
+    }, this.connectTimeoutMs);
+  }
+
+  private clearConnectWatchdog(): void {
+    if (this.connectWatchdogTimer !== null) {
+      this.cancelConnectTimeout(this.connectWatchdogTimer);
+      this.connectWatchdogTimer = null;
+    }
+  }
+
+  private isSocketTransitionInterrupted(expectedState?: TransportConnectionState): boolean {
+    if (this.intentionalDisconnect || this.state === 'closed' || this.socket !== null) {
+      return true;
+    }
+    return expectedState !== undefined && this.state !== expectedState;
+  }
+
+  private async handleConnectTimeout(sock: BaileysSocketLike): Promise<void> {
+    if (this.socket !== sock || this.state !== 'connecting' || this.intentionalDisconnect) {
+      return;
+    }
+
+    this.logger.warn(
+      { connectTimeoutMs: this.connectTimeoutMs, reconnectAttempt: this.reconnectAttempt },
+      'WhatsApp socket connect watchdog timed out; tearing down stuck socket and scheduling backoff reconnect',
+    );
+
+    await this.teardownSocket();
+
+    if (this.isSocketTransitionInterrupted('connecting')) {
+      return;
+    }
+
+    const disconnect = classifyDisconnectCode(408);
+    const delayMs = this.computeNextBackoffDelayMs();
+    this.state = 'reconnecting';
+    this.emitEvent({
+      event: 'disconnect',
+      payload: { disconnect, quarantined: false },
+      timestamp: this.isoNow(),
+    });
+    this.scheduleReconnectAttempt(delayMs);
+  }
+
   private scheduleReconnectAttempt(delayMs: number): void {
     this.clearReconnectTimer();
     this.reconnectTimer = this.scheduleReconnect(() => {
@@ -1216,6 +1389,12 @@ export class BaileysAccountTransport implements AccountTransport {
             { err: error instanceof Error ? error.message : 'unknown' },
             'Scheduled reconnect failed',
           );
+          this.clearConnectWatchdog();
+          if (!this.intentionalDisconnect && this.state !== 'closed') {
+            const nextDelayMs = this.computeNextBackoffDelayMs();
+            this.state = 'reconnecting';
+            this.scheduleReconnectAttempt(nextDelayMs);
+          }
         });
       }
     }, delayMs);
@@ -1229,6 +1408,7 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   private async teardownSocket(): Promise<void> {
+    this.clearConnectWatchdog();
     const active = this.socket;
     this.socket = null;
     if (this.detachSocketListeners !== null) {
