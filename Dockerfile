@@ -52,6 +52,9 @@ RUN npm run build
 
 # ---------------------------------------------------------------------------
 # Per-role minimal production dependency stages (no devDependencies, no scripts)
+# Targets copy each workspace directory from these stages, not only root
+# node_modules: npm nests a dependency under a workspace when its version
+# differs from the hoisted copy, and Node resolves it from there.
 # ---------------------------------------------------------------------------
 FROM manifests AS deps-broker
 RUN npm ci --omit=dev --ignore-scripts --workspace=@wa-mcp-gateway/broker --include-workspace-root=false
@@ -73,13 +76,13 @@ FROM base AS broker
 COPY --from=deps-broker /app/package.json ./package.json
 COPY --from=deps-broker /app/node_modules ./node_modules
 
-COPY --from=builder /app/packages/core-contracts/package.json ./packages/core-contracts/package.json
+COPY --from=deps-broker /app/packages/core-contracts ./packages/core-contracts
 COPY --from=builder /app/packages/core-contracts/dist ./packages/core-contracts/dist
-COPY --from=builder /app/packages/durable-store/package.json ./packages/durable-store/package.json
+COPY --from=deps-broker /app/packages/durable-store ./packages/durable-store
 COPY --from=builder /app/packages/durable-store/dist ./packages/durable-store/dist
-COPY --from=builder /app/packages/policy-guard/package.json ./packages/policy-guard/package.json
+COPY --from=deps-broker /app/packages/policy-guard ./packages/policy-guard
 COPY --from=builder /app/packages/policy-guard/dist ./packages/policy-guard/dist
-COPY --from=builder /app/apps/broker/package.json ./apps/broker/package.json
+COPY --from=deps-broker /app/apps/broker ./apps/broker
 COPY --from=builder /app/apps/broker/dist ./apps/broker/dist
 
 RUN rm -f \
@@ -104,11 +107,11 @@ FROM base AS transport-worker
 COPY --from=deps-transport-worker /app/package.json ./package.json
 COPY --from=deps-transport-worker /app/node_modules ./node_modules
 
-COPY --from=builder /app/packages/core-contracts/package.json ./packages/core-contracts/package.json
+COPY --from=deps-transport-worker /app/packages/core-contracts ./packages/core-contracts
 COPY --from=builder /app/packages/core-contracts/dist ./packages/core-contracts/dist
-COPY --from=builder /app/packages/transport-baileys/package.json ./packages/transport-baileys/package.json
+COPY --from=deps-transport-worker /app/packages/transport-baileys ./packages/transport-baileys
 COPY --from=builder /app/packages/transport-baileys/dist ./packages/transport-baileys/dist
-COPY --from=builder /app/apps/transport-worker/package.json ./apps/transport-worker/package.json
+COPY --from=deps-transport-worker /app/apps/transport-worker ./apps/transport-worker
 COPY --from=builder /app/apps/transport-worker/dist ./apps/transport-worker/dist
 
 RUN rm -f \
@@ -134,9 +137,9 @@ FROM base AS egress-proxy
 COPY --from=deps-egress-proxy /app/package.json ./package.json
 COPY --from=deps-egress-proxy /app/node_modules ./node_modules
 
-COPY --from=builder /app/packages/core-contracts/package.json ./packages/core-contracts/package.json
+COPY --from=deps-egress-proxy /app/packages/core-contracts ./packages/core-contracts
 COPY --from=builder /app/packages/core-contracts/dist ./packages/core-contracts/dist
-COPY --from=builder /app/apps/egress-proxy/package.json ./apps/egress-proxy/package.json
+COPY --from=deps-egress-proxy /app/apps/egress-proxy ./apps/egress-proxy
 COPY --from=builder /app/apps/egress-proxy/dist ./apps/egress-proxy/dist
 
 RUN rm -f \
@@ -160,9 +163,9 @@ FROM base AS mcp-server
 COPY --from=deps-mcp-server /app/package.json ./package.json
 COPY --from=deps-mcp-server /app/node_modules ./node_modules
 
-COPY --from=builder /app/packages/core-contracts/package.json ./packages/core-contracts/package.json
+COPY --from=deps-mcp-server /app/packages/core-contracts ./packages/core-contracts
 COPY --from=builder /app/packages/core-contracts/dist ./packages/core-contracts/dist
-COPY --from=builder /app/apps/mcp-server/package.json ./apps/mcp-server/package.json
+COPY --from=deps-mcp-server /app/apps/mcp-server ./apps/mcp-server
 COPY --from=builder /app/apps/mcp-server/dist ./apps/mcp-server/dist
 
 RUN rm -f \
