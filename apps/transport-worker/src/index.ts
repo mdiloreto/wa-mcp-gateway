@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import {
   BaileysAccountTransport,
   createRedactedTransportLogger,
+  installConsoleRedaction,
   type BaileysTransportConfig,
 } from '@wa-mcp-gateway/transport-baileys';
 import { loadWorkerConfigFromEnv, type TransportWorkerConfig } from './config.js';
@@ -25,7 +26,7 @@ export async function startTransportWorker(
   const transport = await BaileysAccountTransport.create({
     authDir: config.authDir,
     proxyUrl: config.proxyUrl,
-    waVersion: config.waVersion,
+    ...(config.waVersion !== undefined ? { waVersion: config.waVersion } : {}),
     logger,
     ...transportOverrides,
   });
@@ -58,6 +59,7 @@ export async function startTransportWorker(
 }
 
 async function runMain(): Promise<void> {
+  installConsoleRedaction();
   const config = await loadWorkerConfigFromEnv();
   const logger = createRedactedTransportLogger(config.logLevel);
   const worker = await startTransportWorker(config, { logger });

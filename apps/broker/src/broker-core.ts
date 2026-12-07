@@ -277,7 +277,7 @@ function toAgentAlias(alias: Alias): AgentAlias {
 function shouldAutoReconnectAccount(account: AccountRecord): boolean {
   if (
     account.status === 'unlinked' ||
-    account.status === 'halted' ||
+    (account.status === 'halted' && account.disconnectReason === 'connection_replaced') ||
     account.status === 'unbound'
   ) {
     return false;
@@ -546,6 +546,11 @@ export class BrokerCore {
             },
           });
         } else if (disconnect.action === 'halt_alert') {
+          // The transport retries halted accounts slowly; each retry that halts again
+          // is the same episode, so it must not write another status update or audit row.
+          if (account.status === 'halted' && account.disconnectReason === disconnect.reason) {
+            return;
+          }
           this.store.accounts.update(account.id, {
             status: 'halted',
             disconnectReason: disconnect.reason,

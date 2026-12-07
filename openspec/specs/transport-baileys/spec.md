@@ -2,16 +2,16 @@
 
 ## Purpose
 
-Implements the pluggable `AccountTransport` contract on pinned `baileys@7.0.1` inside `apps/transport-worker` with explicit proxy routing, pinned WA Web version, SQLite exclusive-lock atomic auth storage, `seenOutboxIds` deduplication, `relayMessage` pre-write classification, full disconnect taxonomy, server-push linking, auth wipe on unlink, and RPC media streaming.
+Implements the pluggable `AccountTransport` contract on `baileys@7.1.1` inside `apps/transport-worker` with explicit proxy routing, live WA Web version resolution via egress-proxy with pinned fallback, SQLite exclusive-lock atomic auth storage, `seenOutboxIds` deduplication, `relayMessage` pre-write classification, full disconnect taxonomy, server-push linking, auth wipe on unlink, and RPC media streaming.
 
 ## Requirements
 
-### Requirement: Verified dual proxy plumbing and pinned WA Web version
-The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST pin the WhatsApp Web protocol `version` in config without ever calling `fetchLatestBaileysVersion`.
+### Requirement: Verified dual proxy plumbing and live WA Web version resolution
+The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST resolve the WhatsApp Web protocol `version` live via `fetchLatestWaWebVersion` (only `web.whatsapp.com/sw.js`, routed through `fetchAgent`/egress-proxy) with a pinned fallback and optional operator pin, without ever calling `fetchLatestBaileysVersion`.
 
 #### Scenario: Startup and messaging perform zero non-WhatsApp fetches
 - **WHEN** the worker initializes and connects to WhatsApp
-- **THEN** it uses the pinned WA Web version without contacting GitHub and routes all WebSocket and media HTTP traffic through `agent` and `fetchAgent`
+- **THEN** it resolves the WA Web version live via `fetchLatestWaWebVersion` (`web.whatsapp.com/sw.js` through `fetchAgent`, falling back to the pinned version, or using an explicit `WA_VERSION` override) without ever contacting GitHub, and routes all WebSocket and media HTTP traffic through `agent` and `fetchAgent`
 
 ### Requirement: Hardened Baileys flags, zero auto-download, and thumbnail omission
 The worker MUST configure `generateHighQualityLinkPreview: false` (without installing `link-preview-js`), `syncFullHistory: false`, `markOnlineOnConnect: false`, `emitOwnEvents: false`, zero automatic download of unapproved inbound media, and MUST omit native thumbnail addons (`sharp`/`jimp`) by passing precomputed `jpegThumbnail` or omitting thumbnails.
@@ -65,12 +65,17 @@ The worker MUST construct messages with `generateWAMessage` and wrap `relayMessa
 - **THEN** the worker returns `{ outcome: "written" }` and emits zero `server_ack` events until WhatsApp sends a server-originated `messages.update` or receipt
 
 ### Requirement: Complete disconnect taxonomy and 401 auth quarantine
-The worker MUST classify close codes explicitly: `515` (`restart_required`) triggers automatic clean reconnect; `408`, `428`, and `503` trigger bounded backoff reconnect; `440`, `403`, `411`, `500`, and any unknown/unclassified code halt automatic reconnect and emit a structured owner alert; `401` (`logged_out`) halts reconnect, quarantines the auth state, and notifies the broker to mark the account unlinked.
+The worker MUST classify close codes explicitly: `515` (`restart_required`) triggers automatic clean reconnect; `408`, `428`, and `503` trigger bounded backoff reconnect; `440` (`connection_replaced`) halts with an owner alert and no retry; `403`, `411`, `500`, and any unknown code halt with an owner alert and, for a linked account, retry at a slow fixed interval; `401` (`logged_out`) halts reconnect, quarantines the auth state, and notifies the broker to mark the account unlinked.
 
 #### Scenario: Code 503 triggers backoff while unknown code halts and alerts
 - **WHEN** WhatsApp closes the socket with status `503`
 - **THEN** the worker schedules a bounded backoff reconnect
 - **AND** when WhatsApp closes with an unknown status code such as `499`, the worker halts automatic reconnect and emits an owner alert
+
+#### Scenario: Halted linked account retries at a slow fixed interval
+- **WHEN** a linked (registered) account closes with `403`, `411`, `500`, or an unknown code
+- **THEN** the worker halts, emits an owner alert, and schedules one retry after the slow fixed interval (default 5 minutes), again after each further halt close, until the account reconnects
+- **AND** a `440` close, or a halt close of an unregistered pairing attempt, schedules no retry
 
 #### Scenario: Code 401 quarantines auth state and unlinks account
 - **WHEN** WhatsApp closes the socket with status `401`

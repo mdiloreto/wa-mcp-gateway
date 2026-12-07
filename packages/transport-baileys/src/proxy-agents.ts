@@ -4,10 +4,23 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import { ProxyAgent } from 'undici';
 
 /**
- * Pinned WhatsApp Web protocol version tuple (matching baileys@7.0.1 defaults).
- * Never call `fetchLatestBaileysVersion` (which performs hidden GitHub egress).
+ * Pinned WhatsApp Web protocol version tuple (matching baileys@7.1.1 defaults),
+ * used as the fallback when live resolution fails.
+ *
+ * `fetchLatestBaileysVersion` MUST NEVER be called: it performs hidden GitHub egress.
+ * `fetchLatestWaWebVersion` is allowed because it only queries
+ * `https://web.whatsapp.com/sw.js`, and callers route it through `proxyAgents.fetchAgent`
+ * (egress-proxy) so it stays inside the `whatsapp.com` allowlist.
  */
-export const DEFAULT_PINNED_WA_VERSION: WAVersion = [2, 3000, 1056491763];
+export const DEFAULT_PINNED_WA_VERSION: WAVersion = [2, 3000, 1057620564];
+
+export function isValidWaVersionTuple(value: unknown): value is WAVersion {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((part) => typeof part === 'number' && Number.isInteger(part) && part >= 0)
+  );
+}
 
 export interface DualProxyAgents {
   readonly proxyUrl: string;
