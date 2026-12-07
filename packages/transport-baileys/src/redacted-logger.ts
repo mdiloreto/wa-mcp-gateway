@@ -30,3 +30,39 @@ export function createRedactedTransportLogger(level = 'info'): Logger {
     },
   });
 }
+
+const CONSOLE_METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
+const CONSOLE_PLACEHOLDER = '[redacted]';
+
+function redactConsoleArg(arg: unknown): unknown {
+  if (arg instanceof Error) return arg.message;
+  if (arg === null || (typeof arg !== 'object' && typeof arg !== 'function' && typeof arg !== 'symbol')) {
+    return arg;
+  }
+  return CONSOLE_PLACEHOLDER;
+}
+
+let activeUninstall: (() => void) | undefined;
+
+// Dependencies such as libsignal console.* whole session objects, private keys included.
+export function installConsoleRedaction(): () => void {
+  if (activeUninstall) return activeUninstall;
+  const originals = CONSOLE_METHODS.map(
+    (method) => Reflect.get(console, method) as (...args: unknown[]) => void,
+  );
+  CONSOLE_METHODS.forEach((method, index) => {
+    const original = originals[index] as (...args: unknown[]) => void;
+    console[method] = (...args: unknown[]): void => {
+      original.apply(console, args.map(redactConsoleArg));
+    };
+  });
+  const uninstall = (): void => {
+    if (activeUninstall !== uninstall) return;
+    CONSOLE_METHODS.forEach((method, index) => {
+      console[method] = originals[index] as never;
+    });
+    activeUninstall = undefined;
+  };
+  activeUninstall = uninstall;
+  return uninstall;
+}
