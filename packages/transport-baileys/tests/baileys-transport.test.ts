@@ -6,7 +6,12 @@ import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import {
   GatewayError,
+  MAX_KNOWN_CHATS_EVENT_BATCH,
+  MAX_MENU_OPTIONS_COUNT,
+  TransportCreateGroupResultSchema,
   TransportInboundMessageEventPayloadSchema,
+  TransportKnownChatsEventPayloadSchema,
+  UntrustedMenuOptionsSchema,
   type TransportPushEvent,
   type TransportSendMediaInput,
 } from '@wa-mcp-gateway/core-contracts';
@@ -15,6 +20,7 @@ import {
   type AnyMessageContent,
   type BaileysEventMap,
   type BinaryNode,
+  type GroupMetadata,
   type MediaDownloadOptions,
   type MessageGenerationOptions,
   type MessageRelayOptions,
@@ -43,6 +49,7 @@ interface FakeSocketController {
   readonly socket: BaileysSocketLike;
   readonly relayed: { jid: string; message: proto.IMessage; options: MessageRelayOptions }[];
   readonly pairingRequests: string[];
+  readonly groupCreateCalls: { subject: string; participants: string[] }[];
   readonly sentNodes: BinaryNode[];
   ended: boolean;
   isOpen: boolean;
@@ -55,6 +62,9 @@ interface FakeSocketController {
       sendNode: (frame: BinaryNode) => Promise<void>,
     ) => Promise<string>,
   ): void;
+  setGroupCreateHandler(
+    handler: (subject: string, participants: string[]) => Promise<GroupMetadata>,
+  ): void;
 }
 
 /** Keeps tests offline: never reach web.whatsapp.com; resolves to the pinned fallback. */
@@ -65,6 +75,7 @@ function createFakeSocket(): FakeSocketController {
   const emitter = new EventEmitter();
   const relayed: FakeSocketController['relayed'] = [];
   const pairingRequests: string[] = [];
+  const groupCreateCalls: { subject: string; participants: string[] }[] = [];
   const sentNodes: BinaryNode[] = [];
 
   let relayHandler:
@@ -75,10 +86,14 @@ function createFakeSocket(): FakeSocketController {
         sendNode: (frame: BinaryNode) => Promise<void>,
       ) => Promise<string>)
     | null = null;
+  let groupCreateHandler:
+    | ((subject: string, participants: string[]) => Promise<GroupMetadata>)
+    | null = null;
 
   const controller: FakeSocketController = {
     relayed,
     pairingRequests,
+    groupCreateCalls,
     sentNodes,
     ended: false,
     isOpen: true,
@@ -87,6 +102,9 @@ function createFakeSocket(): FakeSocketController {
     },
     setRelayHandler(handler) {
       relayHandler = handler;
+    },
+    setGroupCreateHandler(handler) {
+      groupCreateHandler = handler;
     },
     socket: {
       ev: {
@@ -125,6 +143,19 @@ function createFakeSocket(): FakeSocketController {
       requestPairingCode: (phoneNumber) => {
         pairingRequests.push(phoneNumber);
         return Promise.resolve('ABCD-EFGH');
+      },
+      groupCreate: (subject, participants) => {
+        groupCreateCalls.push({ subject, participants: [...participants] });
+        if (groupCreateHandler !== null) {
+          return groupCreateHandler(subject, participants);
+        }
+        return Promise.resolve({
+          id: '120363000000000001@g.us',
+          owner: '15550009999@s.whatsapp.net',
+          subject,
+          creation: 1700001000,
+          participants: participants.map((id) => ({ id })),
+        });
       },
       end: () => {
         controller.ended = true;
@@ -1166,7 +1197,7 @@ describe('BaileysAccountTransport', () => {
         ?.paramsJson,
     ).toBe(JSON.stringify({ id: 'flow-opt-3' }));
 
-    // Plain text or unknown target cleanly falls back to ERR_UNSUPPORTED_OPERATION
+    // Plain text or unknown target cleanly falls back to ERR_UNSUPPORTED_OPERATION with wa_send_text fallback signal
     const unsupportedPlain = await transport.sendMenuReply({
       outboxId: 'out-menu-unsupported',
       messageId: 'MSG-MENU-UNSUP',
@@ -1177,6 +1208,7 @@ describe('BaileysAccountTransport', () => {
     expect(unsupportedPlain).toEqual({
       outcome: 'failed_prewrite',
       errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
     });
     const unsupportedMissing = await transport.sendMenuReply({
       outboxId: 'out-menu-missing',
@@ -1188,6 +1220,7 @@ describe('BaileysAccountTransport', () => {
     expect(unsupportedMissing).toEqual({
       outcome: 'failed_prewrite',
       errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
     });
   });
 
@@ -1721,6 +1754,411 @@ describe('BaileysAccountTransport', () => {
     expect(transport.getState()).toBe('open');
     expect(events.at(-1)?.event).toBe('connected');
   });
+
+  it('creates WhatsApp groups via groupCreate, normalizes participants, validates @g.us JID, and fails closed when offline or unlinked', async () => {
+    const authDir = await makeTempDir();
+    const createdConfigs: UserFacingSocketConfig[] = [];
+    const fakeSocket = createFakeSocket();
+    const fixedNow = Date.parse('2026-12-08T12:00:00.000Z');
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      now: () => fixedNow,
+      socketFactory: (cfg) => {
+        createdConfigs.push(cfg);
+        return fakeSocket.socket;
+      },
+    });
+    transports.push(transport);
+
+    // 1. Disconnected / unbound slot fails closed with ERR_TRANSPORT_DISCONNECTED and zero network activity
+    await expect(
+      transport.createGroup({
+        subject: 'Household Savings',
+        participants: ['+15550101001'],
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_TRANSPORT_DISCONNECTED' });
+    expect(createdConfigs).toHaveLength(0);
+    expect(fakeSocket.groupCreateCalls).toHaveLength(0);
+
+    // 2. Connecting (not yet open) fails closed
+    await transport.connect();
+    expect(transport.getState()).toBe('connecting');
+    await expect(
+      transport.createGroup({
+        subject: 'Household Savings',
+        participants: ['+15550101001'],
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_TRANSPORT_DISCONNECTED' });
+    expect(fakeSocket.groupCreateCalls).toHaveLength(0);
+
+    // 3. Open without any linked identity fails closed
+    (fakeSocket.socket as { user?: { id?: string; lid?: string } }).user = undefined;
+    fakeSocket.emit('connection.update', { connection: 'open' });
+    await expect(
+      transport.createGroup({
+        subject: 'Household Savings',
+        participants: ['+15550101001'],
+      }),
+    ).rejects.toMatchObject({ code: 'ERR_TRANSPORT_DISCONNECTED' });
+    expect(fakeSocket.groupCreateCalls).toHaveLength(0);
+
+    // 4. Linked open slot normalizes E.164 and device-suffixed PN JIDs, deduplicates, and returns canonical @g.us result
+    (fakeSocket.socket as { user?: { id?: string; lid?: string } }).user = {
+      id: '15550009999@s.whatsapp.net',
+    };
+    const created = await transport.createGroup({
+      subject: '  Household Savings  ',
+      participants: [
+        '+15550101001',
+        '15550101001@s.whatsapp.net',
+        '15550101002:4@S.WHATSAPP.NET',
+      ],
+    });
+    expect(createdConfigs[0]?.agent).toBeInstanceOf(HttpsProxyAgent);
+    expect(fakeSocket.groupCreateCalls).toEqual([
+      {
+        subject: 'Household Savings',
+        participants: ['15550101001@s.whatsapp.net', '15550101002@s.whatsapp.net'],
+      },
+    ]);
+    expect(TransportCreateGroupResultSchema.parse(created)).toEqual({
+      groupJid: '120363000000000001@g.us',
+      subject: 'Household Savings',
+      participantJids: ['15550101001@s.whatsapp.net', '15550101002@s.whatsapp.net'],
+      createdAt: new Date(1700001000 * 1000).toISOString(),
+    });
+
+    // 5. Solo group (participants omitted) calls groupCreate with empty participant array and uses now() if creation absent
+    fakeSocket.setGroupCreateHandler((subject) =>
+      Promise.resolve({
+        id: '120363000000000002@G.US',
+        owner: '15550009999@s.whatsapp.net',
+        subject,
+        participants: [],
+      }),
+    );
+    const solo = await transport.createGroup({ subject: 'Solo Reminders' });
+    expect(solo).toEqual({
+      groupJid: '120363000000000002@g.us',
+      subject: 'Solo Reminders',
+      participantJids: [],
+      createdAt: new Date(fixedNow).toISOString(),
+    });
+
+    // 6. Invalid participants and blank subjects reject with ERR_VALIDATION before calling groupCreate
+    const callsBeforeInvalid = fakeSocket.groupCreateCalls.length;
+    const invalidInputs = [
+      { subject: '   ' },
+      { subject: 'Bad\u0000Name' },
+      { subject: 'Group', participants: ['120363000000000001@g.us'] },
+      { subject: 'Group', participants: ['1234567890@lid'] },
+      { subject: 'Group', participants: ['not-a-phone'] },
+      { subject: 'Group', participants: ['abc@s.whatsapp.net'] },
+      { subject: 'Group', participants: ['+123'] },
+    ];
+    for (const invalid of invalidInputs) {
+      await expect(transport.createGroup(invalid)).rejects.toMatchObject({
+        code: 'ERR_VALIDATION',
+      });
+    }
+    expect(fakeSocket.groupCreateCalls).toHaveLength(callsBeforeInvalid);
+
+    // 7. Non-@g.us JID returned by Baileys is rejected with ERR_VALIDATION
+    fakeSocket.setGroupCreateHandler((subject) =>
+      Promise.resolve({
+        id: '15550101001@s.whatsapp.net',
+        owner: '15550009999@s.whatsapp.net',
+        subject,
+        participants: [],
+      }),
+    );
+    await expect(transport.createGroup({ subject: 'Bad Response' })).rejects.toMatchObject({
+      code: 'ERR_VALIDATION',
+    });
+
+    // 8. Closed underlying websocket fails closed with ERR_TRANSPORT_DISCONNECTED
+    fakeSocket.isOpen = false;
+    await expect(transport.createGroup({ subject: 'Offline' })).rejects.toMatchObject({
+      code: 'ERR_TRANSPORT_DISCONNECTED',
+    });
+  });
+
+  it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'FLOW-CTA-ONLY', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          message: {
+            interactiveMessage: {
+              body: { text: 'Visit our portal' },
+              nativeFlowMessage: {
+                buttons: [
+                  {
+                    name: 'cta_url',
+                    buttonParamsJson: JSON.stringify({ display_text: 'Open', url: 'https://example.com' }),
+                  },
+                ],
+              },
+            },
+          },
+        },
+        {
+          key: { id: 'FLOW-QR', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          message: {
+            interactiveMessage: {
+              body: { text: 'Choose action' },
+              nativeFlowMessage: {
+                buttons: [
+                  {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({ id: 'opt_1', display_text: 'Check balance' }),
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    // Non-replyable CTA-only nativeFlowMessage fails pre-write without relaying or sending plain text
+    const ctaRes = await transport.sendMenuReply({
+      outboxId: 'out-cta-1',
+      messageId: 'MSG-CTA-1',
+      recipientJid: '15550101001@s.whatsapp.net',
+      targetMessageId: 'FLOW-CTA-ONLY',
+      selectedOptionId: 'opt_1',
+    });
+    expect(ctaRes).toEqual({
+      outcome: 'failed_prewrite',
+      errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
+    });
+    expect(fakeSocket.relayed).toHaveLength(0);
+
+    // Protocol rejection on native_flow reply returns ERR_UNSUPPORTED_OPERATION + fallback: 'wa_send_text'
+    fakeSocket.setRelayHandler(() =>
+      Promise.reject(new Error('feature-not-implemented: interactive native_flow reply unsupported')),
+    );
+    const rejectedFlowRes = await transport.sendMenuReply({
+      outboxId: 'out-flow-rej-1',
+      messageId: 'MSG-FLOW-REJ-1',
+      recipientJid: '15550101001@s.whatsapp.net',
+      targetMessageId: 'FLOW-QR',
+      selectedOptionId: 'opt_1',
+      selectedText: 'Check balance',
+    });
+    expect(rejectedFlowRes).toEqual({
+      outcome: 'failed_prewrite',
+      errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
+    });
+    expect(fakeSocket.relayed).toHaveLength(0);
+  });
+
+  it('emits sanitized normalized knownChats metadata batches from chat, contact, group, and inbound events while keeping syncFullHistory: false', async () => {
+    const authDir = await makeTempDir();
+    const createdConfigs: UserFacingSocketConfig[] = [];
+    const fakeSocket = createFakeSocket();
+    const events: TransportPushEvent[] = [];
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: (cfg) => {
+        createdConfigs.push(cfg);
+        return fakeSocket.socket;
+      },
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    // Confirm syncFullHistory remains strictly false
+    expect(createdConfigs[0]?.syncFullHistory).toBe(false);
+    expect(createdConfigs[0]?.shouldSyncHistoryMessage?.({})).toBe(false);
+
+    // chats.upsert: includes DM, group, and status@broadcast (status must be filtered out)
+    fakeSocket.emit('chats.upsert', [
+      {
+        id: '15550101001:2@S.WHATSAPP.NET',
+        name: 'Telecom\u202E Bot\u200B',
+        conversationTimestamp: 1700001100,
+      },
+      {
+        id: '120363000000000010@g.us',
+        name: 'Family\u{E0041} Chat',
+        conversationTimestamp: 1700001200,
+      },
+      {
+        id: 'status@broadcast',
+        name: 'Status',
+      },
+    ]);
+
+    // chats.update: name update + unread-only update (unread-only skipped)
+    fakeSocket.emit('chats.update', [
+      { id: '15550101001@s.whatsapp.net', unreadCount: 3 },
+      {
+        id: '15550101001@s.whatsapp.net',
+        name: 'Telecom Support',
+        conversationTimestamp: 1700001300,
+      },
+    ]);
+
+    // contacts.upsert & contacts.update (including LID + phoneNumber mapping)
+    fakeSocket.emit('contacts.upsert', [
+      {
+        id: '987654321@lid',
+        phoneNumber: '15550101003:1@s.whatsapp.net',
+        verifiedName: '\uFF22ank Bot\uFEFF',
+      },
+    ]);
+    fakeSocket.emit('contacts.update', [
+      { id: '15550101004@s.whatsapp.net', notify: 'Alice\u2066' },
+      { id: '15550101005@s.whatsapp.net' }, // no name -> skipped
+    ]);
+
+    // groups.upsert & groups.update
+    fakeSocket.emit('groups.upsert', [
+      {
+        id: '120363000000000020@G.US',
+        owner: '15550009999@s.whatsapp.net',
+        subject: 'Household\u200D Savings',
+        creation: 1700001400,
+        participants: [],
+      },
+    ]);
+    fakeSocket.emit('groups.update', [
+      {
+        id: '120363000000000020@g.us',
+        subject: 'Household Savings 2026',
+        subjectTime: 1700001500,
+      },
+    ]);
+
+    // Inbound group message must NOT overwrite cached group subject with sender pushName
+    fakeSocket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: {
+            id: 'GRP-MSG-1',
+            remoteJid: '120363000000000020@g.us',
+            participant: '15550101004@s.whatsapp.net',
+            fromMe: false,
+          },
+          pushName: 'Alice Sender',
+          messageTimestamp: 1700001600,
+          message: { conversation: 'Hi group' },
+        },
+      ],
+    });
+
+    // Large batch (> MAX_KNOWN_CHATS_EVENT_BATCH = 500) splits cleanly into multiple valid RPC push batches
+    const bulkChats = Array.from({ length: MAX_KNOWN_CHATS_EVENT_BATCH + 25 }, (_, i) => ({
+      id: `${15550000000 + i}@s.whatsapp.net`,
+      name: `Contact ${i}`,
+    }));
+    fakeSocket.emit('chats.upsert', bulkChats);
+
+    const knownEvents = events.filter((e) => e.event === 'knownChats');
+    expect(knownEvents.length).toBeGreaterThanOrEqual(8);
+
+    // Every emitted knownChats payload conforms strictly to TransportKnownChatsEventPayloadSchema
+    for (const ev of knownEvents) {
+      const parsed = TransportKnownChatsEventPayloadSchema.parse(ev.payload);
+      expect(parsed.chats.length).toBeGreaterThan(0);
+      expect(parsed.chats.length).toBeLessThanOrEqual(MAX_KNOWN_CHATS_EVENT_BATCH);
+      expect(parsed.chats.some((c) => c.jid.includes('broadcast'))).toBe(false);
+    }
+
+    // Verify specific normalized sanitized entries
+    expect(knownEvents[0]?.payload.chats).toEqual([
+      {
+        jid: '15550101001@s.whatsapp.net',
+        chatType: 'dm',
+        displayName: 'Telecom Bot',
+        lastActivityAt: new Date(1700001100 * 1000).toISOString(),
+      },
+      {
+        jid: '120363000000000010@g.us',
+        chatType: 'group',
+        displayName: 'Family Chat',
+        lastActivityAt: new Date(1700001200 * 1000).toISOString(),
+      },
+    ]);
+    expect(knownEvents[1]?.payload.chats).toEqual([
+      {
+        jid: '15550101001@s.whatsapp.net',
+        chatType: 'dm',
+        displayName: 'Telecom Support',
+        lastActivityAt: new Date(1700001300 * 1000).toISOString(),
+      },
+    ]);
+    expect(knownEvents[2]?.payload.chats).toEqual([
+      { jid: '987654321@lid', chatType: 'dm', displayName: 'Bank Bot' },
+      { jid: '15550101003@s.whatsapp.net', chatType: 'dm', displayName: 'Bank Bot' },
+    ]);
+    expect(knownEvents[3]?.payload.chats).toEqual([
+      { jid: '15550101004@s.whatsapp.net', chatType: 'dm', displayName: 'Alice' },
+    ]);
+    expect(knownEvents[4]?.payload.chats).toEqual([
+      {
+        jid: '120363000000000020@g.us',
+        chatType: 'group',
+        displayName: 'Household Savings',
+        lastActivityAt: new Date(1700001400 * 1000).toISOString(),
+      },
+    ]);
+    expect(knownEvents[5]?.payload.chats).toEqual([
+      {
+        jid: '120363000000000020@g.us',
+        chatType: 'group',
+        displayName: 'Household Savings 2026',
+        lastActivityAt: new Date(1700001500 * 1000).toISOString(),
+      },
+    ]);
+    // Group inbound message kept the cached group subject rather than sender's pushName
+    expect(knownEvents[6]?.payload.chats).toEqual([
+      {
+        jid: '120363000000000020@g.us',
+        chatType: 'group',
+        displayName: 'Household Savings 2026',
+        lastActivityAt: new Date(1700001600 * 1000).toISOString(),
+      },
+    ]);
+
+    // Bulk batch split into 500 + 25
+    expect(knownEvents[7]?.payload.chats).toHaveLength(MAX_KNOWN_CHATS_EVENT_BATCH);
+    expect(knownEvents[8]?.payload.chats).toHaveLength(25);
+
+    // After disconnect, stale socket metadata events are ignored
+    const countBeforeDisconnect = events.filter((e) => e.event === 'knownChats').length;
+    await transport.disconnect();
+    fakeSocket.emit('chats.upsert', [{ id: '15550101999@s.whatsapp.net', name: 'Stale' }]);
+    expect(events.filter((e) => e.event === 'knownChats')).toHaveLength(countBeforeDisconnect);
+  });
 });
 
 describe('mapInboundWAMessage alt-JID and quotedMessageId extraction', () => {
@@ -1941,5 +2379,365 @@ describe('mapInboundWAMessage alt-JID and quotedMessageId extraction', () => {
       expect(mapped?.fields.text?.value).toBe('Still valid message');
       expect(TransportInboundMessageEventPayloadSchema.safeParse(mapped).success).toBe(true);
     }
+  });
+});
+
+describe('mapInboundWAMessage structured menuOptions extraction', () => {
+  const fixedNowMs = Date.parse('2026-12-08T12:00:00.000Z');
+
+  it('extracts and sanitizes buttonsMessage menus with bidi/zero-width/tag stripping and NFKC', () => {
+    const mapped = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-BTN-MENU-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002000,
+        message: {
+          buttonsMessage: {
+            contentText: 'Select\u202E an option',
+            buttons: [
+              {
+                buttonId: 'btn_\u200Bbal\u0007',
+                buttonText: { displayText: '\u202E\u{E0001}\u{E0048}\uFF23heck \uFB01le\uFEFF' },
+              },
+              {
+                buttonId: 'btn_support',
+                buttonText: { displayText: 'Talk\u2066 to support\u200D' },
+              },
+              {
+                // Empty after stripping controls -> dropped cleanly
+                buttonId: '\u200B\u202E  ',
+                buttonText: { displayText: 'Ignored' },
+              },
+            ],
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(mapped).not.toBeNull();
+    const parsed = TransportInboundMessageEventPayloadSchema.parse(mapped);
+    expect(parsed.fields.text?.value).toBe('Select an option');
+    expect(parsed.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'buttons',
+      options: [
+        {
+          id: 'btn_bal',
+          label: { untrusted: true, value: 'Check file', truncated: false },
+        },
+        {
+          id: 'btn_support',
+          label: { untrusted: true, value: 'Talk to support', truncated: false },
+        },
+      ],
+      truncated: false,
+    });
+    expect(UntrustedMenuOptionsSchema.parse(parsed.menuOptions)).toEqual(parsed.menuOptions);
+    expect(JSON.stringify(parsed.menuOptions)).not.toContain('@s.whatsapp.net');
+  });
+
+  it('extracts and sanitizes listMessage menus across sections with descriptions and caps >50 options', () => {
+    const mapped = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-LIST-MENU-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002001,
+        message: {
+          listMessage: {
+            description: 'Main menu',
+            sections: [
+              {
+                title: 'Account',
+                rows: [
+                  {
+                    rowId: 'row_balance\u200B',
+                    title: '\uFF22alance',
+                    description: 'View\u202E current\u061C balance',
+                  },
+                  {
+                    rowId: 'row_invoice',
+                    title: 'Download invoice',
+                  },
+                ],
+              },
+              {
+                title: 'Plans',
+                rows: [
+                  {
+                    rowId: 'row_upgrade',
+                    title: 'Upgrade\uFEFF plan',
+                    description: 'Switch \uFB01ber tier',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(mapped).not.toBeNull();
+    const parsed = TransportInboundMessageEventPayloadSchema.parse(mapped);
+    expect(parsed.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'list',
+      options: [
+        {
+          id: 'row_balance',
+          label: { untrusted: true, value: 'Balance', truncated: false },
+          description: { untrusted: true, value: 'View current balance', truncated: false },
+        },
+        {
+          id: 'row_invoice',
+          label: { untrusted: true, value: 'Download invoice', truncated: false },
+        },
+        {
+          id: 'row_upgrade',
+          label: { untrusted: true, value: 'Upgrade plan', truncated: false },
+          description: { untrusted: true, value: 'Switch fiber tier', truncated: false },
+        },
+      ],
+      truncated: false,
+    });
+
+    // > 50 options truncates at MAX_MENU_OPTIONS_COUNT (50) with truncated: true
+    const sixtyRows = Array.from({ length: MAX_MENU_OPTIONS_COUNT + 15 }, (_, idx) => ({
+      rowId: `row_${idx + 1}`,
+      title: `Option ${idx + 1}`,
+    }));
+    const capped = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-LIST-CAPPED', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002002,
+        message: {
+          listMessage: {
+            description: 'Large menu',
+            sections: [{ title: 'All', rows: sixtyRows }],
+          },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(capped?.menuOptions?.menuKind).toBe('list');
+    expect(capped?.menuOptions?.untrusted).toBe(true);
+    expect(capped?.menuOptions?.truncated).toBe(true);
+    expect(capped?.menuOptions?.options).toHaveLength(MAX_MENU_OPTIONS_COUNT);
+    expect(capped?.menuOptions?.options[0]?.id).toBe('row_1');
+    expect(capped?.menuOptions?.options[MAX_MENU_OPTIONS_COUNT - 1]?.id).toBe(
+      `row_${MAX_MENU_OPTIONS_COUNT}`,
+    );
+    expect(TransportInboundMessageEventPayloadSchema.safeParse(capped).success).toBe(true);
+  });
+
+  it('extracts nativeFlowMessage quick_reply and single_select (including viewOnce/ephemeral wrappers) with expiresAtHint', () => {
+    // Wrapped inside ephemeralMessage -> viewOnceMessage -> interactiveMessage.nativeFlowMessage
+    const quickReplyMsg = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-NF-QR-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002010,
+        message: {
+          ephemeralMessage: {
+            message: {
+              viewOnceMessage: {
+                message: {
+                  interactiveMessage: {
+                    body: { text: 'Confirm appointment?' },
+                    nativeFlowMessage: {
+                      messageParamsJson: JSON.stringify({
+                        expiresAtHint: '2026-12-09T18:00:00Z\u200B',
+                      }),
+                      buttons: [
+                        {
+                          name: 'quick_reply',
+                          buttonParamsJson: JSON.stringify({
+                            id: 'qr_yes\u202E',
+                            display_text: 'Confirm\u200B slot',
+                            description: 'Locks your\u2066 booking',
+                          }),
+                        },
+                        {
+                          name: 'cta_url',
+                          buttonParamsJson: JSON.stringify({
+                            display_text: 'Ignored link',
+                            url: 'https://example.com',
+                          }),
+                        },
+                        {
+                          name: 'quick_reply',
+                          buttonParamsJson: JSON.stringify({
+                            id: 'qr_reschedule',
+                            title: 'Reschedule',
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(quickReplyMsg).not.toBeNull();
+    const parsedQr = TransportInboundMessageEventPayloadSchema.parse(quickReplyMsg);
+    expect(parsedQr.fields.text?.value).toBe('Confirm appointment?');
+    expect(parsedQr.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'native_flow',
+      expiresAtHint: '2026-12-09T18:00:00Z',
+      options: [
+        {
+          id: 'qr_yes',
+          label: { untrusted: true, value: 'Confirm slot', truncated: false },
+          description: { untrusted: true, value: 'Locks your booking', truncated: false },
+        },
+        {
+          id: 'qr_reschedule',
+          label: { untrusted: true, value: 'Reschedule', truncated: false },
+        },
+      ],
+      truncated: false,
+    });
+
+    // single_select flattens sections[].rows[] and extracts button-level expires_at_hint
+    const singleSelectMsg = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-NF-SS-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002011,
+        message: {
+          interactiveMessage: {
+            body: { text: 'Pick delivery window' },
+            nativeFlowMessage: {
+              buttons: [
+                {
+                  name: 'single_select',
+                  buttonParamsJson: JSON.stringify({
+                    title: 'Windows',
+                    expires_at_hint: '2026-12-10T12:00:00Z',
+                    sections: [
+                      {
+                        title: 'Morning',
+                        rows: [
+                          {
+                            id: 'slot_am',
+                            title: '09:00 - 12:00',
+                            description: 'Express\u200B courier',
+                          },
+                        ],
+                      },
+                      {
+                        title: 'Afternoon',
+                        rows: [
+                          {
+                            id: 'slot_pm',
+                            title: '14:00 - 18:00',
+                            description: 'Standard',
+                          },
+                        ],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(singleSelectMsg).not.toBeNull();
+    const parsedSs = TransportInboundMessageEventPayloadSchema.parse(singleSelectMsg);
+    expect(parsedSs.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'native_flow',
+      expiresAtHint: '2026-12-10T12:00:00Z',
+      options: [
+        {
+          id: 'slot_am',
+          label: { untrusted: true, value: '09:00 - 12:00', truncated: false },
+          description: { untrusted: true, value: 'Express courier', truncated: false },
+        },
+        {
+          id: 'slot_pm',
+          label: { untrusted: true, value: '14:00 - 18:00', truncated: false },
+          description: { untrusted: true, value: 'Standard', truncated: false },
+        },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('drops malformed, oversized, or deeply nested buttonParamsJson safely without crashing message ingest', () => {
+    const deeplyNestedJson = `${'{"a":'.repeat(40)}1${'}'.repeat(40)}`;
+    const oversizedJson = JSON.stringify({ id: 'big', display_text: 'x'.repeat(70 * 1024) });
+
+    // 1. All buttons malformed/adversarial -> menuOptions omitted, message still ingests cleanly
+    const allBad = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-NF-BAD-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002020,
+        message: {
+          interactiveMessage: {
+            body: { text: 'Still readable body' },
+            nativeFlowMessage: {
+              messageParamsJson: '{not-json',
+              buttons: [
+                { name: 'quick_reply', buttonParamsJson: '{broken json' },
+                { name: 'quick_reply', buttonParamsJson: deeplyNestedJson },
+                { name: 'quick_reply', buttonParamsJson: oversizedJson },
+                { name: 'single_select', buttonParamsJson: '["array-not-object"]' },
+              ],
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(allBad).not.toBeNull();
+    expect(allBad?.fields.text?.value).toBe('Still readable body');
+    expect('menuOptions' in (allBad ?? {})).toBe(false);
+    expect(TransportInboundMessageEventPayloadSchema.safeParse(allBad).success).toBe(true);
+
+    // 2. Mix of malformed and valid buttons -> drops only malformed entries and preserves valid options
+    const mixed = mapInboundWAMessage(
+      {
+        key: { id: 'MSG-NF-MIX-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1700002021,
+        message: {
+          interactiveMessage: {
+            body: { text: 'Mixed payload' },
+            nativeFlowMessage: {
+              buttons: [
+                { name: 'quick_reply', buttonParamsJson: deeplyNestedJson },
+                {
+                  name: 'quick_reply',
+                  buttonParamsJson: JSON.stringify({ id: 'ok_1', display_text: 'Valid option' }),
+                },
+              ],
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+
+    expect(mixed).not.toBeNull();
+    expect(mixed?.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'native_flow',
+      options: [
+        {
+          id: 'ok_1',
+          label: { untrusted: true, value: 'Valid option', truncated: false },
+        },
+      ],
+      truncated: false,
+    });
+    expect(TransportInboundMessageEventPayloadSchema.safeParse(mixed).success).toBe(true);
   });
 });

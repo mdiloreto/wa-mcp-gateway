@@ -51,8 +51,8 @@ function toSafeErrorEnvelope(error: unknown): ErrorEnvelope {
  *
  * Connects to the Broker's slot RPC TCP endpoint using `core-contracts` binary framing,
  * completes the HMAC-SHA256 challenge-response handshake using the slot secret,
- * dispatches all 11 RPC commands to `AccountTransport`, streams `blobStream` chunks
- * bidirectionally, and pushes all 6 `TransportPushEvent` types to the broker.
+ * dispatches all 12 RPC commands to `AccountTransport`, streams `blobStream` chunks
+ * bidirectionally, and pushes all 7 `TransportPushEvent` types to the broker.
  */
 export class TransportRpcWorker {
   private readonly slotId: string;
@@ -375,6 +375,16 @@ export class TransportRpcWorker {
       }
       case 'wipeAuth': {
         const result = await this.transport.wipeAuth();
+        return { type: 'response', requestId: req.requestId, ok: true, result };
+      }
+      case 'createGroup': {
+        if (typeof this.transport.createGroup !== 'function') {
+          throw new GatewayError(
+            'ERR_UNSUPPORTED_OPERATION',
+            'Active transport does not support createGroup',
+          );
+        }
+        const result = await this.transport.createGroup(req.params);
         return { type: 'response', requestId: req.requestId, ok: true, result };
       }
     }
