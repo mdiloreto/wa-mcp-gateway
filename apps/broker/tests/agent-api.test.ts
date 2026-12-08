@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   AGENT_API_V1_PATHS,
-  GATEWAY_V1_1_CAPABILITIES,
+  GATEWAY_CAPABILITIES,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
@@ -686,11 +686,11 @@ describe('Broker Agent HTTP API v1', () => {
       stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
     });
 
-    // 1. /v1/accounts exposes readAliasIds, identityAliasIds, and all 8 V1.1 gatewayCapabilities
+    // 1. /v1/accounts exposes readAliasIds, identityAliasIds, and all 11 V1.1 + V1.2 gatewayCapabilities
     const acctsRes = await agentFetch(h.baseUrl, 'GET', AGENT_API_V1_PATHS.accountsList, scopedTok.token);
     expect(acctsRes.status).toBe(200);
     expect(acctsRes.body).toMatchObject({
-      gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+      gatewayCapabilities: [...GATEWAY_CAPABILITIES],
       readAliasIds: [expensesGroup.id],
       identityAliasIds: [aliceAliasId],
     });
@@ -1286,7 +1286,7 @@ describe('Broker Agent HTTP API v1', () => {
       stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
     });
 
-    // 1. /v1/accounts returns account.role while holding V1.2 capability flags until task 8.2
+    // 1. /v1/accounts returns account.role and advertises all 11 V1.1 + V1.2 gatewayCapabilities flags
     const acctsRes = await agentFetch(h.baseUrl, 'GET', AGENT_API_V1_PATHS.accountsList, tok.token);
     expect(acctsRes.status).toBe(200);
     const acctsBody = acctsRes.body as {
@@ -1295,7 +1295,7 @@ describe('Broker Agent HTTP API v1', () => {
     };
     expect(acctsBody.accounts.find((a) => a.id === 'acct_bot')?.role).toBe('bot');
     expect(acctsBody.accounts.find((a) => a.id === 'acct_personal')?.role).toBe('personal');
-    expect(acctsBody.gatewayCapabilities).toEqual([...GATEWAY_V1_1_CAPABILITIES]);
+    expect(acctsBody.gatewayCapabilities).toEqual([...GATEWAY_CAPABILITIES]);
 
     // 2. Seed known_chats and confirm Agent Plane NEVER exposes chat discovery or raw JIDs
     slot1.emitEvent({

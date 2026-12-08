@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import {
-  GATEWAY_V1_1_CAPABILITIES,
+  GATEWAY_CAPABILITIES,
   GatewayError,
   MAX_AGENT_MEDIA_BYTES,
   MAX_GROUP_PARTICIPANTS_COUNT,
@@ -2519,7 +2519,7 @@ export class BrokerCore {
       .map(toAgentAccountSummary);
     return {
       accounts,
-      gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+      gatewayCapabilities: [...GATEWAY_CAPABILITIES],
       readAliasIds: token.readAliasIds !== null ? [...token.readAliasIds] : null,
       identityAliasIds: token.identityAliasIds !== null ? [...token.identityAliasIds] : null,
     };

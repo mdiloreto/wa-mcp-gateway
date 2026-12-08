@@ -12,7 +12,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createBrokerDaemon, type BrokerDaemon } from '@wa-mcp-gateway/broker';
 import {
   ErrorEnvelopeSchema,
-  GATEWAY_V1_1_CAPABILITIES,
+  GATEWAY_CAPABILITIES,
   MCP_TOOL_NAMES,
   MCP_TOOL_OUTPUT_SCHEMAS,
   type ErrorEnvelope,
@@ -821,13 +821,13 @@ describe('V1.1 Agent-Mesh Readiness — Cross-Workspace E2E (broker + mcp-server
       expect(MCP_TOOL_NAMES).toContain(tool.name);
     }
 
-    // 1. wa_accounts_list returns all 8 gatewayCapabilities + readAliasIds + identityAliasIds
+    // 1. wa_accounts_list returns all 11 V1.1 + V1.2 gatewayCapabilities + readAliasIds + identityAliasIds
     const accountsOut = parseToolOk(
       await meshV1.callTool({ name: 'wa_accounts_list', arguments: {} }),
       MCP_TOOL_OUTPUT_SCHEMAS.wa_accounts_list,
     );
     expect(accountsOut.accounts.map((a) => a.id).sort()).toEqual(['acct_bot', 'acct_peer']);
-    expect(accountsOut.gatewayCapabilities).toEqual([...GATEWAY_V1_1_CAPABILITIES]);
+    expect(accountsOut.gatewayCapabilities).toEqual([...GATEWAY_CAPABILITIES]);
     expect(accountsOut.readAliasIds).toEqual([expensesGroupId, alertsGroupId]);
     expect(accountsOut.identityAliasIds).toEqual([aliceDmId]);
 
