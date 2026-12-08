@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountRole,
   AccountStatus,
   AgentMessage,
   AgentMessageMediaMetaSchema,
@@ -18,23 +19,27 @@ import type {
   OutboxItem,
   OutboxStatus,
   PolicyProfile,
+  SelfChatIdentities,
   TokenScope,
   TransportOutboxSeenResult,
   TransportReceiptStatus,
   TransportTombstoneResult,
   UntrustedInboundFields,
+  UntrustedMenuOptions,
 } from '@wa-mcp-gateway/core-contracts';
 import type { z } from 'zod';
 
 export type AgentMessageMediaMeta = z.infer<typeof AgentMessageMediaMetaSchema>;
 
 export interface AccountRecord extends Account {
+  readonly role: AccountRole;
   readonly disconnectReason: string | null;
 }
 
 export interface CreateAccountInput {
   readonly id: string;
   readonly displayName: string;
+  readonly role?: AccountRole;
   readonly slotId?: string | null;
   readonly status?: AccountStatus;
   readonly policyProfiles?: readonly PolicyProfile[];
@@ -47,6 +52,7 @@ export interface CreateAccountInput {
 export interface UpdateAccountInput {
   readonly slotId?: string | null;
   readonly displayName?: string;
+  readonly role?: AccountRole;
   readonly status?: AccountStatus;
   readonly pnJid?: string | null;
   readonly lidJid?: string | null;
@@ -272,7 +278,41 @@ export interface AppendMessageInput {
   readonly fields: UntrustedInboundFields;
   readonly media?: AgentMessageMediaMeta;
   readonly interactiveMenu?: ObservedInteractiveMenu;
+  readonly menuOptions?: UntrustedMenuOptions | null;
   readonly now?: string;
+}
+
+export type SelfJidsInput =
+  | SelfChatIdentities
+  | readonly (string | null | undefined)[]
+  | null
+  | undefined;
+
+export interface UpsertKnownChatsResult {
+  readonly upsertedCount: number;
+  readonly skippedSelfChatCount: number;
+}
+
+export interface RegisterCreatedGroupAliasInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly alias: string;
+  readonly groupJid: string;
+  readonly subject: string;
+  readonly displayName?: string;
+  readonly allowlisted?: boolean;
+  readonly participantJids?: readonly string[];
+  readonly createdAt?: string;
+  readonly actorType?: AuditActorType;
+  readonly actorId?: string;
+  readonly auditEventType?: string;
+  readonly auditMetadata?: Record<string, unknown>;
+  readonly now?: string;
+}
+
+export interface RegisterCreatedGroupAliasResult {
+  readonly alias: AliasRecord;
+  readonly auditEvent: AuditEventRecord;
 }
 
 export interface SameChatQuoteRef {

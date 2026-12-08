@@ -1,3 +1,8 @@
+import {
+  GatewayError,
+  getJidKind,
+  normalizeJid,
+} from '@wa-mcp-gateway/core-contracts';
 import path from 'node:path';
 import {
   DurableSqliteDatabase,
@@ -9,6 +14,7 @@ import { AccountsRepository } from './repositories/accounts.js';
 import { AliasesRepository } from './repositories/aliases.js';
 import { AuditRepository } from './repositories/audit.js';
 import { IdempotencyRepository } from './repositories/idempotency.js';
+import { KnownChatsRepository } from './repositories/known-chats.js';
 import { MandatesRepository } from './repositories/mandates.js';
 import { MediaBlobStore } from './repositories/media-blobs.js';
 import { MessagesRepository } from './repositories/messages.js';
@@ -16,7 +22,12 @@ import { OutboxRepository } from './repositories/outbox.js';
 import { PoliciesRepository } from './repositories/policies.js';
 import { StepUpRepository } from './repositories/stepup.js';
 import { TokensRepository } from './repositories/tokens.js';
-import type { MediaQuotaConfig, OrphanSweepResult } from './types.js';
+import type {
+  MediaQuotaConfig,
+  OrphanSweepResult,
+  RegisterCreatedGroupAliasInput,
+  RegisterCreatedGroupAliasResult,
+} from './types.js';
 import { MessageWaitBus, type MessageWaitBusOptions } from './wait-bus.js';
 
 export interface DurableStoreOptions extends DurableDatabaseOptions {
@@ -39,6 +50,7 @@ export class DurableStore {
   public readonly database: DurableSqliteDatabase;
   public readonly accounts: AccountsRepository;
   public readonly aliases: AliasesRepository;
+  public readonly knownChats: KnownChatsRepository;
   public readonly policies: PoliciesRepository;
   public readonly mandates: MandatesRepository;
   public readonly tokens: TokensRepository;
@@ -61,6 +73,7 @@ export class DurableStore {
 
     this.accounts = new AccountsRepository(this.database);
     this.aliases = new AliasesRepository(this.database);
+    this.knownChats = new KnownChatsRepository(this.database);
     this.policies = new PoliciesRepository(this.database);
     this.mandates = new MandatesRepository(this.database);
     this.tokens = new TokensRepository(this.database);
@@ -97,6 +110,82 @@ export class DurableStore {
 
   public backupToDirectory(backupsDir: string, filename: string): BackupResult {
     return this.database.backupToDirectory(backupsDir, filename);
+  }
+
+  /**
+   * Atomically registers a newly created WhatsApp group alias in `aliases` + `alias_jid_index`,
+   * upserts its discovery entry in `known_chats`, and appends an immutable `audit_events` row
+   * inside a single SQLite write transaction.
+   */
+  public registerCreatedGroupAlias(
+    input: RegisterCreatedGroupAliasInput,
+  ): RegisterCreatedGroupAliasResult {
+    const normalizedGroupJid = normalizeJid(input.groupJid);
+    if (getJidKind(normalizedGroupJid) !== 'group') {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Created group JID must be a canonical @g.us WhatsApp group JID',
+        { field: 'groupJid', jid: normalizedGroupJid },
+      );
+    }
+
+    const displayName = (input.displayName ?? input.subject).trim();
+    if (displayName.length === 0 || displayName.length > 128) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Group alias displayName must be between 1 and 128 characters',
+        { field: 'displayName' },
+      );
+    }
+
+    const now = input.now ?? input.createdAt ?? new Date().toISOString();
+    const knownChatDisplayName = input.subject.trim() || displayName;
+
+    return this.database.transaction(() => {
+      const alias = this.aliases.create({
+        ...(input.id !== undefined ? { id: input.id } : {}),
+        accountId: input.accountId,
+        alias: input.alias,
+        jid: normalizedGroupJid,
+        type: 'group',
+        displayName,
+        ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
+        now,
+      });
+
+      this.knownChats.upsertBatch(
+        input.accountId,
+        [
+          {
+            jid: normalizedGroupJid,
+            chatType: 'group',
+            displayName: knownChatDisplayName,
+            lastActivityAt: input.createdAt ?? now,
+          },
+        ],
+        undefined,
+        now,
+      );
+
+      const auditEvent = this.audit.append({
+        severity: 'info',
+        eventType: input.auditEventType ?? 'group_created',
+        actorType: input.actorType ?? 'owner',
+        actorId: input.actorId ?? 'owner',
+        accountId: input.accountId,
+        aliasId: alias.id,
+        timestamp: now,
+        metadata: {
+          alias: alias.alias,
+          groupJid: normalizedGroupJid,
+          participantCount: input.participantJids?.length ?? 0,
+          allowlisted: alias.allowlisted,
+          ...(input.auditMetadata ?? {}),
+        },
+      });
+
+      return { alias, auditEvent };
+    });
   }
 
   public close(): void {

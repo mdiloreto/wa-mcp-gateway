@@ -428,8 +428,9 @@ describe('V1 -> V2 migration fixture suite (v2_agent_mesh_readiness)', () => {
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3]);
       expect(applied[1]?.name).toBe('v2_agent_mesh_readiness');
+      expect(applied[2]?.name).toBe('v3_public_desktop_readiness');
 
       // 1. Tokens: principal_id backfilled to id; read/identity alias scopes NULL (legacy grandfathered)
       const tokRows = store.database.db

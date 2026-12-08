@@ -1,8 +1,11 @@
 import {
+  AccountRoleSchema,
   AccountStatusSchema,
   GatewayError,
   PolicyProfileSchema,
+  normalizeAccountRole,
   normalizeJid,
+  type AccountRole,
   type AccountStatus,
   type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
@@ -18,6 +21,7 @@ interface AccountRow {
   readonly id: string;
   readonly slot_id: string | null;
   readonly display_name: string;
+  readonly role: string;
   readonly status: string;
   readonly self_pn_jid: string | null;
   readonly self_lid_jid: string | null;
@@ -41,10 +45,12 @@ function parsePolicyProfiles(profilesJson: string | null): PolicyProfile[] {
 
 function mapRowToAccount(row: AccountRow): AccountRecord {
   const status: AccountStatus = AccountStatusSchema.parse(row.status);
+  const role: AccountRole = AccountRoleSchema.parse(row.role);
   return {
     id: row.id,
     slotId: row.slot_id,
     displayName: row.display_name,
+    role,
     status,
     policyProfiles: parsePolicyProfiles(row.profiles_json),
     pnJid: row.self_pn_jid,
@@ -61,6 +67,7 @@ const SELECT_ACCOUNT_BASE = `
     a.id,
     a.slot_id,
     a.display_name,
+    a.role,
     a.status,
     a.self_pn_jid,
     a.self_lid_jid,
@@ -79,6 +86,7 @@ export class AccountsRepository {
 
   public create(input: CreateAccountInput): AccountRecord {
     const now = input.now ?? new Date().toISOString();
+    const role: AccountRole = normalizeAccountRole(input.role);
     const status: AccountStatus = AccountStatusSchema.parse(
       input.status ?? (input.slotId ? 'disconnected' : 'unbound'),
     );
@@ -116,14 +124,15 @@ export class AccountsRepository {
       this.database.db
         .prepare(
           `INSERT INTO accounts (
-            id, slot_id, display_name, status, self_pn_jid, self_lid_jid,
+            id, slot_id, display_name, role, status, self_pn_jid, self_lid_jid,
             disconnect_reason, linked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
         )
         .run(
           input.id,
           slotId,
           input.displayName,
+          role,
           status,
           pnJid,
           lidJid,
@@ -197,6 +206,8 @@ export class AccountsRepository {
         }
       }
 
+      const nextRole =
+        input.role !== undefined ? normalizeAccountRole(input.role) : current.role;
       const nextStatus =
         input.status !== undefined ? AccountStatusSchema.parse(input.status) : current.status;
       const nextPnJid =
@@ -232,6 +243,14 @@ export class AccountsRepository {
             { accountId, aliasId: conflict.alias_id, jid: conflict.jid },
           );
         }
+
+        // Purge any previously cached self-chat entries from owner discovery cache.
+        this.database.db
+          .prepare(
+            `DELETE FROM known_chats
+             WHERE account_id = ? AND jid IN (${placeholders})`,
+          )
+          .run(accountId, ...selfJidsToCheck);
       }
 
       this.database.db
@@ -239,6 +258,7 @@ export class AccountsRepository {
           `UPDATE accounts SET
             slot_id = ?,
             display_name = ?,
+            role = ?,
             status = ?,
             self_pn_jid = ?,
             self_lid_jid = ?,
@@ -250,6 +270,7 @@ export class AccountsRepository {
         .run(
           nextSlotId,
           input.displayName ?? current.displayName,
+          nextRole,
           nextStatus,
           nextPnJid,
           nextLidJid,
@@ -264,6 +285,13 @@ export class AccountsRepository {
         throw new Error(`Failed to reload updated account '${accountId}'`);
       }
       return updated;
+    });
+  }
+
+  public updateRole(accountId: string, role: AccountRole, now?: string): AccountRecord {
+    return this.update(accountId, {
+      role: normalizeAccountRole(role),
+      ...(now !== undefined ? { now } : {}),
     });
   }
 
