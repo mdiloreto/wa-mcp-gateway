@@ -17,6 +17,8 @@ import {
   type RpcCommandRequest,
   type RpcCommandResponse,
   type RpcPushEvent,
+  type TransportCreateGroupInput,
+  type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
   type TransportMediaMetadata,
   type TransportOutboxSeenResult,
@@ -116,6 +118,9 @@ export interface FakeSlotHandlers {
     outboxId: string,
   ) => Promise<TransportTombstoneResult> | TransportTombstoneResult;
   onWipeAuth?: () => Promise<TransportWipeAuthResult> | TransportWipeAuthResult;
+  onCreateGroup?: (
+    input: TransportCreateGroupInput,
+  ) => Promise<TransportCreateGroupResult> | TransportCreateGroupResult;
 }
 
 /**
@@ -127,6 +132,7 @@ export class FakeSlotRpcClient {
   public readonly sentTexts: TransportSendTextInput[] = [];
   public readonly sentMedias: CapturedMediaUpload[] = [];
   public readonly sentMenuReplies: TransportSendMenuReplyInput[] = [];
+  public readonly createdGroups: TransportCreateGroupInput[] = [];
   public readonly handlers: FakeSlotHandlers;
 
   private readonly socket: Socket;
@@ -428,6 +434,20 @@ export class FakeSlotRpcClient {
           this.sendOk(cmd.requestId, res);
           return;
         }
+        case 'createGroup': {
+          this.createdGroups.push(cmd.params);
+          const res: TransportCreateGroupResult =
+            this.handlers.onCreateGroup !== undefined
+              ? await this.handlers.onCreateGroup(cmd.params)
+              : {
+                  groupJid: `120363${Math.floor(100_000_000 + Math.random() * 899_999_999)}@g.us`,
+                  subject: cmd.params.subject,
+                  participantJids: [...(cmd.params.participants ?? [])],
+                  createdAt: new Date().toISOString(),
+                };
+          this.sendOk(cmd.requestId, res);
+          return;
+        }
       }
     } catch (err) {
       this.sendErr(cmd.requestId, err);
@@ -603,6 +623,7 @@ export async function createTestBroker(
       | 'gcIntervalMs'
       | 'accountDownAlert'
       | 'runStartupRecovery'
+      | 'ownerHttpBridge'
     >
   >,
 ): Promise<TestBrokerHarness> {
@@ -650,6 +671,9 @@ export async function createTestBroker(
       : {}),
     ...(overrides?.mediaQuotas !== undefined ? { mediaQuotas: overrides.mediaQuotas } : {}),
     ...(overrides?.rateLimiter !== undefined ? { rateLimiter: overrides.rateLimiter } : {}),
+    ...(overrides?.ownerHttpBridge !== undefined
+      ? { ownerHttpBridge: overrides.ownerHttpBridge }
+      : {}),
     logLevel: 'debug',
     logDestination,
   });

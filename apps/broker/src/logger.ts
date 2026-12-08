@@ -21,6 +21,12 @@ export const BROKER_REDACTED_PATHS: readonly string[] = Object.freeze([
   '*.passphrase',
   'bootstrapSecret',
   '*.bootstrapSecret',
+  'pairingSecret',
+  '*.pairingSecret',
+  'sessionSecret',
+  '*.sessionSecret',
+  'bridgeSecret',
+  '*.bridgeSecret',
   'secret',
   '*.secret',
   'secretBase32',
@@ -43,6 +49,7 @@ export const BROKER_REDACTED_PATHS: readonly string[] = Object.freeze([
   '*.authorization',
   'headers.authorization',
   'headers["authorization"]',
+  'headers["x-owner-bridge-secret"]',
   'text',
   '*.text',
   'body',
@@ -71,6 +78,10 @@ const SENSITIVE_KEY_NAMES = new Set<string>([
   'plaintextcode',
   'passphrase',
   'bootstrapsecret',
+  'pairingsecret',
+  'sessionsecret',
+  'bridgesecret',
+  'x-owner-bridge-secret',
   'secret',
   'secretbase32',
   'otpauthuri',
@@ -92,12 +103,14 @@ const SENSITIVE_KEY_NAMES = new Set<string>([
 
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const GATEWAY_TOKEN_PATTERN = /\bwag_[A-Za-z0-9_-]{16,}\b/g;
+const BRIDGE_SECRET_PATTERN = /\bob[ps]_[A-Za-z0-9_-]{16,}\b/g;
 const OOB_CODE_PATTERN = /\b[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\b/g;
 
 export function scrubSensitiveString(input: string): string {
   return input
     .replace(BEARER_PATTERN, 'Bearer [REDACTED]')
     .replace(GATEWAY_TOKEN_PATTERN, '[REDACTED_TOKEN]')
+    .replace(BRIDGE_SECRET_PATTERN, '[REDACTED_BRIDGE_SECRET]')
     .replace(OOB_CODE_PATTERN, '[REDACTED_CODE]');
 }
 

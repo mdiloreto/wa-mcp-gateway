@@ -11,6 +11,10 @@ import { AgentHttpServer } from './agent-http-server.js';
 import { BrokerCore } from './broker-core.js';
 import { createBrokerLogger } from './logger.js';
 import {
+  OwnerHttpBridge,
+  type OwnerHttpBridgeConfig,
+} from './owner-http-bridge.js';
+import {
   DEFAULT_OWNER_SOCKET_PATH,
   OwnerSocketServer,
 } from './owner-socket-server.js';
@@ -26,6 +30,7 @@ export interface BrokerDaemonOptions {
   readonly bootstrapSecretFilePath?: string;
   readonly agentHttpHost?: string;
   readonly agentHttpPort?: number;
+  readonly ownerHttpBridge?: OwnerHttpBridgeConfig;
   readonly slots: readonly SlotListenerConfig[];
   readonly mountGuard?: DurableStoreOptions['mountGuard'];
   readonly mediaQuotas?: DurableStoreOptions['mediaQuotas'];
@@ -59,6 +64,7 @@ export class BrokerDaemon {
   public readonly core: BrokerCore;
   public readonly agentHttp: AgentHttpServer;
   public readonly ownerSocket: OwnerSocketServer;
+  public readonly ownerHttpBridge: OwnerHttpBridge | null;
   public readonly bootstrapSecretFilePath: string;
 
   private readonly dispatchPollIntervalMs: number;
@@ -142,6 +148,44 @@ export class BrokerDaemon {
       socketPath: options.ownerSocketPath ?? DEFAULT_OWNER_SOCKET_PATH,
     });
 
+    this.ownerHttpBridge =
+      options.ownerHttpBridge?.enabled === true
+        ? new OwnerHttpBridge({
+            ownerHandler: (req, res) => this.ownerSocket.handleHttpRequest(req, res),
+            logger: this.logger,
+            ...(options.ownerHttpBridge.host !== undefined
+              ? { host: options.ownerHttpBridge.host }
+              : {}),
+            ...(options.ownerHttpBridge.port !== undefined
+              ? { port: options.ownerHttpBridge.port }
+              : {}),
+            ...(options.ownerHttpBridge.allowedHosts !== undefined
+              ? { allowedHosts: options.ownerHttpBridge.allowedHosts }
+              : {}),
+            ...(options.ownerHttpBridge.allowedOrigins !== undefined
+              ? { allowedOrigins: options.ownerHttpBridge.allowedOrigins }
+              : {}),
+            ...(options.ownerHttpBridge.pairingSecret !== undefined
+              ? { pairingSecret: options.ownerHttpBridge.pairingSecret }
+              : {}),
+            ...(options.ownerHttpBridge.pairingSecretFilePath !== undefined
+              ? { pairingSecretFilePath: options.ownerHttpBridge.pairingSecretFilePath }
+              : {}),
+            ...(options.ownerHttpBridge.pairingSecretTtlMs !== undefined
+              ? { pairingSecretTtlMs: options.ownerHttpBridge.pairingSecretTtlMs }
+              : {}),
+            ...(options.ownerHttpBridge.sessionSecret !== undefined
+              ? { sessionSecret: options.ownerHttpBridge.sessionSecret }
+              : {}),
+            ...(options.ownerHttpBridge.sessionSecretFilePath !== undefined
+              ? { sessionSecretFilePath: options.ownerHttpBridge.sessionSecretFilePath }
+              : {}),
+            ...(options.ownerHttpBridge.sessionTtlMs !== undefined
+              ? { sessionTtlMs: options.ownerHttpBridge.sessionTtlMs }
+              : {}),
+          })
+        : null;
+
     this.dispatchPollIntervalMs =
       options.dispatchPollIntervalMs ?? DEFAULT_DISPATCH_POLL_INTERVAL_MS;
     this.gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
@@ -169,6 +213,9 @@ export class BrokerDaemon {
     await this.slotRpc.start();
     await this.agentHttp.start();
     await this.ownerSocket.start();
+    if (this.ownerHttpBridge !== null) {
+      await this.ownerHttpBridge.start();
+    }
 
     let recovery: OutboxRecoveryReport | null = null;
     if (this.runStartupRecoveryOnStart) {
@@ -222,6 +269,7 @@ export class BrokerDaemon {
     this.logger.info(
       {
         ownerSocketPath: this.ownerSocket.socketPath,
+        ownerHttpBridgeEnabled: this.ownerHttpBridge !== null,
         agentHttp: this.agentHttp.getAddress().baseUrl,
         configuredSlots: this.slotRpc.listConfiguredSlotIds(),
       },
@@ -246,6 +294,9 @@ export class BrokerDaemon {
     }
     this.core.stop();
 
+    if (this.ownerHttpBridge !== null) {
+      await this.ownerHttpBridge.stop();
+    }
     await this.ownerSocket.stop();
     await this.agentHttp.stop();
     await this.slotRpc.stop();

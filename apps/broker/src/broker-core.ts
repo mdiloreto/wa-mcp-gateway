@@ -3,13 +3,20 @@ import {
   GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
   MAX_AGENT_MEDIA_BYTES,
+  MAX_GROUP_PARTICIPANTS_COUNT,
+  MAX_GROUP_SUBJECT_LENGTH,
+  OwnerGroupCreateResponseSchema,
+  PN_JID_DOMAIN,
   QUOTED_MESSAGE_ID_REGEX,
   computeMandateExpiringSoon,
   computeMandateLowBudget,
+  getJidKind,
+  normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
   resolveRequestedAliasFilter,
   type Account,
+  type AccountRole,
   type AgentAccountSummary,
   type AgentAlias,
   type AgentMessage,
@@ -24,6 +31,9 @@ import {
   type OutboxApprovalReason,
   type OutboxStatus,
   type OutboxStatusView,
+  type OwnerChatsListResponse,
+  type OwnerGroupCreateResponse,
+  type OwnerMandateMutationResponse,
   type PolicyProfile,
   type RpcPushEvent,
   type TokenIntrospectResponse,
@@ -85,16 +95,17 @@ import {
   introspectCapabilityToken,
   isSelfChatEvent,
   isSelfChatTarget,
+  prepareMandateMutationPolicy,
   reevaluateOutboxAuthorization,
   resolveAuthorizedReadAliases,
   resolveTokenPrincipalId,
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
   validateAndNormalizeAliasJids,
-  validateMandateCreateOrRenewInput,
   validateMediaBytes,
   validateTokenAliasGrants,
   verifyCapabilityToken,
+  type PersonalAccountWarningCode,
   type StepUpChallengeMode,
   type StepUpFactorEnrollmentInput,
   type StepUpGatedOp,
@@ -253,10 +264,87 @@ function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
   };
 }
 
+const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeGroupParticipantsForStepUp(rawParticipants: readonly string[]): string[] {
+  if (rawParticipants.length > MAX_GROUP_PARTICIPANTS_COUNT) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Group participants count exceeds maximum of ${MAX_GROUP_PARTICIPANTS_COUNT}`,
+      { field: 'participants', max: MAX_GROUP_PARTICIPANTS_COUNT },
+    );
+  }
+  const seen = new Set<string>();
+  const normalizedList: string[] = [];
+
+  for (const rawEntry of rawParticipants) {
+    const trimmed = rawEntry.trim();
+    if (trimmed.length === 0 || hasAsciiControlChar(trimmed) || /\s/.test(trimmed)) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid group participant identifier', {
+        field: 'participants',
+      });
+    }
+    const jid = trimmed.includes('@')
+      ? normalizeJid(trimmed)
+      : `${normalizeE164Digits(trimmed)}@${PN_JID_DOMAIN}`;
+    if (!seen.has(jid)) {
+      seen.add(jid);
+      normalizedList.push(jid);
+    }
+  }
+  return normalizedList;
+}
+
+function validateGroupParticipantPnJids(participantJids: readonly string[]): void {
+  for (const jid of participantJids) {
+    if (getJidKind(jid) !== 'pn') {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Group participants must be E.164 phone numbers or @s.whatsapp.net PN JIDs',
+        { field: 'participants' },
+      );
+    }
+    const userPart = jid.slice(0, jid.indexOf('@'));
+    if (!PN_USER_DIGITS_REGEX.test(userPart)) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Group participant PN JID must contain a valid E.164 phone number',
+        { field: 'participants' },
+      );
+    }
+  }
+}
+
+function isAccountLinkedForGroupCreate(account: AccountRecord): boolean {
+  if (account.slotId === null) {
+    return false;
+  }
+  if (account.status === 'unbound' || account.status === 'unlinked') {
+    return false;
+  }
+  return (
+    account.status === 'connected' ||
+    account.linkedAt !== null ||
+    account.pnJid !== null ||
+    account.lidJid !== null
+  );
+}
+
 function toAgentAccountSummary(account: Account): AgentAccountSummary {
   return {
     id: account.id,
     displayName: account.displayName,
+    role: normalizeAccountRole(account.role),
     status: account.status,
     policyProfiles: [...account.policyProfiles],
     linkedAt: account.linkedAt,
@@ -495,6 +583,9 @@ export class BrokerCore {
                 },
               }
             : {}),
+          ...(event.payload.menuOptions !== undefined
+            ? { menuOptions: event.payload.menuOptions }
+            : {}),
         });
         return;
       }
@@ -631,6 +722,26 @@ export class BrokerCore {
           ...(updated.lidJid !== null ? { lidJid: updated.lidJid } : {}),
         });
         this.triggerOutboxDispatch();
+        return;
+      }
+      case 'knownChats': {
+        try {
+          this.store.knownChats.upsertBatch(
+            account.id,
+            event.payload.chats,
+            selfIdentities,
+            event.timestamp,
+          );
+        } catch (err) {
+          this.logger.warn(
+            {
+              slotId: authenticatedSlotId,
+              accountId: account.id,
+              err: err instanceof Error ? err.message : 'unknown',
+            },
+            'Failed to ingest knownChats push event batch',
+          );
+        }
         return;
       }
     }
@@ -876,6 +987,9 @@ export class BrokerCore {
                 status: updated.status,
                 messageId: updated.messageId,
                 ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
+                ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
+                  ? { fallback: outcome.fallback }
+                  : {}),
               },
             });
           }
@@ -1016,6 +1130,17 @@ export class BrokerCore {
         ...(payload.selectedText !== undefined ? { selectedText: payload.selectedText } : {}),
       });
     } catch (err) {
+      if (
+        payload.action === 'send:menu' &&
+        isGatewayError(err) &&
+        err.code === 'ERR_UNSUPPORTED_OPERATION'
+      ) {
+        return {
+          outcome: 'failed_prewrite',
+          errorCode: 'ERR_UNSUPPORTED_OPERATION',
+          fallback: 'wa_send_text',
+        };
+      }
       // Fail closed to `uncertain` on RPC timeout or socket disconnect during in-flight send.
       return {
         outcome: 'uncertain',
@@ -1088,10 +1213,12 @@ export class BrokerCore {
   public ownerAddAccount(input: {
     readonly id: string;
     readonly displayName?: string;
+    readonly role?: AccountRole;
     readonly slotId?: string;
     readonly pnJid?: string | null;
     readonly lidJid?: string | null;
   }): Account {
+    const role = normalizeAccountRole(input.role);
     const configuredSlots = this.slotRpc.listConfiguredSlotIds();
     const boundSlots = new Set(this.store.accounts.listBoundSlotIds());
 
@@ -1125,6 +1252,7 @@ export class BrokerCore {
     const account = this.store.accounts.create({
       id: input.id,
       displayName: input.displayName ?? input.id,
+      role,
       slotId: selectedSlotId,
       status: 'disconnected',
       policyProfiles: ['read-only'],
@@ -1138,10 +1266,217 @@ export class BrokerCore {
       actorType: 'owner',
       actorId: 'owner',
       accountId: account.id,
-      metadata: { slotId: selectedSlotId },
+      metadata: { slotId: selectedSlotId, role: account.role },
     });
 
     return account;
+  }
+
+  public ownerUpdateAccount(input: {
+    readonly accountId: string;
+    readonly displayName?: string;
+    readonly role?: AccountRole;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): Account {
+    const normalizedDisplayName = input.displayName?.trim();
+    if (normalizedDisplayName === '') {
+      throw new GatewayError('ERR_VALIDATION', 'Account displayName must not be empty', {
+        field: 'displayName',
+      });
+    }
+    const normalizedRole = input.role !== undefined ? normalizeAccountRole(input.role) : undefined;
+    if (normalizedDisplayName === undefined && normalizedRole === undefined) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Account update requires at least one of displayName or role',
+      );
+    }
+
+    const canonicalParams: Record<string, unknown> = { accountId: input.accountId };
+    if (normalizedDisplayName !== undefined) {
+      canonicalParams.displayName = normalizedDisplayName;
+    }
+    if (normalizedRole !== undefined) {
+      canonicalParams.role = normalizedRole;
+    }
+
+    this.stepUp.verifyOperationStepUp({
+      operation: 'account:update',
+      params: canonicalParams,
+      stepUp: input.stepUp,
+    });
+
+    const existing = this.store.accounts.getById(input.accountId);
+    if (existing === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+    }
+
+    const updated = this.store.accounts.update(input.accountId, {
+      ...(normalizedDisplayName !== undefined ? { displayName: normalizedDisplayName } : {}),
+      ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
+    });
+
+    this.store.audit.append({
+      severity: existing.role !== updated.role ? 'warn' : 'info',
+      eventType: 'account_updated',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: updated.id,
+      metadata: {
+        previousRole: existing.role,
+        role: updated.role,
+        displayNameChanged: existing.displayName !== updated.displayName,
+      },
+    });
+
+    return updated;
+  }
+
+  public ownerListKnownChats(accountId: string): OwnerChatsListResponse {
+    const account = this.store.accounts.getById(accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${accountId}' not found`);
+    }
+    const chats = this.store.knownChats.listByAccount(accountId, {
+      pnJid: account.pnJid,
+      lidJid: account.lidJid,
+    });
+    return { accountId, chats };
+  }
+
+  public async ownerCreateGroup(input: {
+    readonly accountId: string;
+    readonly subject: string;
+    readonly participants?: readonly string[];
+    readonly alias: string;
+    readonly displayName?: string;
+    readonly allowlisted?: boolean;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): Promise<OwnerGroupCreateResponse> {
+    const subject = input.subject.trim();
+    if (
+      subject.length === 0 ||
+      subject.length > MAX_GROUP_SUBJECT_LENGTH ||
+      hasAsciiControlChar(subject)
+    ) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Group subject must be non-empty without control characters',
+        { field: 'subject' },
+      );
+    }
+
+    const alias = input.alias.trim();
+    if (alias.length === 0 || alias.length > 128 || hasAsciiControlChar(alias)) {
+      throw new GatewayError('ERR_VALIDATION', 'Group alias name must be between 1 and 128 characters', {
+        field: 'alias',
+      });
+    }
+
+    const displayName = (input.displayName ?? subject).trim();
+    if (displayName.length === 0 || displayName.length > 128 || hasAsciiControlChar(displayName)) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Group alias displayName must be between 1 and 128 characters',
+        { field: 'displayName' },
+      );
+    }
+
+    const allowlisted = input.allowlisted ?? false;
+    const participantJids = normalizeGroupParticipantsForStepUp(input.participants ?? []);
+
+    const canonicalParams = {
+      accountId: input.accountId,
+      subject,
+      participants: participantJids,
+      alias,
+      displayName,
+      allowlisted,
+    };
+
+    this.stepUp.verifyOperationStepUp({
+      operation: 'group:create',
+      params: canonicalParams,
+      stepUp: input.stepUp,
+    });
+
+    const account = this.store.accounts.getById(input.accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+    }
+    if (!isAccountLinkedForGroupCreate(account) || account.slotId === null) {
+      throw new GatewayError(
+        'ERR_ACCOUNT_NOT_LINKED',
+        `Account '${input.accountId}' must be linked before creating a WhatsApp group`,
+      );
+    }
+    if (!this.slotRpc.isSlotOnline(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_OFFLINE', `Slot '${account.slotId}' is offline`);
+    }
+
+    // Fail closed on self-chat participants (PN or LID) before PN-kind validation and RPC.
+    assertNotSelfChatJids(
+      participantJids,
+      { pnJid: account.pnJid, lidJid: account.lidJid },
+      'group participant',
+    );
+    validateGroupParticipantPnJids(participantJids);
+
+    // Pre-validate alias uniqueness BEFORE creating the remote WhatsApp group.
+    if (this.store.aliases.getByName(account.id, alias) !== null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Alias '${alias}' already exists on account '${account.id}'`,
+        { field: 'alias', accountId: account.id },
+      );
+    }
+
+    const group = await this.slotRpc.createGroup(account.slotId, {
+      subject,
+      participants: participantJids,
+    });
+
+    try {
+      const { alias: createdAlias } = this.store.registerCreatedGroupAlias({
+        accountId: account.id,
+        alias,
+        groupJid: group.groupJid,
+        subject: group.subject,
+        displayName,
+        allowlisted,
+        participantJids: group.participantJids,
+        createdAt: group.createdAt,
+      });
+
+      return OwnerGroupCreateResponseSchema.parse({
+        group,
+        alias: createdAlias,
+      });
+    } catch (err) {
+      this.store.audit.append({
+        severity: 'high',
+        eventType: 'group_create_alias_registration_failed',
+        actorType: 'broker',
+        actorId: 'broker',
+        accountId: account.id,
+        metadata: {
+          alias,
+          groupJid: group.groupJid,
+          reason: err instanceof Error ? err.message : 'unknown',
+        },
+      });
+      if (isGatewayError(err)) {
+        throw new GatewayError(err.code, err.message, {
+          ...(err.details ?? {}),
+          groupJid: group.groupJid,
+        });
+      }
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `WhatsApp group was created (${group.groupJid}) but local alias registration failed`,
+        { groupJid: group.groupJid },
+      );
+    }
   }
 
   public ownerListAccounts(): {
@@ -1526,7 +1861,7 @@ export class BrokerCore {
     };
   }
 
-  public ownerCreateMandate(input: {
+  public ownerCreateMandateWithPolicy(input: {
     readonly accountId: string;
     readonly tokenIds: readonly string[];
     readonly aliasIds: readonly string[];
@@ -1535,8 +1870,10 @@ export class BrokerCore {
     readonly expiresAt: string;
     readonly approvalMode?: MandateApprovalMode;
     readonly rateLimit?: MandateRateLimit | null;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
-  }): Mandate {
+  }): OwnerMandateMutationResponse & { readonly warnings: readonly PersonalAccountWarningCode[] } {
     const approvalMode = input.approvalMode ?? 'required';
     const canonicalParams: Record<string, unknown> = {
       accountId: input.accountId,
@@ -1550,6 +1887,12 @@ export class BrokerCore {
     if (input.rateLimit !== undefined) {
       canonicalParams.rateLimit = input.rateLimit;
     }
+    if (input.allowMultiAliasPersonal !== undefined) {
+      canonicalParams.allowMultiAliasPersonal = input.allowMultiAliasPersonal;
+    }
+    if (input.allowUnthrottledPersonal !== undefined) {
+      canonicalParams.allowUnthrottledPersonal = input.allowUnthrottledPersonal;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'mandate:create',
@@ -1557,17 +1900,27 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
-    const validated = validateMandateCreateOrRenewInput({
-      expiresAt: input.expiresAt,
-      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
-    });
-
     const account = this.store.accounts.getById(input.accountId);
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
     }
 
-    for (const aliasId of input.aliasIds) {
+    const prepared = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: account.role,
+      aliasIds: input.aliasIds,
+      approvalMode,
+      expiresAt: input.expiresAt,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+      ...(input.allowMultiAliasPersonal !== undefined
+        ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+        : {}),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
+    });
+
+    for (const aliasId of prepared.aliasIds) {
       const alias = this.store.aliases.getById(aliasId);
       if (alias?.accountId !== account.id) {
         throw new GatewayError(
@@ -1585,16 +1938,16 @@ export class BrokerCore {
     const mandate = this.store.mandates.create({
       accountId: input.accountId,
       tokenIds: input.tokenIds,
-      aliasIds: input.aliasIds,
+      aliasIds: prepared.aliasIds,
       actions: input.actions,
       budgetTotal: input.budgetTotal,
-      expiresAt: validated.expiresAt,
-      approvalMode,
-      ...(validated.rateLimit !== undefined ? { rateLimit: validated.rateLimit } : {}),
+      expiresAt: prepared.expiresAt,
+      approvalMode: prepared.approvalMode,
+      ...(prepared.rateLimit !== undefined ? { rateLimit: prepared.rateLimit } : {}),
     });
 
     this.store.audit.append({
-      severity: 'info',
+      severity: prepared.warnings.length > 0 ? 'warn' : 'info',
       eventType: 'mandate_created',
       actorType: 'owner',
       actorId: 'owner',
@@ -1602,17 +1955,40 @@ export class BrokerCore {
       mandateId: mandate.id,
       metadata: {
         version: mandate.version,
+        accountRole: prepared.accountRole,
         budgetTotal: mandate.budgetTotal,
         approvalMode: mandate.approvalMode,
         expiresAt: mandate.expiresAt,
         rateLimit: mandate.rateLimit ?? null,
+        defaultRateLimitApplied: prepared.defaultRateLimitApplied,
+        overridesUsed: prepared.overridesUsed,
+        warnings: [...prepared.warnings],
       },
     });
 
-    return this.enrichMandateLifecycle(mandate);
+    return {
+      mandate: this.enrichMandateLifecycle(mandate),
+      warnings: [...prepared.warnings],
+    };
   }
 
-  public ownerRenewMandate(input: {
+  public ownerCreateMandate(input: {
+    readonly accountId: string;
+    readonly tokenIds: readonly string[];
+    readonly aliasIds: readonly string[];
+    readonly actions: readonly MandateAction[];
+    readonly budgetTotal: number;
+    readonly expiresAt: string;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): Mandate {
+    return this.ownerCreateMandateWithPolicy(input).mandate;
+  }
+
+  public ownerRenewMandateWithPolicy(input: {
     readonly previousMandateId: string;
     readonly tokenIds?: readonly string[];
     readonly aliasIds?: readonly string[];
@@ -1623,8 +1999,10 @@ export class BrokerCore {
     readonly rateLimit?: MandateRateLimit | null;
     readonly clearRateLimit?: boolean;
     readonly revokePrevious?: boolean;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
-  }): Mandate {
+  }): OwnerMandateMutationResponse & { readonly warnings: readonly PersonalAccountWarningCode[] } {
     const canonicalParams: Record<string, unknown> = {
       previousMandateId: input.previousMandateId,
       expiresAt: input.expiresAt,
@@ -1653,6 +2031,12 @@ export class BrokerCore {
     if (input.revokePrevious !== undefined) {
       canonicalParams.revokePrevious = input.revokePrevious;
     }
+    if (input.allowMultiAliasPersonal !== undefined) {
+      canonicalParams.allowMultiAliasPersonal = input.allowMultiAliasPersonal;
+    }
+    if (input.allowUnthrottledPersonal !== undefined) {
+      canonicalParams.allowUnthrottledPersonal = input.allowUnthrottledPersonal;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'mandate:renew',
@@ -1668,31 +2052,71 @@ export class BrokerCore {
       );
     }
 
-    const validated = validateMandateCreateOrRenewInput({
+    const previous = this.store.mandates.getById(input.previousMandateId);
+    if (previous === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Mandate '${input.previousMandateId}' not found`);
+    }
+    const account = this.store.accounts.getById(previous.accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${previous.accountId}' not found`);
+    }
+
+    const effectiveAliasIds = input.aliasIds ?? previous.aliasIds;
+    const effectiveApprovalMode = input.approvalMode ?? previous.approvalMode;
+    const previousRateLimit = previous.rateLimit ?? null;
+
+    const prepared = prepareMandateMutationPolicy({
+      operation: 'renew',
+      accountRole: account.role,
+      aliasIds: effectiveAliasIds,
+      approvalMode: effectiveApprovalMode,
       expiresAt: input.expiresAt,
       ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
       ...(input.clearRateLimit !== undefined ? { clearRateLimit: input.clearRateLimit } : {}),
+      previousRateLimit,
+      ...(input.allowMultiAliasPersonal !== undefined
+        ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+        : {}),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
     });
 
-    const clearRateLimit = input.clearRateLimit === true || validated.rateLimit === null;
+    if (input.aliasIds !== undefined) {
+      for (const aliasId of prepared.aliasIds) {
+        const alias = this.store.aliases.getById(aliasId);
+        if (alias?.accountId !== account.id) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Alias '${aliasId}' does not exist on account '${account.id}'`,
+          );
+        }
+        assertNotSelfChatJids(
+          [alias.jid, ...(alias.altJids ?? [])],
+          { pnJid: account.pnJid, lidJid: account.lidJid },
+          'mandate target alias',
+        );
+      }
+    }
+
     const mandate = this.store.mandates.renew({
       previousMandateId: input.previousMandateId,
       ...(input.tokenIds !== undefined ? { tokenIds: input.tokenIds } : {}),
-      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: prepared.aliasIds } : {}),
       ...(input.actions !== undefined ? { actions: input.actions } : {}),
       ...(input.budgetTotal !== undefined ? { budgetTotal: input.budgetTotal } : {}),
-      expiresAt: validated.expiresAt,
-      ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
-      ...(clearRateLimit
+      expiresAt: prepared.expiresAt,
+      ...(input.approvalMode !== undefined ? { approvalMode: prepared.approvalMode } : {}),
+      ...(prepared.clearRateLimit
         ? { clearRateLimit: true }
-        : validated.rateLimit !== undefined
-          ? { rateLimit: validated.rateLimit }
+        : prepared.rateLimit !== undefined && prepared.rateLimit !== null
+          ? { rateLimit: prepared.rateLimit }
           : {}),
       ...(input.revokePrevious !== undefined ? { revokePrevious: input.revokePrevious } : {}),
     });
 
     this.store.audit.append({
-      severity: 'info',
+      severity: prepared.warnings.length > 0 ? 'warn' : 'info',
       eventType: 'mandate_renewed',
       actorType: 'owner',
       actorId: 'owner',
@@ -1701,12 +2125,38 @@ export class BrokerCore {
       metadata: {
         previousMandateId: input.previousMandateId,
         version: mandate.version,
+        accountRole: prepared.accountRole,
         budgetTotal: mandate.budgetTotal,
+        approvalMode: mandate.approvalMode,
         rateLimit: mandate.rateLimit ?? null,
+        defaultRateLimitApplied: prepared.defaultRateLimitApplied,
+        overridesUsed: prepared.overridesUsed,
+        warnings: [...prepared.warnings],
       },
     });
 
-    return this.enrichMandateLifecycle(mandate);
+    return {
+      mandate: this.enrichMandateLifecycle(mandate),
+      warnings: [...prepared.warnings],
+    };
+  }
+
+  public ownerRenewMandate(input: {
+    readonly previousMandateId: string;
+    readonly tokenIds?: readonly string[];
+    readonly aliasIds?: readonly string[];
+    readonly actions?: readonly MandateAction[];
+    readonly budgetTotal?: number;
+    readonly expiresAt: string;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
+    readonly clearRateLimit?: boolean;
+    readonly revokePrevious?: boolean;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): Mandate {
+    return this.ownerRenewMandateWithPolicy(input).mandate;
   }
 
   public ownerRevokeMandate(mandateId: string): Mandate {
@@ -2901,6 +3351,7 @@ export class BrokerCore {
         untrusted: true,
         fields: record.fields,
         ...(record.media !== undefined ? { media: record.media } : {}),
+        ...(record.menuOptions !== undefined ? { menuOptions: record.menuOptions } : {}),
       };
     });
   }
