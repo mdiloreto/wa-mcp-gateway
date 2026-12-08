@@ -131,8 +131,27 @@ describe('11-state outbox contract and transitions', () => {
       errorCode: 'ERR_TRANSPORT_DISCONNECTED',
     });
 
-    // Reject missing errorCode on failure outcomes and reject extra properties
+    expect(
+      TransportSendResultSchema.parse({
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      }),
+    ).toEqual({
+      outcome: 'failed_prewrite',
+      errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
+    });
+
+    // Reject missing errorCode on failure outcomes, unknown fallback values, and extra properties
     expect(TransportSendResultSchema.safeParse({ outcome: 'failed_prewrite' }).success).toBe(false);
+    expect(
+      TransportSendResultSchema.safeParse({
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_group_create',
+      }).success,
+    ).toBe(false);
     expect(
       TransportSendResultSchema.safeParse({
         outcome: 'written',

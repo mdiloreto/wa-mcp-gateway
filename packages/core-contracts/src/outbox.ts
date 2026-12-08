@@ -163,6 +163,7 @@ export const TransportSendWrittenSchema = z.strictObject({
 export const TransportSendFailedPrewriteSchema = z.strictObject({
   outcome: z.literal('failed_prewrite'),
   errorCode: ErrorCodeSchema,
+  fallback: z.literal('wa_send_text').optional(),
 });
 
 export const TransportSendUncertainSchema = z.strictObject({

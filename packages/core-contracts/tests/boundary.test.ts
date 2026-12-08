@@ -2,6 +2,11 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import {
+  AGENT_API_V1_PATHS,
+  MCP_TOOL_NAMES,
+  TOKEN_SCOPE_TOOL_MAP,
+} from '../src/index.js';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_CONTRACTS_ROOT = resolve(THIS_DIR, '..');
@@ -75,5 +80,20 @@ describe('workspace dependency boundary for core-contracts', () => {
     expect(transportDeps).not.toContain('sharp');
     expect(transportDeps).not.toContain('jimp');
     expect(transportDeps).not.toContain('link-preview-js');
+  });
+
+  it('keeps Agent Plane MCP surface locked to exactly 12 tools with zero owner group-create or chat-discovery exposure', () => {
+    expect(MCP_TOOL_NAMES).toHaveLength(12);
+    expect(MCP_TOOL_NAMES).not.toContain('wa_group_create');
+    expect(MCP_TOOL_NAMES).not.toContain('wa_chats_list');
+
+    const mappedTools = Object.values(TOKEN_SCOPE_TOOL_MAP).flat();
+    expect(mappedTools).toHaveLength(12);
+    expect(mappedTools).not.toContain('wa_group_create');
+    expect(mappedTools).not.toContain('wa_chats_list');
+
+    const agentPaths = Object.values(AGENT_API_V1_PATHS);
+    expect(agentPaths.some((p) => p.includes('group'))).toBe(false);
+    expect(agentPaths.some((p) => p.includes('chats'))).toBe(false);
   });
 });

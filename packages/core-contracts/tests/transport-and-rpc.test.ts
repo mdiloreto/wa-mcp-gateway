@@ -9,12 +9,16 @@ import {
   RPC_FRAME_TYPE_CONTROL,
   RPC_MAX_CONTROL_FRAME_BYTES,
   RpcCommandRequestSchema,
+  RpcCommandResponseSchema,
   RpcFrameDecoder,
   RpcHandshakeChallengeSchema,
   RpcHandshakeResponseSchema,
   RpcPushEventSchema,
   TransportConnectedEventPayloadSchema,
+  TransportCreateGroupInputSchema,
+  TransportCreateGroupResultSchema,
   TransportInboundMessageEventPayloadSchema,
+  TransportKnownChatsEventPayloadSchema,
   TransportPushEventSchema,
   TransportSendMediaPayloadSchema,
   buildOutboxCancelPath,
@@ -23,6 +27,7 @@ import {
   computeHandshakeHmac,
   encodeBlobChunkFrame,
   encodeControlFrame,
+  sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
   verifyHandshakeHmac,
 } from '../src/index.js';
@@ -199,7 +204,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
     expect(verifyHandshakeHmac(secret, response.slotId, response.nonce, 'not-hex')).toBe(false);
   });
 
-  it('enumerates all 11 RPC commands and 6 push events and validates DTOs', () => {
+  it('enumerates all 12 RPC commands and 7 push events and validates DTOs', () => {
     expect(RPC_COMMAND_NAMES).toEqual([
       'connect',
       'disconnect',
@@ -212,6 +217,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       'queryOutboxSeen',
       'tombstoneOutbox',
       'wipeAuth',
+      'createGroup',
     ]);
     expect(RPC_EVENT_NAMES).toEqual([
       'qr',
@@ -220,6 +226,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       'receipt',
       'disconnect',
       'connected',
+      'knownChats',
     ]);
 
     const cmd = RpcCommandRequestSchema.parse({
@@ -229,6 +236,42 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       params: { accountId: 'personal', phoneNumberE164: '+15551234567' },
     });
     expect(cmd.command).toBe('linkPairingCode');
+
+    const createGroupCmd = RpcCommandRequestSchema.parse({
+      type: 'command',
+      requestId: 'req-group-1',
+      command: 'createGroup',
+      params: {
+        subject: 'Household Savings',
+        participants: ['+15550101001'],
+      },
+    });
+    expect(createGroupCmd.command).toBe('createGroup');
+    expect(
+      TransportCreateGroupInputSchema.parse({ subject: 'Solo Group' }),
+    ).toEqual({ subject: 'Solo Group' });
+    expect(
+      TransportCreateGroupInputSchema.safeParse({
+        subject: 'Household Savings',
+        extra: 'rejected',
+      }).success,
+    ).toBe(false);
+
+    const createGroupResult = {
+      groupJid: '120363000000000001@g.us',
+      subject: 'Household Savings',
+      participantJids: ['15550101001@s.whatsapp.net'],
+      createdAt: '2026-12-08T12:00:00.000Z',
+    };
+    expect(TransportCreateGroupResultSchema.parse(createGroupResult)).toEqual(createGroupResult);
+    expect(
+      RpcCommandResponseSchema.parse({
+        type: 'response',
+        requestId: 'req-group-1',
+        ok: true,
+        result: createGroupResult,
+      }).ok,
+    ).toBe(true);
 
     const evt = RpcPushEventSchema.parse({
       type: 'event',
@@ -244,6 +287,10 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
     });
     expect(evt.event).toBe('receipt');
 
+    const menuOptions = sanitizeMenuOptions({
+      menuKind: 'list',
+      options: [{ id: 'row_1', label: 'Balance', description: 'Show balance' }],
+    });
     const inboundPayload = {
       messageId: '3EB0AABBCCDD',
       remoteJid: '987654321@lid',
@@ -255,6 +302,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       timestamp: '2026-12-04T12:00:00.000Z',
       fields: sanitizeUntrustedInboundFields({ text: 'hello world' }),
       hasMedia: false,
+      menuOptions,
     };
     expect(TransportInboundMessageEventPayloadSchema.parse(inboundPayload)).toEqual(inboundPayload);
     expect(
@@ -301,6 +349,49 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       timestamp: '2026-12-06T12:00:00.000Z',
     });
     expect(rpcConnected.event).toBe('connected');
+
+    const knownChatsPayload = {
+      chats: [
+        {
+          jid: '15550101001@s.whatsapp.net',
+          chatType: 'dm',
+          displayName: 'Telecom Bot',
+          lastActivityAt: '2026-12-08T12:00:00.000Z',
+        },
+        {
+          jid: '120363000000000001@g.us',
+          chatType: 'group',
+          displayName: 'Household Savings',
+          lastActivityAt: null,
+        },
+      ],
+    };
+    expect(TransportKnownChatsEventPayloadSchema.parse(knownChatsPayload)).toEqual(
+      knownChatsPayload,
+    );
+    expect(TransportKnownChatsEventPayloadSchema.safeParse({ chats: [] }).success).toBe(false);
+    expect(
+      TransportKnownChatsEventPayloadSchema.safeParse({
+        ...knownChatsPayload,
+        extra: true,
+      }).success,
+    ).toBe(false);
+
+    const transportKnownChats = TransportPushEventSchema.parse({
+      event: 'knownChats',
+      payload: knownChatsPayload,
+      timestamp: '2026-12-08T12:00:00.000Z',
+    });
+    expect(transportKnownChats.event).toBe('knownChats');
+
+    const rpcKnownChats = RpcPushEventSchema.parse({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'knownChats',
+      payload: knownChatsPayload,
+      timestamp: '2026-12-08T12:00:00.000Z',
+    });
+    expect(rpcKnownChats.event).toBe('knownChats');
   });
 
   it('defines exact Broker Agent HTTP API v1 paths for introspection and all 12 tools', () => {
