@@ -624,6 +624,7 @@ export async function createTestBroker(
       | 'accountDownAlert'
       | 'runStartupRecovery'
       | 'ownerHttpBridge'
+      | 'egress'
     >
   >,
 ): Promise<TestBrokerHarness> {
@@ -674,6 +675,7 @@ export async function createTestBroker(
     ...(overrides?.ownerHttpBridge !== undefined
       ? { ownerHttpBridge: overrides.ownerHttpBridge }
       : {}),
+    ...(overrides?.egress !== undefined ? { egress: overrides.egress } : {}),
     logLevel: 'debug',
     logDestination,
   });

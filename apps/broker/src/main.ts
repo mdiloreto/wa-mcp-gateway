@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import { z } from 'zod';
 import { createBrokerDaemon, type BrokerDaemonOptions } from './broker.js';
+import type { BrokerEgressHealth } from './broker-core.js';
 import {
   DEFAULT_OWNER_BRIDGE_HOST,
   DEFAULT_OWNER_BRIDGE_PAIRING_TTL_MS,
@@ -140,6 +141,25 @@ export function loadOwnerHttpBridgeConfigFromEnv(
   };
 }
 
+export function loadEgressHealthFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BrokerEgressHealth | undefined {
+  const raw = env.BROKER_EGRESS_ISOLATED;
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const isolated = parseBooleanEnv(raw, false, 'BROKER_EGRESS_ISOLATED');
+  return isolated
+    ? {
+        isolated: true,
+        detail: 'Docker internal egress-proxy topology (egress-wan isolated)',
+      }
+    : {
+        isolated: false,
+        detail: 'Broker configured with BROKER_EGRESS_ISOLATED=false (egress isolation disabled)',
+      };
+}
+
 export function loadSlotConfigsFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SlotListenerConfig[] {
@@ -190,6 +210,7 @@ export function buildBrokerOptionsFromEnv(
     'BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS',
   );
   const ownerHttpBridge = loadOwnerHttpBridgeConfigFromEnv(env);
+  const egress = loadEgressHealthFromEnv(env);
 
   return {
     dbPath,
@@ -202,6 +223,7 @@ export function buildBrokerOptionsFromEnv(
     slots,
     logLevel,
     ...(ownerHttpBridge !== undefined ? { ownerHttpBridge } : {}),
+    ...(egress !== undefined ? { egress } : {}),
     ...(accountDownAlertAccountId !== undefined && accountDownAlertAccountId.length > 0
       ? {
           accountDownAlert: {

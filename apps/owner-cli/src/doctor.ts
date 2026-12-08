@@ -367,6 +367,76 @@ const DESKTOP_TRADEOFF_WARNINGS: readonly DoctorWarning[] = Object.freeze([
   },
 ]);
 
+function evaluateBrokerSlotsHealth(health: BrokerHealthSnapshot): DoctorCheckResult {
+  const totalSlots = health.slots.length;
+  const offlineSlots = health.slots.filter((s) => !s.online);
+  const onlineSlots = totalSlots - offlineSlots.length;
+  const boundOfflineSlots = offlineSlots.filter((s) => typeof s.accountId === 'string');
+  const unboundOfflineSlots = offlineSlots.filter((s) => typeof s.accountId !== 'string');
+
+  if (boundOfflineSlots.length > 0) {
+    return {
+      id: 'broker_slots_health',
+      status: 'fail',
+      message: `Transport slot health check failed (${onlineSlots}/${totalSlots} transport slots online; bound slot(s) offline: ${boundOfflineSlots.map((s) => `${s.slotId} (${String(s.accountId)})`).join(', ')})`,
+      details: {
+        stepUpEnrolled: health.stepUpEnrolled,
+        totalSlots,
+        onlineSlots,
+        offlineSlotIds: offlineSlots.map((s) => s.slotId),
+        boundOfflineSlotIds: boundOfflineSlots.map((s) => s.slotId),
+        unboundOfflineSlotIds: unboundOfflineSlots.map((s) => s.slotId),
+        slots: health.slots,
+      },
+    };
+  }
+
+  if (totalSlots > 0 && onlineSlots === 0) {
+    return {
+      id: 'broker_slots_health',
+      status: 'fail',
+      message: `Transport slot health check failed (0/${totalSlots} transport slots online; offline: ${offlineSlots.map((s) => s.slotId).join(', ')})`,
+      details: {
+        stepUpEnrolled: health.stepUpEnrolled,
+        totalSlots,
+        onlineSlots,
+        offlineSlotIds: offlineSlots.map((s) => s.slotId),
+        boundOfflineSlotIds: [],
+        unboundOfflineSlotIds: unboundOfflineSlots.map((s) => s.slotId),
+        slots: health.slots,
+      },
+    };
+  }
+
+  if (unboundOfflineSlots.length > 0) {
+    const noun = unboundOfflineSlots.length === 1 ? 'slot' : 'slots';
+    return {
+      id: 'broker_slots_health',
+      status: 'pass',
+      message: `Broker reachable (${onlineSlots}/${totalSlots} transport slots online; ${unboundOfflineSlots.length} unbound optional ${noun} offline: ${unboundOfflineSlots.map((s) => s.slotId).join(', ')}, stepUpEnrolled=${health.stepUpEnrolled})`,
+      details: {
+        stepUpEnrolled: health.stepUpEnrolled,
+        totalSlots,
+        onlineSlots,
+        unboundOfflineSlotIds: unboundOfflineSlots.map((s) => s.slotId),
+        slots: health.slots,
+      },
+    };
+  }
+
+  return {
+    id: 'broker_slots_health',
+    status: 'pass',
+    message: `Broker reachable (${onlineSlots}/${totalSlots} transport slots online, stepUpEnrolled=${health.stepUpEnrolled})`,
+    details: {
+      stepUpEnrolled: health.stepUpEnrolled,
+      totalSlots,
+      onlineSlots,
+      slots: health.slots,
+    },
+  };
+}
+
 function createDefaultDoctorProbes(bridgeConfig?: {
   readonly bridgeUrl?: string;
   readonly bridgeSecret?: string;
@@ -563,34 +633,7 @@ export async function runHostDoctor(options: RunHostDoctorOptions = {}): Promise
         });
       }
 
-      const offlineSlots = health.slots.filter((s) => !s.online);
-      const onlineSlots = health.slots.length - offlineSlots.length;
-      if (offlineSlots.length > 0) {
-        checks.push({
-          id: 'broker_slots_health',
-          status: 'fail',
-          message: `Transport slot health check failed (${onlineSlots}/${health.slots.length} transport slots online; offline: ${offlineSlots.map((s) => s.slotId).join(', ')})`,
-          details: {
-            stepUpEnrolled: health.stepUpEnrolled,
-            totalSlots: health.slots.length,
-            onlineSlots,
-            offlineSlotIds: offlineSlots.map((s) => s.slotId),
-            slots: health.slots,
-          },
-        });
-      } else {
-        checks.push({
-          id: 'broker_slots_health',
-          status: 'pass',
-          message: `Broker reachable (${onlineSlots}/${health.slots.length} transport slots online, stepUpEnrolled=${health.stepUpEnrolled})`,
-          details: {
-            stepUpEnrolled: health.stepUpEnrolled,
-            totalSlots: health.slots.length,
-            onlineSlots,
-            slots: health.slots,
-          },
-        });
-      }
+      checks.push(evaluateBrokerSlotsHealth(health));
 
       // Egress isolation check (fail-hard on broken egress isolation)
       if (probes.checkEgressIsolation !== undefined) {
@@ -852,18 +895,7 @@ export async function runHostDoctor(options: RunHostDoctorOptions = {}): Promise
       });
     }
 
-    const onlineSlots = health.slots.filter((s) => s.online).length;
-    checks.push({
-      id: 'broker_slots_health',
-      status: 'pass',
-      message: `Broker reachable (${onlineSlots}/${health.slots.length} transport slots online, stepUpEnrolled=${health.stepUpEnrolled})`,
-      details: {
-        stepUpEnrolled: health.stepUpEnrolled,
-        totalSlots: health.slots.length,
-        onlineSlots,
-        slots: health.slots,
-      },
-    });
+    checks.push(evaluateBrokerSlotsHealth(health));
   } catch (err) {
     checks.push({
       id: 'broker_sqlite_durability',

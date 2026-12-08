@@ -602,6 +602,144 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
       expect(publicSlotHost.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
         'fail',
       );
+
+      for (const externalHost of ['198.51.100.1', 'broker.example.com']) {
+        const externalRes = await runDoctorCli(
+          createHealthyProbes({
+            queryBrokerHealth: () =>
+              Promise.resolve({
+                ...baseHealth,
+                slots: [{ ...baseSlot, host: externalHost }],
+              }),
+          }),
+          ['--profile', 'desktop'],
+        );
+        expect(externalRes.exitCode).toBe(1);
+        expect(externalRes.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+          'fail',
+        );
+      }
+    });
+
+    it('passes compose.desktop.yaml --profile slot-1 health shape (0.0.0.0 slots, egress.isolated=true, unbound optional slots offline) and fails hard on bound-offline, zero-online, or egress.isolated=false', async () => {
+      const composeDesktopHealth: BrokerHealthSnapshot = {
+        status: 'ok',
+        stepUpEnrolled: true,
+        sqlite: {
+          dbPath: '/var/lib/wa-gateway/data/broker.db',
+          fstype: 'ext4',
+          mountPoint: '/var/lib/wa-gateway/data',
+          mountSafe: true,
+          journalMode: 'wal',
+          synchronous: 2,
+          foreignKeys: 1,
+        },
+        slots: [
+          { slotId: 'slot-1', host: '0.0.0.0', port: 9101, online: true, accountId: 'acct_bot' },
+          { slotId: 'slot-2', host: '0.0.0.0', port: 9102, online: false, accountId: null },
+          { slotId: 'slot-3', host: '0.0.0.0', port: 9103, online: false, accountId: null },
+        ],
+        egress: {
+          isolated: true,
+          detail: 'Docker internal egress-proxy topology (egress-wan isolated)',
+        },
+      };
+
+      // 1. Healthy compose.desktop.yaml `--profile slot-1` with bound online slot-1 and unbound offline slot-2..3
+      const healthyRes = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () => Promise.resolve(composeDesktopHealth),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(healthyRes.exitCode).toBe(0);
+      expect(healthyRes.report.status).toBe('ok');
+      expect(healthyRes.report.profile).toBe('desktop');
+      const slotCheck = healthyRes.report.checks.find((c) => c.id === 'broker_slots_health');
+      expect(slotCheck?.status).toBe('pass');
+      expect(slotCheck?.message).toContain('1/3');
+      expect(slotCheck?.message).toContain('slot-2, slot-3');
+      expect(healthyRes.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe('pass');
+      expect(healthyRes.report.warnings.map((w) => w.code)).toEqual(
+        expect.arrayContaining(['shared_desktop_os_user', 'ptrace_scope_unverified_on_desktop']),
+      );
+
+      // 2. Freshly booted `--profile slot-1` before any account is bound (slot-1 online & unbound, slot-2..3 offline & unbound)
+      const preAccountRes = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...composeDesktopHealth,
+              slots: [
+                { slotId: 'slot-1', host: '0.0.0.0', port: 9101, online: true, accountId: null },
+                { slotId: 'slot-2', host: '0.0.0.0', port: 9102, online: false, accountId: null },
+                { slotId: 'slot-3', host: '0.0.0.0', port: 9103, online: false, accountId: null },
+              ],
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(preAccountRes.exitCode).toBe(0);
+      expect(preAccountRes.report.status).toBe('ok');
+
+      // 3. Negative: egress.isolated=false fails hard
+      const brokenEgress = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...composeDesktopHealth,
+              egress: { isolated: false, detail: 'BROKER_EGRESS_ISOLATED=false' },
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(brokenEgress.exitCode).toBe(1);
+      expect(brokenEgress.report.status).toBe('fail');
+      expect(brokenEgress.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+        'fail',
+      );
+
+      // 4. Negative: bound slot offline fails hard even when another slot is online
+      const boundOffline = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...composeDesktopHealth,
+              slots: [
+                { slotId: 'slot-1', host: '0.0.0.0', port: 9101, online: true, accountId: 'acct_bot' },
+                { slotId: 'slot-2', host: '0.0.0.0', port: 9102, online: false, accountId: 'acct_personal' },
+                { slotId: 'slot-3', host: '0.0.0.0', port: 9103, online: false, accountId: null },
+              ],
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(boundOffline.exitCode).toBe(1);
+      expect(boundOffline.report.status).toBe('fail');
+      expect(boundOffline.report.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe(
+        'fail',
+      );
+
+      // 5. Negative: all slots offline (onlineSlots === 0) fails hard even if all unbound
+      const allOffline = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...composeDesktopHealth,
+              slots: [
+                { slotId: 'slot-1', host: '0.0.0.0', port: 9101, online: false, accountId: null },
+                { slotId: 'slot-2', host: '0.0.0.0', port: 9102, online: false, accountId: null },
+                { slotId: 'slot-3', host: '0.0.0.0', port: 9103, online: false, accountId: null },
+              ],
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(allOffline.exitCode).toBe(1);
+      expect(allOffline.report.status).toBe('fail');
+      expect(allOffline.report.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe(
+        'fail',
+      );
     });
 
     it('queries real BrokerDaemon health over loopback Owner HTTP Bridge in desktop profile', async () => {

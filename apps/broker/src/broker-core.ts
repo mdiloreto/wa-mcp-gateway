@@ -127,6 +127,11 @@ export type AccountLinkStreamEvent =
   | { readonly type: 'done' }
   | { readonly type: 'error'; readonly code: ErrorCode; readonly message: string };
 
+export interface BrokerEgressHealth {
+  readonly isolated: boolean;
+  readonly detail?: string;
+}
+
 export interface BrokerHealthReport {
   readonly status: 'ok';
   readonly stepUpEnrolled: boolean;
@@ -140,6 +145,7 @@ export interface BrokerHealthReport {
     readonly foreignKeys: number;
   };
   readonly slots: readonly (SlotEndpointInfo & { readonly accountId: string | null })[];
+  readonly egress?: BrokerEgressHealth;
 }
 
 export interface RedactedTokenView {
@@ -164,6 +170,7 @@ export interface BrokerCoreOptions {
   readonly rateLimiter: SlidingWindowRateLimiter;
   readonly logger: Logger;
   readonly backupsDir: string;
+  readonly egress?: BrokerEgressHealth;
 }
 
 const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
@@ -388,6 +395,7 @@ export class BrokerCore {
   public readonly rateLimiter: SlidingWindowRateLimiter;
   public readonly logger: Logger;
   public readonly backupsDir: string;
+  private readonly egress: BrokerEgressHealth | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
   private dispatchRunning = false;
@@ -403,6 +411,7 @@ export class BrokerCore {
     this.rateLimiter = options.rateLimiter;
     this.logger = options.logger;
     this.backupsDir = options.backupsDir;
+    this.egress = options.egress;
   }
 
   public stop(): void {
@@ -1182,6 +1191,7 @@ export class BrokerCore {
         ...ep,
         accountId: this.store.accounts.getBySlotId(ep.slotId)?.id ?? null,
       })),
+      ...(this.egress !== undefined ? { egress: this.egress } : {}),
     };
   }
 

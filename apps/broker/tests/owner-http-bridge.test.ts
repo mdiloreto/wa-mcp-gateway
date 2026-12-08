@@ -7,6 +7,7 @@ import {
   OwnerHttpBridge,
   buildBrokerOptionsFromEnv,
   createBrokerLogger,
+  loadEgressHealthFromEnv,
   loadOwnerHttpBridgeConfigFromEnv,
 } from '../src/index.js';
 import {
@@ -732,5 +733,41 @@ describe('Opt-in loopback-only authenticated Owner HTTP Bridge', () => {
     expect(combinedAudits).not.toContain(qrSentinel);
     expect(combinedAudits).not.toContain(pairingSecret);
     expect(combinedAudits).not.toContain(sessionSecret);
+  });
+
+  it('parses BROKER_EGRESS_ISOLATED into BrokerCore.getHealth().egress and omits it when unset', async () => {
+    expect(loadEgressHealthFromEnv({})).toBeUndefined();
+    expect(buildBrokerOptionsFromEnv({}).egress).toBeUndefined();
+
+    const isolatedTrue = loadEgressHealthFromEnv({ BROKER_EGRESS_ISOLATED: 'true' });
+    expect(isolatedTrue).toEqual({
+      isolated: true,
+      detail: 'Docker internal egress-proxy topology (egress-wan isolated)',
+    });
+    expect(buildBrokerOptionsFromEnv({ BROKER_EGRESS_ISOLATED: 'true' }).egress).toEqual(
+      isolatedTrue,
+    );
+
+    const isolatedFalse = loadEgressHealthFromEnv({ BROKER_EGRESS_ISOLATED: 'false' });
+    expect(isolatedFalse?.isolated).toBe(false);
+    expect(buildBrokerOptionsFromEnv({ BROKER_EGRESS_ISOLATED: 'false' }).egress).toEqual(
+      isolatedFalse,
+    );
+
+    expect(() => loadEgressHealthFromEnv({ BROKER_EGRESS_ISOLATED: 'maybe' })).toThrow(
+      /Invalid boolean value/,
+    );
+
+    const hDefault = await createTestBroker();
+    harnesses.push(hDefault);
+    expect(hDefault.broker.core.getHealth().egress).toBeUndefined();
+
+    const hIsolated = await createTestBroker({ egress: isolatedTrue });
+    harnesses.push(hIsolated);
+    expect(hIsolated.broker.core.getHealth().egress).toEqual(isolatedTrue);
+
+    const hBroken = await createTestBroker({ egress: isolatedFalse });
+    harnesses.push(hBroken);
+    expect(hBroken.broker.core.getHealth().egress).toEqual(isolatedFalse);
   });
 });

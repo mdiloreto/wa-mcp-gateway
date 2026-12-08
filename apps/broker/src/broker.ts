@@ -8,7 +8,7 @@ import {
 import type { DestinationStream, Logger } from 'pino';
 import { AccountDownAlerter } from './account-down-alerter.js';
 import { AgentHttpServer } from './agent-http-server.js';
-import { BrokerCore } from './broker-core.js';
+import { BrokerCore, type BrokerEgressHealth } from './broker-core.js';
 import { createBrokerLogger } from './logger.js';
 import {
   OwnerHttpBridge,
@@ -31,6 +31,7 @@ export interface BrokerDaemonOptions {
   readonly agentHttpHost?: string;
   readonly agentHttpPort?: number;
   readonly ownerHttpBridge?: OwnerHttpBridgeConfig;
+  readonly egress?: BrokerEgressHealth;
   readonly slots: readonly SlotListenerConfig[];
   readonly mountGuard?: DurableStoreOptions['mountGuard'];
   readonly mediaQuotas?: DurableStoreOptions['mediaQuotas'];
@@ -134,6 +135,7 @@ export class BrokerDaemon {
       rateLimiter: this.rateLimiter,
       logger: this.logger,
       backupsDir: options.backupsDir,
+      ...(options.egress !== undefined ? { egress: options.egress } : {}),
     });
     coreRef = this.core;
 

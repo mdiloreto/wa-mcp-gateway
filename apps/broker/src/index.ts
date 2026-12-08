@@ -11,6 +11,7 @@ export * from './owner-http-bridge.js';
 export * from './broker.js';
 export {
   buildBrokerOptionsFromEnv,
+  loadEgressHealthFromEnv,
   loadOwnerHttpBridgeConfigFromEnv,
   loadSlotConfigsFromEnv,
 } from './main.js';

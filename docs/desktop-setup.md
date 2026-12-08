@@ -86,10 +86,10 @@ docker compose -f deploy/desktop/compose.desktop.yaml \
   up -d --build
 ```
 
-If a local browser-based Control Center UI runs on `http://127.0.0.1:3000`, explicitly allowlist ONLY its loopback origin:
+If a local browser-based Control Center UI runs on `http://127.0.0.1:3000`, explicitly allowlist ONLY its loopback origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (which Compose passes into the `owner-bridge` container's `BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS`):
 
 ```bash
-BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS="http://127.0.0.1:3000" \
+WA_OWNER_BRIDGE_ALLOWED_ORIGINS="http://127.0.0.1:3000" \
   docker compose -f deploy/desktop/compose.desktop.yaml \
   --profile slot-1 \
   --profile owner-bridge \
@@ -122,7 +122,7 @@ export WA_OWNER_BRIDGE_URL="http://127.0.0.1:8790"
 export WA_OWNER_BRIDGE_SESSION_SECRET="${SESSION_SECRET}"
 ```
 
-Session secrets expire after 15 minutes by default (`BROKER_OWNER_BRIDGE_SESSION_TTL_MS=900000`) and can be rotated via `POST /owner-bridge/session/rotate` or revoked via `POST /owner-bridge/session/revoke`.
+Session secrets expire after 15 minutes by default (`WA_OWNER_BRIDGE_SESSION_TTL_MS=900000`, passed into the container's `BROKER_OWNER_BRIDGE_SESSION_TTL_MS`; pairing secrets default to `WA_OWNER_BRIDGE_PAIRING_TTL_MS=900000`, and the loopback host port defaults to `WA_OWNER_BRIDGE_PORT=8790`) and can be rotated via `POST /owner-bridge/session/rotate` or revoked via `POST /owner-bridge/session/revoke`.
 
 ### Step 2: Run Profile-Aware Diagnostics (`wa-owner doctor --profile desktop`)
 
@@ -138,7 +138,7 @@ wa-owner doctor \
 On a healthy Docker Desktop stack:
 - Core invariants **pass** with exit code `0`: `broker_sqlite_durability` (`mountSafe: true`, `journalMode: "wal"`, `synchronous: 2`, `foreignKeys: 1`), `broker_slots_health`, and `egress_isolation`.
 - `warnings[]` explicitly records `shared_desktop_os_user` and `ptrace_scope_unverified_on_desktop` so desktop threat-model tradeoffs are always visible.
-- Any broken core invariant (unreachable broker, WAL-unsafe mount, disabled `synchronous=FULL`, offline slot, or broken egress isolation) still **fails hard** with a non-zero exit code.
+- Any broken core invariant (unreachable broker, WAL-unsafe mount, disabled `synchronous=FULL`, offline bound slot or zero online slots, or broken egress isolation) still **fails hard** with a non-zero exit code.
 
 ### Step 3: Initialize Owner Step-Up
 
@@ -207,7 +207,7 @@ While keeping Baileys `syncFullHistory: false`, lightweight chat/contact/group m
 wa-owner chats list --account acct_bot --json
 ```
 
-Each entry reports `jid`, `chatType`, `displayName`, `lastActivityAt`, and `registeredAliasId` (nullable) so you or a local Control Center UI can visually register aliases with `wa-owner alias add` without hand-typing JIDs. Agent Plane endpoints and the 12 MCP tools never expose `known_chats` or raw JIDs.
+Each entry reports `jid`, `type` (`"dm"` or `"group"`), `displayName`, `lastActivityAt`, and `registeredAliasId` (nullable) so you or a local Control Center UI can visually register aliases with `wa-owner alias add` without hand-typing JIDs. Agent Plane endpoints and the 12 MCP tools never expose `known_chats` or raw JIDs.
 
 ### Interactive Business Menus (`menuOptions`)
 

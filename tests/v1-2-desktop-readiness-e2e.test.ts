@@ -9,7 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { createBrokerDaemon, type BrokerDaemon } from '@wa-mcp-gateway/broker';
+import {
+  createBrokerDaemon,
+  loadEgressHealthFromEnv,
+  type BrokerDaemon,
+} from '@wa-mcp-gateway/broker';
 import {
   GATEWAY_CAPABILITIES,
   GATEWAY_V1_2_CAPABILITIES,
@@ -860,11 +864,13 @@ describe('V1.2 Public Desktop Readiness — Cross-Workspace E2E & Static Desktop
     expect(chatsRes.exitCode).toBe(0);
     const chatsBody = chatsRes.json as {
       accountId: string;
-      chats: { jid: string; chatType: string; displayName: string; registeredAliasId: string | null }[];
+      chats: { jid: string; type: string; displayName: string; registeredAliasId: string | null }[];
     };
     const groupEntry = chatsBody.chats.find((c) => c.jid === createdBody.group.groupJid);
     const telecomEntry = chatsBody.chats.find((c) => c.jid === '15550109999@s.whatsapp.net');
+    expect(groupEntry?.type).toBe('group');
     expect(groupEntry?.registeredAliasId).toBe(createdGroupAliasId);
+    expect(telecomEntry?.type).toBe('dm');
     expect(telecomEntry?.registeredAliasId).toBeNull();
     expect(telecomEntry?.displayName).toBe('Telecom Bot');
     // Self-chat PN and LID MUST be excluded
@@ -1568,6 +1574,197 @@ describe('V1.2 Public Desktop Readiness — Cross-Workspace E2E & Static Desktop
     expect(hardenedReport.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe('fail');
   });
 
+  it('passes real wa-owner doctor --profile desktop --json on exact compose.desktop.yaml --profile slot-1 broker health shape (0.0.0.0 slots, slot-1 online & bound, slot-2..3 unbound & offline, BROKER_EGRESS_ISOLATED=true) and fails hard on negative invariants', async () => {
+    const slot3Secret = '22223333444455556666777788889999aaaabbbbccccddddeeeeffff00003333';
+    const desktopRoot = mkdtempSync(path.join(tmpdir(), 'wa-v12-desktop-shape-'));
+    const dataDir = path.join(desktopRoot, 'data');
+    const blobsDir = path.join(desktopRoot, 'blobs');
+    const backupsDir = path.join(desktopRoot, 'backups');
+    const runDir = path.join(desktopRoot, 'run');
+    const authDir1 = path.join(desktopRoot, 'auth-slot-1');
+    for (const dir of [dataDir, blobsDir, backupsDir, runDir, authDir1]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+
+    const desktopPairingSecret = 'obp_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff';
+    const egress = loadEgressHealthFromEnv({ BROKER_EGRESS_ISOLATED: 'true' });
+    expect(egress?.isolated).toBe(true);
+
+    const desktopBroker = createBrokerDaemon({
+      dbPath: path.join(dataDir, 'broker.db'),
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: path.join(runDir, 'owner.sock'),
+      bootstrapSecretFilePath: path.join(runDir, 'bootstrap-secret'),
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      ownerHttpBridge: {
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        pairingSecret: desktopPairingSecret,
+      },
+      egress,
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+      slots: [
+        { slotId: 'slot-1', host: '0.0.0.0', port: 0, secret: SLOT_1_SECRET },
+        { slotId: 'slot-2', host: '0.0.0.0', port: 0, secret: SLOT_2_SECRET },
+        { slotId: 'slot-3', host: '0.0.0.0', port: 0, secret: slot3Secret },
+      ],
+    });
+
+    let desktopWorker1: StartedTransportWorker | null = null;
+    try {
+      await desktopBroker.start();
+      const desktopBridgeAddr = desktopBroker.ownerHttpBridge?.getAddress() ?? null;
+      if (desktopBridgeAddr === null) {
+        throw new Error('Expected desktop OwnerHttpBridge address');
+      }
+
+      const paired = await new OwnerSocketClient({
+        bridgeUrl: desktopBridgeAddr.baseUrl,
+      }).pairWithBridge(desktopPairingSecret);
+      const desktopBridgeArgs = [
+        '--bridge-url',
+        desktopBridgeAddr.baseUrl,
+        '--bridge-secret',
+        paired.sessionSecret,
+      ];
+
+      // Negative check 1: before any transport-worker connects, all 3 slots are offline -> MUST fail hard
+      const allOfflineRes = await runOwnerCli(desktopBridgeArgs, [
+        'doctor',
+        '--profile',
+        'desktop',
+        '--json',
+      ]);
+      expect(allOfflineRes.exitCode).not.toBe(0);
+      const allOfflineReport = allOfflineRes.json as {
+        status: string;
+        checks: { id: string; status: string }[];
+      };
+      expect(allOfflineReport.status).toBe('fail');
+      expect(allOfflineReport.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe(
+        'fail',
+      );
+
+      // Connect ONLY slot-1 (matching `--profile slot-1`), bind acct_bot to slot-1, leave slot-2 & slot-3 unbound/offline
+      const slot1Ep = desktopBroker.slotRpc.getSlotEndpoint('slot-1');
+      if (slot1Ep === null) {
+        throw new Error('Expected slot-1 endpoint');
+      }
+      const fakeSlot1Sock = createFakeBaileysSocket(
+        '15550004444@s.whatsapp.net',
+        '1122334455@lid',
+        '12036300000044',
+      );
+      desktopWorker1 = await startTransportWorker(
+        {
+          slotId: 'slot-1',
+          brokerHost: '127.0.0.1',
+          brokerPort: slot1Ep.port,
+          slotSecret: SLOT_1_SECRET,
+          authDir: authDir1,
+          proxyUrl: 'http://127.0.0.1:1',
+          waVersion: DEFAULT_PINNED_WA_VERSION,
+          handshakeTimeoutMs: 5_000,
+          logLevel: 'silent',
+        },
+        {
+          socketFactory: () => fakeSlot1Sock.socket,
+          generateMessage: fakeGenerateMessage,
+          downloadMediaStream: () => Promise.resolve(Readable.from([VALID_PNG_BYTES])),
+        },
+      );
+      await waitUntil(() => desktopBroker.slotRpc.isSlotOnline('slot-1'));
+
+      desktopBroker.core.ownerAddAccount({
+        id: 'acct_bot',
+        displayName: 'Desktop Bot',
+        slotId: 'slot-1',
+      });
+
+      const liveHealth = desktopBroker.core.getHealth();
+      expect(liveHealth.slots.map((s) => ({ slotId: s.slotId, host: s.host, online: s.online, accountId: s.accountId }))).toEqual([
+        { slotId: 'slot-1', host: '0.0.0.0', online: true, accountId: 'acct_bot' },
+        { slotId: 'slot-2', host: '0.0.0.0', online: false, accountId: null },
+        { slotId: 'slot-3', host: '0.0.0.0', online: false, accountId: null },
+      ]);
+      expect(liveHealth.egress?.isolated).toBe(true);
+
+      // Positive check: real `wa-owner doctor --profile desktop --json` exits 0 with tradeoff warnings
+      const okRes = await runOwnerCli(desktopBridgeArgs, [
+        'doctor',
+        '--profile',
+        'desktop',
+        '--json',
+      ]);
+      expect(okRes.exitCode).toBe(0);
+      const okReport = okRes.json as {
+        status: string;
+        profile: string;
+        checks: { id: string; status: string; message: string }[];
+        warnings: { code: string; message: string }[];
+      };
+      expect(okReport.status).toBe('ok');
+      expect(okReport.profile).toBe('desktop');
+      expect(okReport.checks.every((c) => c.status === 'pass')).toBe(true);
+      expect(okReport.checks.find((c) => c.id === 'broker_slots_health')?.message).toContain(
+        'slot-2, slot-3',
+      );
+      expect(okReport.checks.find((c) => c.id === 'egress_isolation')?.status).toBe('pass');
+      expect(okReport.warnings.map((w) => w.code)).toEqual(
+        expect.arrayContaining(['shared_desktop_os_user', 'ptrace_scope_unverified_on_desktop']),
+      );
+
+      // Negative check 2: bound slot goes offline -> MUST fail hard
+      await desktopWorker1.stop();
+      desktopWorker1 = null;
+      await waitUntil(() => !desktopBroker.slotRpc.isSlotOnline('slot-1'));
+
+      const boundOfflineRes = await runOwnerCli(desktopBridgeArgs, [
+        'doctor',
+        '--profile',
+        'desktop',
+        '--json',
+      ]);
+      expect(boundOfflineRes.exitCode).not.toBe(0);
+      const boundOfflineReport = boundOfflineRes.json as {
+        status: string;
+        checks: { id: string; status: string }[];
+      };
+      expect(boundOfflineReport.status).toBe('fail');
+      expect(boundOfflineReport.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe(
+        'fail',
+      );
+
+      // Negative check 3: egress.isolated=false fails hard even when slots are healthy
+      const brokenEgressReport = await runHostDoctor({
+        profile: 'desktop',
+        probes: {
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...liveHealth,
+              egress: { isolated: false, detail: 'BROKER_EGRESS_ISOLATED=false' },
+            }),
+        },
+      });
+      expect(brokenEgressReport.status).toBe('fail');
+      expect(brokenEgressReport.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+        'fail',
+      );
+    } finally {
+      if (desktopWorker1 !== null) {
+        await desktopWorker1.stop();
+      }
+      await desktopBroker.stop();
+      rmSync(desktopRoot, { recursive: true, force: true });
+    }
+  });
+
   it('validates static security & volume parity of deploy/desktop/compose.desktop.yaml', () => {
     const rawYaml = readFileSync(DESKTOP_COMPOSE_PATH, 'utf8');
     const nonCommentLines = rawYaml
@@ -1609,12 +1806,13 @@ describe('V1.2 Public Desktop Readiness — Cross-Workspace E2E & Static Desktop
       }
     }
 
-    // Broker disables Owner HTTP Bridge by default and uses ONLY Docker named volumes
+    // Broker disables Owner HTTP Bridge by default, declares egress isolation, and uses ONLY Docker named volumes
     const brokerSvc = services.broker;
     expect(brokerSvc).toBeDefined();
     expect((brokerSvc?.environment as Record<string, unknown>).BROKER_OWNER_BRIDGE_ENABLED).toBe(
       'false',
     );
+    expect((brokerSvc?.environment as Record<string, unknown>).BROKER_EGRESS_ISOLATED).toBe('true');
     expect(brokerSvc?.ports).toBeUndefined();
     expect(brokerSvc?.volumes).toEqual([
       'broker-data:/var/lib/wa-gateway/data',
@@ -1626,8 +1824,16 @@ describe('V1.2 Public Desktop Readiness — Cross-Workspace E2E & Static Desktop
     // owner-bridge is strictly opt-in behind profile `owner-bridge`, loopback-only, and mounts ONLY owner-runtime
     const bridgeSvc = services['owner-bridge'];
     expect(bridgeSvc?.profiles).toEqual(['owner-bridge']);
-    expect((bridgeSvc?.environment as Record<string, unknown>).BROKER_OWNER_BRIDGE_ENABLED).toBe(
-      'true',
+    const bridgeEnv = bridgeSvc?.environment as Record<string, unknown>;
+    expect(bridgeEnv.BROKER_OWNER_BRIDGE_ENABLED).toBe('true');
+    expect(bridgeEnv.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS).toBe(
+      '${WA_OWNER_BRIDGE_ALLOWED_ORIGINS:-}',
+    );
+    expect(bridgeEnv.BROKER_OWNER_BRIDGE_PAIRING_TTL_MS).toBe(
+      '${WA_OWNER_BRIDGE_PAIRING_TTL_MS:-900000}',
+    );
+    expect(bridgeEnv.BROKER_OWNER_BRIDGE_SESSION_TTL_MS).toBe(
+      '${WA_OWNER_BRIDGE_SESSION_TTL_MS:-900000}',
     );
     expect(bridgeSvc?.ports).toEqual(['127.0.0.1:${WA_OWNER_BRIDGE_PORT:-8790}:8790']);
     expect(bridgeSvc?.volumes).toEqual(['owner-runtime:/run/wa-gateway']);
