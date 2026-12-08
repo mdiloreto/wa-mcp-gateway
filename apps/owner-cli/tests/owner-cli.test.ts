@@ -14,7 +14,7 @@ import {
   type RpcPushEvent,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
-import { runOwnerCli, type OwnerCliResult } from '../src/index.js';
+import { OwnerSocketClient, runOwnerCli, type OwnerCliResult } from '../src/index.js';
 
 const PASSPHRASE = 'owner-cli-e2e-passphrase-2026';
 
@@ -164,6 +164,17 @@ async function connectFakeSlot(
           sendOk({ wiped: true });
         } else if (cmd.command === 'sendText') {
           sendOk({ outcome: 'written' });
+        } else if (cmd.command === 'createGroup') {
+          const params = cmd.params as {
+            readonly subject: string;
+            readonly participants?: readonly string[];
+          };
+          sendOk({
+            groupJid: '120363999000111222@g.us',
+            subject: params.subject,
+            participantJids: [...(params.participants ?? [])],
+            createdAt: new Date().toISOString(),
+          });
         } else {
           sendOk({ ok: true });
         }
@@ -1607,5 +1618,629 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(linkRes.result.exitCode).toBe(0);
     expect(linkRes.stdout).toContain("[QR:2@CLI-E2E-QR-TOKEN]");
     expect(linkRes.stdout).toContain("Account 'acct_primary' connected.\n");
+  });
+
+  it('supports V1.2 account roles, step-up group create, owner-only chats list, personal mandate guardrails/warnings, and loopback Owner HTTP Bridge transport', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-v12-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const pairingSecretFile = path.join(rootDir, 'bridge-pairing-secret');
+    const sessionSecretFile = path.join(rootDir, 'bridge-session-secret');
+    const slotSecret1 = 'cli-v12-slot-secret-1-0123456789abcd';
+    const slotSecret2 = 'cli-v12-slot-secret-2-0123456789abcd';
+    const pairingSecret = 'obp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      ownerHttpBridge: {
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        pairingSecret,
+        pairingSecretFilePath: pairingSecretFile,
+      },
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [
+        { slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret1 },
+        { slotId: 'slot-2', host: '127.0.0.1', port: 0, secret: slotSecret2 },
+      ],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const bridgeAddr = broker.ownerHttpBridge?.getAddress() ?? null;
+    if (bridgeAddr === null) {
+      throw new Error('Owner HTTP Bridge did not start');
+    }
+
+    const ep1 = broker.slotRpc.getSlotEndpoint('slot-1');
+    const ep2 = broker.slotRpc.getSlotEndpoint('slot-2');
+    if (ep1 === null || ep2 === null) {
+      throw new Error('slot endpoints missing');
+    }
+    const slot1 = await connectFakeSlot(ep1.host, ep1.port, 'slot-1', slotSecret1);
+    const slot2 = await connectFakeSlot(ep2.host, ep2.port, 'slot-2', slotSecret2);
+
+    cleanups.push(async () => {
+      await slot1.close();
+      await slot2.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    // 0. --help documents V1.2 commands and flags
+    const helpRun = await execCli(socketPath, ['--help']);
+    expect(helpRun.result.exitCode).toBe(0);
+    for (const token of [
+      '--bridge-url',
+      '--bridge-secret',
+      '--bridge-secret-file',
+      'account add|update|list|link|unlink',
+      'group create',
+      'chats list',
+      '--role',
+      '--allow-multi-alias-personal',
+      '--allow-unthrottled-personal',
+      '--profile',
+    ]) {
+      expect(helpRun.stdout).toContain(token);
+    }
+
+    // Bootstrap step-up factor
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'ops-v12',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    // 1. account add --role (default bot, explicit personal, invalid rejected)
+    const badRoleAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'bad_role',
+      '--role',
+      'admin',
+      '--json',
+    ]);
+    expect(badRoleAdd.result.exitCode).toBe(1);
+    expect((badRoleAdd.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    const botAcct = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'acct_bot',
+      '--name',
+      'Bot Account',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550001001@s.whatsapp.net',
+      '--lid-jid',
+      '1001001@lid',
+      '--json',
+    ]);
+    expect(botAcct.result.exitCode).toBe(0);
+    expect((botAcct.json as { account: { role: string } }).account.role).toBe('bot');
+
+    const personalAcct = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'acct_personal',
+      '--name',
+      'Personal Account',
+      '--role',
+      'personal',
+      '--slot',
+      'slot-2',
+      '--pn-jid',
+      '15550002002@s.whatsapp.net',
+      '--lid-jid',
+      '2002002@lid',
+      '--json',
+    ]);
+    expect(personalAcct.result.exitCode).toBe(0);
+    expect((personalAcct.json as { account: { role: string } }).account.role).toBe('personal');
+
+    // 2. account update requires step-up and updates role + displayName
+    const updateNoStepUp = await execCli(socketPath, [
+      'account',
+      'update',
+      '--account',
+      'acct_bot',
+      '--role',
+      'personal',
+      '--json',
+    ]);
+    expect(updateNoStepUp.result.exitCode).toBe(1);
+    expect((updateNoStepUp.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const updateToPersonal = await execCli(socketPath, [
+      'account',
+      'update',
+      '--account',
+      'acct_bot',
+      '--display-name',
+      'Bot Renamed',
+      '--role',
+      'personal',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(updateToPersonal.result.exitCode).toBe(0);
+    expect(
+      (updateToPersonal.json as { account: { displayName: string; role: string } }).account,
+    ).toMatchObject({ displayName: 'Bot Renamed', role: 'personal' });
+
+    const updateBackToBot = await execCli(socketPath, [
+      'account',
+      'update',
+      '--account',
+      'acct_bot',
+      '--role',
+      'bot',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(updateBackToBot.result.exitCode).toBe(0);
+    expect((updateBackToBot.json as { account: { role: string } }).account.role).toBe('bot');
+
+    // 3. group create requires step-up and atomically registers group alias
+    const groupNoStepUp = await execCli(socketPath, [
+      'group',
+      'create',
+      '--account',
+      'acct_bot',
+      '--subject',
+      'Household Savings',
+      '--participants',
+      '+15550101001',
+      '--alias',
+      'alias_savings_group',
+      '--json',
+    ]);
+    expect(groupNoStepUp.result.exitCode).toBe(1);
+    expect((groupNoStepUp.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const groupCreated = await execCli(socketPath, [
+      'group',
+      'create',
+      '--account',
+      'acct_bot',
+      '--subject',
+      'Household Savings',
+      '--participants',
+      '+15550101001,15550101002:1@s.whatsapp.net',
+      '--participants',
+      '+15550101001',
+      '--alias',
+      'alias_savings_group',
+      '--display-name',
+      'Savings Group',
+      '--allowlisted',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(groupCreated.result.exitCode).toBe(0);
+    const groupData = groupCreated.json as {
+      group: { groupJid: string; subject: string; participantJids: string[] };
+      alias: { id: string; alias: string; type: string; jid: string; allowlisted: boolean };
+    };
+    expect(groupData.group.groupJid).toBe('120363999000111222@g.us');
+    expect(groupData.group.participantJids).toEqual([
+      '15550101001@s.whatsapp.net',
+      '15550101002@s.whatsapp.net',
+    ]);
+    expect(groupData.alias).toMatchObject({
+      alias: 'alias_savings_group',
+      type: 'group',
+      jid: '120363999000111222@g.us',
+      allowlisted: true,
+    });
+
+    // Duplicate alias rejected before calling transport
+    const dupGroup = await execCli(socketPath, [
+      'group',
+      'create',
+      '--account',
+      'acct_bot',
+      '--subject',
+      'Duplicate Savings',
+      '--alias',
+      'alias_savings_group',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(dupGroup.result.exitCode).toBe(1);
+    expect((dupGroup.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // 4. chats list (sanitized displayName, chat type, JID, registeredAliasId, excluding self-chat)
+    broker.store.knownChats.upsertBatch(
+      'acct_bot',
+      [
+        {
+          jid: '15550101001@s.whatsapp.net',
+          chatType: 'dm',
+          displayName: 'Telecom\u202E Bot\u200B',
+          lastActivityAt: '2026-12-08T10:00:00Z',
+        },
+        {
+          jid: '15550001001@s.whatsapp.net',
+          chatType: 'dm',
+          displayName: 'Self Chat Should Be Excluded',
+          lastActivityAt: '2026-12-08T10:05:00Z',
+        },
+      ],
+      { pnJid: '15550001001@s.whatsapp.net', lidJid: '1001001@lid' },
+    );
+
+    const chatsJson = await execCli(socketPath, [
+      'chats',
+      'list',
+      '--account',
+      'acct_bot',
+      '--json',
+    ]);
+    expect(chatsJson.result.exitCode).toBe(0);
+    const chatsData = chatsJson.json as {
+      accountId: string;
+      chats: { jid: string; type: string; displayName: string; registeredAliasId?: string | null }[];
+    };
+    expect(chatsData.accountId).toBe('acct_bot');
+    expect(chatsData.chats.map((c) => c.jid)).not.toContain('15550001001@s.whatsapp.net');
+    const dmChat = chatsData.chats.find((c) => c.jid === '15550101001@s.whatsapp.net');
+    const grpChat = chatsData.chats.find((c) => c.jid === '120363999000111222@g.us');
+    expect(dmChat).toMatchObject({
+      jid: '15550101001@s.whatsapp.net',
+      type: 'dm',
+      displayName: 'Telecom Bot',
+    });
+    expect(grpChat).toMatchObject({
+      jid: '120363999000111222@g.us',
+      type: 'group',
+      registeredAliasId: groupData.alias.id,
+    });
+
+    const chatsHuman = await execCli(socketPath, ['chats', 'list', '--account', 'acct_bot']);
+    expect(chatsHuman.result.exitCode).toBe(0);
+    expect(chatsHuman.stdout).toContain('[dm] Telecom Bot | 15550101001@s.whatsapp.net | alias=unregistered');
+    expect(chatsHuman.stdout).toContain(
+      `[group] Household Savings | 120363999000111222@g.us | alias=${groupData.alias.id}`,
+    );
+
+    // 5. Personal account mandate guardrails, overrides, and risk warnings
+    const pAlias1 = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'acct_personal',
+      '--alias',
+      'alias_telecom_bot',
+      '--type',
+      'dm',
+      '--name',
+      'Telecom Bot',
+      '--jid',
+      '15550101001@s.whatsapp.net',
+      '--allowlisted',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(pAlias1.result.exitCode).toBe(0);
+    const pAlias1Id = (pAlias1.json as { alias: { id: string } }).alias.id;
+
+    const pAlias2 = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'acct_personal',
+      '--alias',
+      'alias_utility_bot',
+      '--type',
+      'dm',
+      '--name',
+      'Utility Bot',
+      '--jid',
+      '15550101009@s.whatsapp.net',
+      '--allowlisted',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(pAlias2.result.exitCode).toBe(0);
+    const pAlias2Id = (pAlias2.json as { alias: { id: string } }).alias.id;
+
+    const pTok = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'personal-agent',
+      '--account',
+      'acct_personal',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(pTok.result.exitCode).toBe(0);
+    const pTokData = pTok.json as { token: string; record: { id: string } };
+
+    const expiresIso = new Date(Date.now() + 7 * 86_400_000).toISOString();
+
+    // Multi-alias mandate on personal account fails closed without --allow-multi-alias-personal
+    const multiDenied = await execCli(socketPath, [
+      'mandate',
+      'create',
+      '--account',
+      'acct_personal',
+      '--tokens',
+      pTokData.record.id,
+      '--aliases',
+      `${pAlias1Id},${pAlias2Id}`,
+      '--actions',
+      'send:text',
+      '--budget',
+      '10',
+      '--expires',
+      expiresIso,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(multiDenied.result.exitCode).toBe(1);
+    expect((multiDenied.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Explicit --allow-multi-alias-personal succeeds, applies default rate limit (5/3600s), and emits warnings
+    const multiAllowed = await execCli(socketPath, [
+      'mandate',
+      'create',
+      '--account',
+      'acct_personal',
+      '--tokens',
+      pTokData.record.id,
+      '--aliases',
+      `${pAlias1Id},${pAlias2Id}`,
+      '--actions',
+      'send:text',
+      '--budget',
+      '10',
+      '--expires',
+      expiresIso,
+      '--approval-mode',
+      'auto',
+      '--allow-multi-alias-personal',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(multiAllowed.result.exitCode).toBe(0);
+    const multiJson = multiAllowed.json as {
+      mandate: { id: string; rateLimit: { count: number; periodSeconds: number } | null };
+      warnings: string[];
+    };
+    expect(multiJson.mandate.rateLimit).toEqual({ count: 5, periodSeconds: 3600 });
+    expect(multiJson.warnings.length).toBeGreaterThan(0);
+    expect(multiAllowed.stderr).toContain('Warning:');
+
+    // Renew with --clear-rate-limit fails without --allow-unthrottled-personal
+    const clearDenied = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      multiJson.mandate.id,
+      '--expires',
+      new Date(Date.now() + 14 * 86_400_000).toISOString(),
+      '--clear-rate-limit',
+      '--allow-multi-alias-personal',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(clearDenied.result.exitCode).toBe(1);
+    expect((clearDenied.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Renew with --clear-rate-limit + --allow-unthrottled-personal succeeds and prints warnings in human mode too
+    const clearAllowedHuman = await execCli(socketPath, [
+      'mandate',
+      'renew',
+      '--id',
+      multiJson.mandate.id,
+      '--expires',
+      new Date(Date.now() + 14 * 86_400_000).toISOString(),
+      '--clear-rate-limit',
+      '--allow-multi-alias-personal',
+      '--allow-unthrottled-personal',
+      '--stepup-passphrase',
+      PASSPHRASE,
+    ]);
+    expect(clearAllowedHuman.result.exitCode).toBe(0);
+    expect(clearAllowedHuman.stderr).toContain('Warning:');
+    expect(clearAllowedHuman.stdout).toContain('Warnings:');
+
+    // 6. Optional loopback Owner HTTP Bridge transport
+    // 6a. Non-loopback --bridge-url fails closed with ERR_VALIDATION before any network call
+    for (const badUrl of [
+      'http://192.168.1.50:8790',
+      'http://0.0.0.0:8790',
+      'http://attacker.example:8790',
+      'https://127.0.0.1:8790',
+      'http://user:pass@127.0.0.1:8790',
+    ]) {
+      const out: string[] = [];
+      const res = await runOwnerCli(
+        ['--bridge-url', badUrl, '--bridge-secret', 'obs_dummy_secret', 'account', 'list', '--json'],
+        { stdout: (t) => out.push(t), stderr: () => undefined, env: {} },
+      );
+      expect(res.exitCode, badUrl).toBe(1);
+      expect((JSON.parse(out.join('')) as { error: { code: string } }).error.code, badUrl).toBe(
+        'ERR_VALIDATION',
+      );
+    }
+
+    // 6b. Missing session secret fails closed with ERR_VALIDATION
+    {
+      const out: string[] = [];
+      const res = await runOwnerCli(['--bridge-url', bridgeAddr.baseUrl, 'account', 'list', '--json'], {
+        stdout: (t) => out.push(t),
+        stderr: () => undefined,
+        env: {},
+      });
+      expect(res.exitCode).toBe(1);
+      expect((JSON.parse(out.join('')) as { error: { code: string } }).error.code).toBe(
+        'ERR_VALIDATION',
+      );
+    }
+
+    // 6c. Pair with bridge using short-lived pairing secret -> receive sessionSecret
+    const pairingClient = new OwnerSocketClient({ bridgeUrl: bridgeAddr.baseUrl });
+    const paired = await pairingClient.pairWithBridge(pairingSecret);
+    expect(paired.sessionSecret.startsWith('obs_')).toBe(true);
+    expect(paired.ttlSeconds).toBeGreaterThan(0);
+
+    // 6d. Agent Plane token presented as --bridge-secret fails with ERR_UNAUTHORIZED
+    {
+      const out: string[] = [];
+      const res = await runOwnerCli(
+        ['--bridge-url', bridgeAddr.baseUrl, '--bridge-secret', pTokData.token, 'account', 'list', '--json'],
+        { stdout: (t) => out.push(t), stderr: () => undefined, env: {} },
+      );
+      expect(res.exitCode).toBe(1);
+      expect((JSON.parse(out.join('')) as { error: { code: string } }).error.code).toBe(
+        'ERR_UNAUTHORIZED',
+      );
+    }
+
+    // 6e. Valid session secret via --bridge-secret, --bridge-secret-file, and env vars works for reads & step-up writes
+    {
+      const out: string[] = [];
+      const res = await runOwnerCli(
+        [
+          '--bridge-url',
+          bridgeAddr.baseUrl,
+          '--bridge-secret',
+          paired.sessionSecret,
+          'chats',
+          'list',
+          '--account',
+          'acct_bot',
+          '--json',
+        ],
+        { stdout: (t) => out.push(t), stderr: () => undefined, env: {} },
+      );
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(out.join('')) as { accountId: string; chats: unknown[] };
+      expect(parsed.accountId).toBe('acct_bot');
+      expect(parsed.chats.length).toBeGreaterThanOrEqual(2);
+    }
+
+    writeFileSync(sessionSecretFile, `${paired.sessionSecret}\n`, { mode: 0o600 });
+    {
+      const out: string[] = [];
+      const res = await runOwnerCli(
+        [
+          '--bridge-url',
+          bridgeAddr.baseUrl,
+          '--bridge-secret-file',
+          sessionSecretFile,
+          'account',
+          'update',
+          '--account',
+          'acct_bot',
+          '--display-name',
+          'Bot Via Bridge',
+          '--stepup-passphrase',
+          PASSPHRASE,
+          '--json',
+        ],
+        { stdout: (t) => out.push(t), stderr: () => undefined, env: {} },
+      );
+      expect(res.exitCode).toBe(0);
+      expect(
+        (JSON.parse(out.join('')) as { account: { displayName: string } }).account.displayName,
+      ).toBe('Bot Via Bridge');
+    }
+
+    {
+      const out: string[] = [];
+      const res = await runOwnerCli(['account', 'list', '--json'], {
+        stdout: (t) => out.push(t),
+        stderr: () => undefined,
+        env: {
+          WA_OWNER_BRIDGE_URL: bridgeAddr.baseUrl,
+          WA_OWNER_BRIDGE_SESSION_SECRET_FILE: sessionSecretFile,
+        },
+      });
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(out.join('')) as { accounts: { id: string }[] };
+      expect(parsed.accounts.map((a) => a.id)).toContain('acct_bot');
+    }
+
+    // 6f. QR NDJSON streaming (account link) works over loopback Owner HTTP Bridge
+    {
+      const out: string[] = [];
+      const renderedBridgeQrs: string[] = [];
+      const res = await runOwnerCli(
+        [
+          '--bridge-url',
+          bridgeAddr.baseUrl,
+          '--bridge-secret',
+          paired.sessionSecret,
+          'account',
+          'link',
+          '--account',
+          'acct_bot',
+          '--max-events',
+          '1',
+          '--timeout-ms',
+          '3000',
+          '--stepup-passphrase',
+          PASSPHRASE,
+        ],
+        {
+          stdout: (t) => out.push(t),
+          stderr: () => undefined,
+          env: {},
+          renderQr: (qr) => {
+            renderedBridgeQrs.push(qr);
+            return `[BRIDGE-QR:${qr}]`;
+          },
+        },
+      );
+      expect(res.exitCode).toBe(0);
+      expect(renderedBridgeQrs).toEqual(['2@CLI-E2E-QR-TOKEN']);
+      expect(out.join('')).toContain('[BRIDGE-QR:2@CLI-E2E-QR-TOKEN]');
+    }
   });
 });

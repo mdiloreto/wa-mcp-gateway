@@ -3,20 +3,34 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   ALLOWED_MEDIA_MIME_TYPES,
+  DEFAULT_DOCTOR_PROFILE,
+  DoctorProfileSchema,
   GatewayError,
+  MAX_GROUP_PARTICIPANTS_COUNT,
+  MAX_GROUP_SUBJECT_LENGTH,
   MAX_MANDATE_RATE_COUNT,
   MAX_MANDATE_RATE_PERIOD_SECONDS,
   MAX_OWNER_MEDIA_BYTES,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
   MandateRateLimitSchema,
+  PN_JID_DOMAIN,
   isGatewayError,
+  normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
+  sanitizeUntrustedText,
+  type AccountRole,
   type Mandate,
   type MandateRateLimit,
+  type OwnerChatsListResponse,
+  type OwnerMandateMutationResponse,
 } from '@wa-mcp-gateway/core-contracts';
 import qrcodeTerminal from 'qrcode-terminal';
-import { DEFAULT_OWNER_SOCKET_PATH, OwnerSocketClient } from './client.js';
+import {
+  DEFAULT_OWNER_SOCKET_PATH,
+  OwnerSocketClient,
+  validateLoopbackBridgeUrl,
+} from './client.js';
 import {
   loadOwnerConfigFile,
   runHostDoctor,
@@ -43,7 +57,15 @@ interface ParsedArgs {
   readonly booleans: Set<string>;
 }
 
-const GLOBAL_FLAGS = new Set(['socket', 'config', 'json', 'help']);
+const GLOBAL_FLAGS = new Set([
+  'socket',
+  'bridge-url',
+  'bridge-secret',
+  'bridge-secret-file',
+  'config',
+  'json',
+  'help',
+]);
 
 const STEPUP_FLAGS = [
   'stepup-code',
@@ -60,12 +82,17 @@ const BOOLEAN_FLAGS = new Set([
   'revoke-previous',
   'active-only',
   'clear-rate-limit',
+  'allow-multi-alias-personal',
+  'allow-unthrottled-personal',
 ]);
 
 const OPTIONAL_VALUE_BOOL_FLAGS = new Set(['allowlisted']);
 
 const VALUE_FLAGS = new Set([
   'socket',
+  'bridge-url',
+  'bridge-secret',
+  'bridge-secret-file',
   'config',
   'stepup-code',
   'stepup-passphrase',
@@ -83,17 +110,22 @@ const VALUE_FLAGS = new Set([
   'account',
   'id',
   'name',
+  'display-name',
+  'role',
   'slot',
   'pn-jid',
   'lid-jid',
   'pairing-code',
   'max-events',
   'timeout-ms',
+  'subject',
+  'participants',
   'alias',
   'alias-id',
   'jid',
   'alt-jid',
   'profiles',
+  'profile',
   'approval-default',
   'tokens',
   'aliases',
@@ -122,14 +154,25 @@ const VALUE_FLAGS = new Set([
 
 const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   help: new Set<string>(),
-  doctor: new Set(['agent-user']),
+  doctor: new Set(['agent-user', 'profile']),
   init: new Set(['secret', 'secret-file', 'type', 'label', 'passphrase']),
   'stepup challenge': new Set(['op', 'params-json', 'mode', 'account', 'factor-id']),
   'stepup enroll': new Set([...STEPUP_FLAGS, 'type', 'label', 'keep-existing', 'passphrase']),
-  'account add': new Set(['id', 'name', 'slot', 'pn-jid', 'lid-jid']),
+  'account add': new Set(['id', 'name', 'role', 'slot', 'pn-jid', 'lid-jid']),
+  'account update': new Set([...STEPUP_FLAGS, 'account', 'display-name', 'role']),
   'account list': new Set<string>(),
   'account link': new Set([...STEPUP_FLAGS, 'account', 'pairing-code', 'max-events', 'timeout-ms']),
   'account unlink': new Set([...STEPUP_FLAGS, 'account']),
+  'group create': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'subject',
+    'participants',
+    'alias',
+    'display-name',
+    'allowlisted',
+  ]),
+  'chats list': new Set(['account']),
   'alias add': new Set([
     ...STEPUP_FLAGS,
     'account',
@@ -165,6 +208,8 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'approval-mode',
     'rate-count',
     'rate-period-seconds',
+    'allow-multi-alias-personal',
+    'allow-unthrottled-personal',
   ]),
   'mandate renew': new Set([
     ...STEPUP_FLAGS,
@@ -179,6 +224,8 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'rate-period-seconds',
     'clear-rate-limit',
     'revoke-previous',
+    'allow-multi-alias-personal',
+    'allow-unthrottled-personal',
   ]),
   'mandate revoke': new Set(['id']),
   'mandate list': new Set(['account', 'active-only', 'expiring-within-days']),
@@ -581,14 +628,187 @@ async function resolveStepUpCredential(
   return { kind: 'credential', stepUp: undefined };
 }
 
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripAsciiControls(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += input[i] ?? '';
+    }
+  }
+  return out;
+}
+
+function sanitizeChatDisplayName(displayName: string, fallbackJid: string): string {
+  const sanitized = stripAsciiControls(sanitizeUntrustedText(displayName, 256).value).trim();
+  return sanitized.length > 0 ? sanitized : fallbackJid;
+}
+
+function normalizeGroupParticipantsClient(rawParticipants: readonly string[]): string[] {
+  if (rawParticipants.length > MAX_GROUP_PARTICIPANTS_COUNT) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Group participants count exceeds maximum of ${MAX_GROUP_PARTICIPANTS_COUNT}`,
+      { field: 'participants', max: MAX_GROUP_PARTICIPANTS_COUNT },
+    );
+  }
+  const seen = new Set<string>();
+  const normalizedList: string[] = [];
+  for (const rawEntry of rawParticipants) {
+    const trimmed = rawEntry.trim();
+    if (trimmed.length === 0 || hasAsciiControlChar(trimmed) || /\s/.test(trimmed)) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid group participant identifier', {
+        field: 'participants',
+      });
+    }
+    const jid = trimmed.includes('@')
+      ? normalizeJid(trimmed)
+      : `${normalizeE164Digits(trimmed)}@${PN_JID_DOMAIN}`;
+    if (!seen.has(jid)) {
+      seen.add(jid);
+      normalizedList.push(jid);
+    }
+  }
+  return normalizedList;
+}
+
+function readBridgeSecretFile(filePath: string, sourceName: string): string {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8').trim();
+  } catch (err) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Failed to read Owner HTTP Bridge secret file from ${sourceName}: ${err instanceof Error ? err.message : 'read error'}`,
+      { field: 'bridgeSecretFile' },
+    );
+  }
+  if (raw.length === 0 || /\s/.test(raw)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Owner HTTP Bridge secret file from ${sourceName} is empty or contains whitespace`,
+      { field: 'bridgeSecretFile' },
+    );
+  }
+  return raw;
+}
+
+function resolveBridgeTransport(
+  parsed: ParsedArgs,
+  env: Readonly<Record<string, string | undefined>>,
+  config: { readonly bridgeUrl?: string; readonly bridgeSecretFile?: string },
+): { readonly bridgeUrl: string; readonly bridgeSecret: string } | undefined {
+  const bridgeUrlRaw = getFlag(parsed, 'bridge-url') ?? env.WA_OWNER_BRIDGE_URL ?? config.bridgeUrl;
+  const bridgeSecretFlag = getFlag(parsed, 'bridge-secret');
+  const bridgeSecretFileFlag = getFlag(parsed, 'bridge-secret-file');
+
+  if (bridgeSecretFlag !== undefined && bridgeSecretFileFlag !== undefined) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Cannot specify both --bridge-secret and --bridge-secret-file',
+      { fields: ['bridge-secret', 'bridge-secret-file'] },
+    );
+  }
+
+  if (bridgeUrlRaw === undefined || bridgeUrlRaw.trim().length === 0) {
+    if (bridgeSecretFlag !== undefined || bridgeSecretFileFlag !== undefined) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Flags --bridge-secret and --bridge-secret-file require --bridge-url or WA_OWNER_BRIDGE_URL',
+        { field: 'bridge-url' },
+      );
+    }
+    return undefined;
+  }
+
+  // Validate loopback-only URL BEFORE resolving/checking the secret so non-loopback URLs always fail closed.
+  const endpoint = validateLoopbackBridgeUrl(bridgeUrlRaw);
+
+  let bridgeSecret: string | undefined;
+  if (bridgeSecretFlag !== undefined) {
+    bridgeSecret = bridgeSecretFlag.trim();
+  } else if (bridgeSecretFileFlag !== undefined) {
+    bridgeSecret = readBridgeSecretFile(bridgeSecretFileFlag, '--bridge-secret-file');
+  } else if (
+    env.WA_OWNER_BRIDGE_SESSION_SECRET !== undefined &&
+    env.WA_OWNER_BRIDGE_SESSION_SECRET.trim().length > 0
+  ) {
+    bridgeSecret = env.WA_OWNER_BRIDGE_SESSION_SECRET.trim();
+  } else if (
+    env.WA_OWNER_BRIDGE_SESSION_SECRET_FILE !== undefined &&
+    env.WA_OWNER_BRIDGE_SESSION_SECRET_FILE.trim().length > 0
+  ) {
+    bridgeSecret = readBridgeSecretFile(
+      env.WA_OWNER_BRIDGE_SESSION_SECRET_FILE,
+      'WA_OWNER_BRIDGE_SESSION_SECRET_FILE',
+    );
+  } else if (config.bridgeSecretFile !== undefined) {
+    bridgeSecret = readBridgeSecretFile(config.bridgeSecretFile, 'config.bridgeSecretFile');
+  }
+
+  if (bridgeSecret === undefined || bridgeSecret.length === 0 || /\s/.test(bridgeSecret)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Owner HTTP Bridge requires a session secret via --bridge-secret, --bridge-secret-file, WA_OWNER_BRIDGE_SESSION_SECRET, or WA_OWNER_BRIDGE_SESSION_SECRET_FILE',
+      { field: 'bridge-secret' },
+    );
+  }
+
+  return { bridgeUrl: endpoint.baseUrl, bridgeSecret };
+}
+
 function formatHumanDoctorReport(report: DoctorReport): string {
   const lines = [
-    `wa-owner doctor: ${report.status.toUpperCase()}`,
-    `socket: ${report.socketPath}`,
+    `wa-owner doctor (${report.profile}): ${report.status.toUpperCase()}`,
+    report.bridgeUrl !== undefined && report.bridgeUrl !== null
+      ? `bridge: ${report.bridgeUrl}`
+      : `socket: ${report.socketPath}`,
     `ownerUid: ${String(report.ownerUid)}, agentUser: ${String(report.agentUser)} (uid=${String(report.agentUid)})`,
   ];
   for (const check of report.checks) {
     lines.push(`  [${check.status.toUpperCase()}] ${check.id}: ${check.message}`);
+  }
+  if (report.warnings.length > 0) {
+    lines.push('Warnings:');
+    for (const warning of report.warnings) {
+      lines.push(`  [WARN] ${warning.code}: ${warning.message}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function formatHumanChatsList(data: OwnerChatsListResponse): string {
+  if (data.chats.length === 0) {
+    return `No known chats found for account '${data.accountId}'.\n`;
+  }
+  const lines: string[] = [
+    `Known chats for account '${data.accountId}' (${String(data.chats.length)}):`,
+  ];
+  for (const chat of data.chats) {
+    const safeName = sanitizeChatDisplayName(chat.displayName, chat.jid);
+    const aliasText = chat.registeredAliasId ?? 'unregistered';
+    lines.push(`  [${chat.type}] ${safeName} | ${chat.jid} | alias=${aliasText}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function formatHumanMandateMutation(data: OwnerMandateMutationResponse): string {
+  const lines = [JSON.stringify(data, null, 2)];
+  if (data.warnings !== undefined && data.warnings.length > 0) {
+    lines.push('Warnings:');
+    for (const warning of data.warnings) {
+      lines.push(`  [WARN] ${warning}`);
+    }
   }
   return `${lines.join('\n')}\n`;
 }
@@ -668,19 +888,25 @@ export async function runOwnerCli(
       config.socketPath ??
       DEFAULT_OWNER_SOCKET_PATH;
 
-    const client = new OwnerSocketClient({ socketPath });
-
     const [group, action] = parsed.positionals;
 
     if (group === undefined || group === 'help' || parsed.booleans.has('help')) {
       assertAllowedFlags(parsed, 'help');
       const usage = [
-        'Usage: wa-owner [--socket <path>] [--json] <command> [subcommand] [options]',
+        'Usage: wa-owner [--socket <path> | --bridge-url <url> --bridge-secret <secret>] [--json] <command> [subcommand] [options]',
+        '',
+        'Global Transport Options:',
+        '  --socket <path>                        Owner Unix domain socket path (default: /run/wa-gateway/owner.sock)',
+        '  --bridge-url <url>                     Opt-in loopback Owner HTTP Bridge URL (http://127.0.0.1:<port> or http://localhost:<port>)',
+        '  --bridge-secret <secret>               Owner HTTP Bridge short-lived session secret (or WA_OWNER_BRIDGE_SESSION_SECRET)',
+        '  --bridge-secret-file <path>            File containing Owner HTTP Bridge session secret (or WA_OWNER_BRIDGE_SESSION_SECRET_FILE)',
         '',
         'Commands:',
         '  init                                   Bootstrap initial step-up factor (TOTP or passphrase)',
         '  stepup challenge|enroll                Request challenge or enroll/rotate step-up factor',
-        '  account add|list|link|unlink           Manage accounts and online transport slots',
+        '  account add|update|list|link|unlink    Manage accounts, roles (bot|personal), and online transport slots',
+        '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
+        '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
         '  alias add|update|remove|list           Manage WhatsApp recipient/group aliases',
         '  policy set|get                         Configure account/alias policy profiles',
         '  mandate create|renew|revoke|list       Manage token-bound outbound mandates',
@@ -689,15 +915,29 @@ export async function runOwnerCli(
         '  media stage                            Stage owner media (<= 64 MiB)',
         '  audit list|export                      Inspect or export immutable audit log',
         '  backup --out <filename>                Run WAL-consistent VACUUM INTO backup',
-        '  doctor                                 Verify host isolation and broker SQLite durability',
+        '  doctor [--profile hardened|desktop]    Verify host isolation, broker health, and SQLite durability',
         '',
         'Key Subcommand Options:',
+        '  account add|update:',
+        '    --role <bot|personal>                Account role (default: bot on add; step-up gated on update)',
+        '    --display-name <name>                (update) Updated account display name',
+        '  group create:',
+        '    --account <id>                       Linked account ID',
+        '    --subject <name>                     WhatsApp group subject',
+        '    --participants <e164-or-jid,...>     Optional initial participant E.164/PN JIDs (csv or repeatable)',
+        '    --alias <aliasId>                    Canonical alias name to register atomically',
+        '    --display-name <name>                Optional alias display name (defaults to subject)',
+        '    --allowlisted                        Optionally mark created group alias as allowlisted',
+        '  chats list:',
+        '    --account <id>                       Account ID whose known chats should be listed',
         '  alias add|update:',
         '    --alt-jid <jid>                      Secondary DM JID(s) (repeatable or comma-separated; DM aliases only)',
         '  mandate create|renew:',
         '    --rate-count <n>                     Rolling rate limit max sends (1..10000; requires --rate-period-seconds)',
         '    --rate-period-seconds <s>            Rolling rate limit window in seconds (60..7776000; requires --rate-count)',
         '    --clear-rate-limit                   (renew only) Clear inherited rate limit (mutually exclusive with rate flags)',
+        '    --allow-multi-alias-personal         Explicit step-up-bound override allowing >1 alias on personal accounts',
+        '    --allow-unthrottled-personal         Explicit step-up-bound override allowing unthrottled mandates on personal accounts',
         '  mandate list:',
         '    --active-only                        Exclude revoked and expired mandates',
         '    --expiring-within-days <n>           Filter active mandates expiring within N days (positive integer)',
@@ -705,9 +945,20 @@ export async function runOwnerCli(
         '    --read-aliases <id1,id2>             Restrict read/media:download to specific alias IDs (repeatable/comma-separated)',
         '    --identity-aliases <id1,id2>         Restrict group participantAliasId projection to specific alias IDs',
         '    --replaces <tokenId>                 Rotate an existing token while preserving idempotency lineage',
+        '  doctor:',
+        '    --profile <hardened|desktop>         Diagnostics profile (default: hardened)',
       ].join('\n');
       return emitSuccess({ usage }, `${usage}\n`);
     }
+
+    const bridgeTransport = resolveBridgeTransport(parsed, env, config);
+    const client =
+      bridgeTransport !== undefined
+        ? new OwnerSocketClient({
+            bridgeUrl: bridgeTransport.bridgeUrl,
+            bridgeSecret: bridgeTransport.bridgeSecret,
+          })
+        : new OwnerSocketClient({ socketPath });
 
     // ------------------------------------------------------------------------
     // doctor (host-side security checks)
@@ -715,8 +966,24 @@ export async function runOwnerCli(
     if (group === 'doctor') {
       assertAllowedFlags(parsed, 'doctor');
       const agentUserFlag = getFlag(parsed, 'agent-user');
+      const rawProfile = getFlag(parsed, 'profile') ?? DEFAULT_DOCTOR_PROFILE;
+      const parsedProfile = DoctorProfileSchema.safeParse(rawProfile);
+      if (!parsedProfile.success) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Invalid --profile value '${rawProfile}': expected 'hardened' or 'desktop'`,
+          { field: 'profile' },
+        );
+      }
       const report = await runHostDoctor({
+        profile: parsedProfile.data,
         socketPath,
+        ...(bridgeTransport !== undefined
+          ? {
+              bridgeUrl: bridgeTransport.bridgeUrl,
+              bridgeSecret: bridgeTransport.bridgeSecret,
+            }
+          : {}),
         ...(agentUserFlag !== undefined ? { agentUser: agentUserFlag } : {}),
         ...(configPath !== undefined ? { configPath } : {}),
         env,
@@ -829,23 +1096,83 @@ export async function runOwnerCli(
     }
 
     // ------------------------------------------------------------------------
-    // account add | list | link | unlink
+    // account add | update | list | link | unlink
     // ------------------------------------------------------------------------
     if (group === 'account') {
       if (action === 'add') {
         assertAllowedFlags(parsed, 'account add');
         const id = requireFlag(parsed, 'id');
         const displayName = getFlag(parsed, 'name');
+        const roleRaw = getFlag(parsed, 'role');
+        const role =
+          roleRaw !== undefined ? normalizeAccountRole(roleRaw.trim() as AccountRole) : undefined;
         const slotId = getFlag(parsed, 'slot');
         const pnJid = getFlag(parsed, 'pn-jid');
         const lidJid = getFlag(parsed, 'lid-jid');
         const data = await client.post('/owner/accounts', {
           id,
           ...(displayName !== undefined ? { displayName } : {}),
+          ...(role !== undefined ? { role } : {}),
           ...(slotId !== undefined ? { slotId } : {}),
           ...(pnJid !== undefined ? { pnJid } : {}),
           ...(lidJid !== undefined ? { lidJid } : {}),
         });
+        return emitSuccess(data);
+      }
+
+      if (action === 'update') {
+        assertAllowedFlags(parsed, 'account update');
+        const accountId = requireFlag(parsed, 'account');
+        const displayNameRaw = getFlag(parsed, 'display-name');
+        const displayName = displayNameRaw !== undefined ? displayNameRaw.trim() : undefined;
+        if (displayNameRaw !== undefined && displayName === '') {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --display-name must not be empty', {
+            field: 'display-name',
+          });
+        }
+        const roleRaw = getFlag(parsed, 'role');
+        const role =
+          roleRaw !== undefined ? normalizeAccountRole(roleRaw.trim() as AccountRole) : undefined;
+        if (displayName === undefined && role === undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'account update requires at least one of --display-name or --role',
+          );
+        }
+
+        const canonicalParams: Record<string, unknown> = { accountId };
+        if (displayName !== undefined) {
+          canonicalParams.displayName = displayName;
+        }
+        if (role !== undefined) {
+          canonicalParams.role = role;
+        }
+
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'account:update',
+          canonicalParams,
+        );
+        if (stepUpRes.kind === 'oob_sent') {
+          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        }
+
+        const body: Record<string, unknown> = {};
+        if (displayName !== undefined) {
+          body.displayName = displayName;
+        }
+        if (role !== undefined) {
+          body.role = role;
+        }
+        if (stepUpRes.stepUp !== undefined) {
+          body.stepUp = stepUpRes.stepUp;
+        }
+
+        const data = await client.patch(
+          `/owner/accounts/${encodeURIComponent(accountId)}`,
+          body,
+        );
         return emitSuccess(data);
       }
 
@@ -938,6 +1265,104 @@ export async function runOwnerCli(
       }
 
       throw new GatewayError('ERR_VALIDATION', `Unknown account subcommand '${String(action)}'`);
+    }
+
+    // ------------------------------------------------------------------------
+    // group create (step-up gated + atomic alias registration)
+    // ------------------------------------------------------------------------
+    if (group === 'group') {
+      if (action === 'create') {
+        assertAllowedFlags(parsed, 'group create');
+        const accountId = requireFlag(parsed, 'account');
+        const subject = requireFlag(parsed, 'subject');
+        if (subject.length > MAX_GROUP_SUBJECT_LENGTH || hasAsciiControlChar(subject)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Group --subject must be 1..${MAX_GROUP_SUBJECT_LENGTH} characters without control characters`,
+            { field: 'subject' },
+          );
+        }
+        const alias = requireFlag(parsed, 'alias');
+        if (alias.length > 128 || hasAsciiControlChar(alias)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Group --alias must be 1..128 characters without control characters',
+            { field: 'alias' },
+          );
+        }
+        const displayNameRaw = getFlag(parsed, 'display-name');
+        const displayName = displayNameRaw !== undefined ? displayNameRaw.trim() : subject;
+        if (
+          displayName.length === 0 ||
+          displayName.length > 128 ||
+          hasAsciiControlChar(displayName)
+        ) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Group --display-name must be 1..128 characters without control characters',
+            { field: 'display-name' },
+          );
+        }
+        const allowlisted = parseOptionalBoolFlag(parsed, 'allowlisted') ?? false;
+        const rawParticipants = parseOptionalNonEmptyFlagList(parsed, 'participants');
+        const participants =
+          rawParticipants !== undefined ? normalizeGroupParticipantsClient(rawParticipants) : [];
+
+        const canonicalParams = {
+          accountId,
+          subject,
+          participants,
+          alias,
+          displayName,
+          allowlisted,
+        };
+
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'group:create',
+          canonicalParams,
+        );
+        if (stepUpRes.kind === 'oob_sent') {
+          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        }
+
+        const data = await client.post('/owner/groups', {
+          accountId,
+          subject,
+          ...(participants.length > 0 ? { participants } : {}),
+          alias,
+          displayName,
+          allowlisted,
+          ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
+        });
+        return emitSuccess(data);
+      }
+
+      throw new GatewayError('ERR_VALIDATION', `Unknown group subcommand '${String(action)}'`);
+    }
+
+    // ------------------------------------------------------------------------
+    // chats list (owner-only synced known chat/group discovery)
+    // ------------------------------------------------------------------------
+    if (group === 'chats') {
+      if (action === 'list') {
+        assertAllowedFlags(parsed, 'chats list');
+        const accountId = requireFlag(parsed, 'account');
+        const raw = await client.get<OwnerChatsListResponse>(
+          `/owner/accounts/${encodeURIComponent(accountId)}/chats`,
+        );
+        const sanitized: OwnerChatsListResponse = {
+          accountId: raw.accountId,
+          chats: raw.chats.map((chat) => ({
+            ...chat,
+            displayName: sanitizeChatDisplayName(chat.displayName, chat.jid),
+          })),
+        };
+        return emitSuccess(sanitized, formatHumanChatsList(sanitized));
+      }
+
+      throw new GatewayError('ERR_VALIDATION', `Unknown chats subcommand '${String(action)}'`);
     }
 
     // ------------------------------------------------------------------------
@@ -1141,6 +1566,12 @@ export async function runOwnerCli(
         const expiresAt = requireFlag(parsed, 'expires');
         const approvalMode = getFlag(parsed, 'approval-mode') ?? 'required';
         const { rateLimit } = parseMandateRateLimitFlags(parsed, false);
+        const allowMultiAliasPersonal = parsed.booleans.has('allow-multi-alias-personal')
+          ? true
+          : undefined;
+        const allowUnthrottledPersonal = parsed.booleans.has('allow-unthrottled-personal')
+          ? true
+          : undefined;
 
         if (budgetTotal === undefined) {
           throw new GatewayError('ERR_VALIDATION', 'Missing required flag --budget');
@@ -1158,6 +1589,12 @@ export async function runOwnerCli(
         if (rateLimit !== undefined) {
           canonicalParams.rateLimit = rateLimit;
         }
+        if (allowMultiAliasPersonal !== undefined) {
+          canonicalParams.allowMultiAliasPersonal = allowMultiAliasPersonal;
+        }
+        if (allowUnthrottledPersonal !== undefined) {
+          canonicalParams.allowUnthrottledPersonal = allowUnthrottledPersonal;
+        }
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
@@ -1168,11 +1605,16 @@ export async function runOwnerCli(
           return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
         }
 
-        const data = await client.post('/owner/mandates', {
+        const data = await client.post<OwnerMandateMutationResponse>('/owner/mandates', {
           ...canonicalParams,
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
-        return emitSuccess(data);
+        if (data.warnings !== undefined && data.warnings.length > 0) {
+          for (const warning of data.warnings) {
+            stderr(`Warning: ${warning}\n`);
+          }
+        }
+        return emitSuccess(data, formatHumanMandateMutation(data));
       }
 
       if (action === 'renew') {
@@ -1186,6 +1628,12 @@ export async function runOwnerCli(
         const approvalMode = getFlag(parsed, 'approval-mode');
         const { rateLimit, clearRateLimit } = parseMandateRateLimitFlags(parsed, true);
         const revokePrevious = parsed.booleans.has('revoke-previous') ? true : undefined;
+        const allowMultiAliasPersonal = parsed.booleans.has('allow-multi-alias-personal')
+          ? true
+          : undefined;
+        const allowUnthrottledPersonal = parsed.booleans.has('allow-unthrottled-personal')
+          ? true
+          : undefined;
 
         const canonicalParams: Record<string, unknown> = { previousMandateId, expiresAt };
         if (tokenIds.length > 0) {
@@ -1211,6 +1659,12 @@ export async function runOwnerCli(
         }
         if (revokePrevious !== undefined) {
           canonicalParams.revokePrevious = revokePrevious;
+        }
+        if (allowMultiAliasPersonal !== undefined) {
+          canonicalParams.allowMultiAliasPersonal = allowMultiAliasPersonal;
+        }
+        if (allowUnthrottledPersonal !== undefined) {
+          canonicalParams.allowUnthrottledPersonal = allowUnthrottledPersonal;
         }
 
         const stepUpRes = await resolveStepUpCredential(
@@ -1248,15 +1702,26 @@ export async function runOwnerCli(
         if (revokePrevious !== undefined) {
           body.revokePrevious = revokePrevious;
         }
+        if (allowMultiAliasPersonal !== undefined) {
+          body.allowMultiAliasPersonal = allowMultiAliasPersonal;
+        }
+        if (allowUnthrottledPersonal !== undefined) {
+          body.allowUnthrottledPersonal = allowUnthrottledPersonal;
+        }
         if (stepUpRes.stepUp !== undefined) {
           body.stepUp = stepUpRes.stepUp;
         }
 
-        const data = await client.post(
+        const data = await client.post<OwnerMandateMutationResponse>(
           `/owner/mandates/${encodeURIComponent(previousMandateId)}/renew`,
           body,
         );
-        return emitSuccess(data);
+        if (data.warnings !== undefined && data.warnings.length > 0) {
+          for (const warning of data.warnings) {
+            stderr(`Warning: ${warning}\n`);
+          }
+        }
+        return emitSuccess(data, formatHumanMandateMutation(data));
       }
 
       if (action === 'revoke') {

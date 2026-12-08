@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { BrokerDaemon } from '@wa-mcp-gateway/broker';
+import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  OwnerSocketClient,
   canUserConnectUnixSocket,
   parseCsrutilSipStatus,
   runHostDoctor,
@@ -407,5 +409,270 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
     );
     expect(linuxNull.exitCode).toBe(1);
     expect(linuxNull.report.checks.find((c) => c.id === 'yama_ptrace_scope')?.status).toBe('fail');
+  });
+
+  describe('profile-aware doctor (--profile hardened|desktop)', () => {
+    it('defaults to hardened profile with empty warnings and rejects unknown --profile with ERR_VALIDATION', async () => {
+      const def = await runDoctorCli(createHealthyProbes());
+      expect(def.exitCode).toBe(0);
+      expect(def.report.profile).toBe('hardened');
+      expect(def.report.warnings).toEqual([]);
+
+      const out: string[] = [];
+      const badCli = await runOwnerCli(['doctor', '--profile', 'insecure', '--json'], {
+        stdout: (t) => out.push(t),
+        stderr: () => undefined,
+        env: {},
+        doctorProbes: createHealthyProbes(),
+      });
+      expect(badCli.exitCode).toBe(1);
+      expect((JSON.parse(out.join('')) as { error: { code: string } }).error.code).toBe(
+        'ERR_VALIDATION',
+      );
+
+      await expect(
+        runHostDoctor({ profile: 'bogus', probes: createHealthyProbes() }),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof GatewayError && err.code === 'ERR_VALIDATION',
+      );
+    });
+
+    it('passes healthy desktop profile with exit 0 and explicit shared-user and ptrace tradeoff warnings', async () => {
+      // Simulate a typical Docker Desktop workstation: shared desktop OS user (no distinct agentUser),
+      // no host Unix socket, and ptrace_scope=0 — all core gateway invariants remain healthy.
+      const desktopProbes = createHealthyProbes({
+        getOwnerUid: () => 501,
+        resolveUserUid: () => 501,
+        statSocket: () => ({ exists: false, isSocket: false, mode: 0, uid: -1 }),
+        canAgentConnectOwnerSocket: () => true,
+        readPtraceScope: () => 0,
+        canAgentAccessDockerOrSbx: () => ({ hasDocker: true, hasSbx: false }),
+      });
+
+      const outJson: string[] = [];
+      const jsonRes = await runOwnerCli(['doctor', '--profile', 'desktop', '--json'], {
+        stdout: (t) => outJson.push(t),
+        stderr: () => undefined,
+        env: {},
+        doctorProbes: desktopProbes,
+      });
+      expect(jsonRes.exitCode).toBe(0);
+      const report = JSON.parse(outJson.join('')) as DoctorReport;
+      expect(report.status).toBe('ok');
+      expect(report.profile).toBe('desktop');
+      expect(report.checks.every((c) => c.status === 'pass')).toBe(true);
+      expect(report.checks.map((c) => c.id)).toEqual(
+        expect.arrayContaining(['broker_sqlite_durability', 'broker_slots_health', 'egress_isolation']),
+      );
+      expect(report.warnings.map((w) => w.code)).toEqual(
+        expect.arrayContaining(['shared_desktop_os_user', 'ptrace_scope_unverified_on_desktop']),
+      );
+
+      // Human-readable output prints profile and structured [WARN] tradeoff entries
+      const outHuman: string[] = [];
+      const humanRes = await runOwnerCli(['doctor', '--profile', 'desktop'], {
+        stdout: (t) => outHuman.push(t),
+        stderr: () => undefined,
+        env: {},
+        doctorProbes: desktopProbes,
+      });
+      expect(humanRes.exitCode).toBe(0);
+      const humanText = outHuman.join('');
+      expect(humanText).toContain('wa-owner doctor (desktop): OK');
+      expect(humanText).toContain('[WARN] shared_desktop_os_user:');
+      expect(humanText).toContain('[WARN] ptrace_scope_unverified_on_desktop:');
+    });
+
+    it('fails hard in desktop profile when broker is unreachable, SQLite WAL/mount/sync is broken, slot is offline, or egress isolation fails', async () => {
+      const baseSlot = {
+        slotId: 'slot-1',
+        host: 'transport-slot-1',
+        port: 9101,
+        online: true,
+        accountId: 'acct-1',
+      };
+      const baseHealth: BrokerHealthSnapshot = {
+        status: 'ok',
+        stepUpEnrolled: true,
+        sqlite: {
+          dbPath: '/var/lib/wa-gateway/broker.db',
+          fstype: 'overlay',
+          mountPoint: '/var/lib/wa-gateway',
+          mountSafe: true,
+          journalMode: 'wal',
+          synchronous: 2,
+          foreignKeys: 1,
+        },
+        slots: [baseSlot],
+      };
+
+      // 1. Unreachable broker
+      const unreachable = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () => Promise.reject(new Error('ECONNREFUSED')),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(unreachable.exitCode).toBe(1);
+      expect(unreachable.report.status).toBe('fail');
+      expect(unreachable.report.checks.find((c) => c.id === 'broker_sqlite_durability')?.status).toBe(
+        'fail',
+      );
+
+      // 2. WAL-unsafe virtiofs / grpcfuse / mountSafe=false / journalMode!=wal / synchronous!=2
+      const badSqliteCases: readonly BrokerHealthSnapshot['sqlite'][] = [
+        { ...baseHealth.sqlite, fstype: 'virtiofs' },
+        { ...baseHealth.sqlite, fstype: 'grpcfuse' },
+        { ...baseHealth.sqlite, mountSafe: false },
+        { ...baseHealth.sqlite, journalMode: 'delete' },
+        { ...baseHealth.sqlite, synchronous: 1 },
+        { ...baseHealth.sqlite, foreignKeys: 0 },
+      ];
+      for (const sqlite of badSqliteCases) {
+        const res = await runDoctorCli(
+          createHealthyProbes({
+            queryBrokerHealth: () => Promise.resolve({ ...baseHealth, sqlite }),
+          }),
+          ['--profile', 'desktop'],
+        );
+        expect(res.exitCode).toBe(1);
+        expect(res.report.checks.find((c) => c.id === 'broker_sqlite_durability')?.status).toBe(
+          'fail',
+        );
+      }
+
+      // 3. Offline transport slot
+      const offlineSlot = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...baseHealth,
+              slots: [{ ...baseSlot, online: false }],
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(offlineSlot.exitCode).toBe(1);
+      expect(offlineSlot.report.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe(
+        'fail',
+      );
+
+      // 4. Broken egress isolation (via probe, health payload, and public slot host)
+      const badEgressProbe = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () => Promise.resolve(baseHealth),
+          checkEgressIsolation: () => ({
+            isolated: false,
+            message: 'Container has direct WAN access bypassing egress-proxy',
+          }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(badEgressProbe.exitCode).toBe(1);
+      expect(badEgressProbe.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+        'fail',
+      );
+
+      const badEgressHealth = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...baseHealth,
+              egress: { isolated: false, detail: 'egress-proxy disabled' },
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(badEgressHealth.exitCode).toBe(1);
+      expect(badEgressHealth.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+        'fail',
+      );
+
+      const publicSlotHost = await runDoctorCli(
+        createHealthyProbes({
+          queryBrokerHealth: () =>
+            Promise.resolve({
+              ...baseHealth,
+              slots: [{ ...baseSlot, host: '0.0.0.0' }],
+            }),
+        }),
+        ['--profile', 'desktop'],
+      );
+      expect(publicSlotHost.exitCode).toBe(1);
+      expect(publicSlotHost.report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe(
+        'fail',
+      );
+    });
+
+    it('queries real BrokerDaemon health over loopback Owner HTTP Bridge in desktop profile', async () => {
+      const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-doc-desktop-'));
+      const socketPath = path.join(rootDir, 'owner.sock');
+      const pairingSecret = 'obp_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+
+      const broker = new BrokerDaemon({
+        dbPath: path.join(rootDir, 'broker.db'),
+        blobsDir: path.join(rootDir, 'blobs'),
+        backupsDir: path.join(rootDir, 'backups'),
+        ownerSocketPath: socketPath,
+        ownerHttpBridge: {
+          enabled: true,
+          host: '127.0.0.1',
+          port: 0,
+          pairingSecret,
+        },
+        agentHttpPort: 0,
+        slots: [],
+        mountGuard: { allowUnsafeMount: true },
+        dispatchPollIntervalMs: 0,
+        gcIntervalMs: 0,
+        runStartupRecovery: false,
+        logLevel: 'silent',
+      });
+      await broker.start();
+
+      const bridgeAddr = broker.ownerHttpBridge?.getAddress() ?? null;
+      if (bridgeAddr === null) {
+        throw new Error('Owner HTTP Bridge did not start');
+      }
+
+      cleanups.push(async () => {
+        await broker.stop();
+        rmSync(rootDir, { recursive: true, force: true });
+      });
+
+      const paired = await new OwnerSocketClient({ bridgeUrl: bridgeAddr.baseUrl }).pairWithBridge(
+        pairingSecret,
+      );
+
+      const out: string[] = [];
+      const res = await runOwnerCli(
+        [
+          '--bridge-url',
+          bridgeAddr.baseUrl,
+          '--bridge-secret',
+          paired.sessionSecret,
+          'doctor',
+          '--profile',
+          'desktop',
+          '--json',
+        ],
+        {
+          stdout: (t) => out.push(t),
+          stderr: () => undefined,
+          env: {},
+        },
+      );
+      expect(res.exitCode).toBe(0);
+      const report = JSON.parse(out.join('')) as DoctorReport;
+      expect(report.status).toBe('ok');
+      expect(report.profile).toBe('desktop');
+      expect(report.bridgeUrl).toBe(bridgeAddr.baseUrl);
+      expect(report.checks.find((c) => c.id === 'broker_sqlite_durability')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'broker_slots_health')?.status).toBe('pass');
+      expect(report.checks.find((c) => c.id === 'egress_isolation')?.status).toBe('pass');
+      expect(report.warnings.map((w) => w.code)).toEqual(
+        expect.arrayContaining(['shared_desktop_os_user', 'ptrace_scope_unverified_on_desktop']),
+      );
+    });
   });
 });

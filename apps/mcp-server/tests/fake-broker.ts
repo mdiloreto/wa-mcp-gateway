@@ -88,6 +88,12 @@ export interface FakeBrokerServer {
   waitBehavior: 'immediate' | 'timeout_fast' | 'hang_until_abort';
   simulatedDelayMsByToken: Map<string, number>;
   returnUnsanitizedMessageOnce: boolean;
+  returnUnsanitizedMenuOptionsOnce: boolean;
+  returnRawJidInMenuOnce: boolean;
+  menuReplyUnsupportedError: {
+    readonly message?: string;
+    readonly details?: Record<string, unknown>;
+  } | null;
   stop(): Promise<void>;
 }
 
@@ -146,6 +152,12 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
   let gatewayCapabilities: readonly string[] = [...GATEWAY_V1_1_CAPABILITIES];
   let waitBehavior: 'immediate' | 'timeout_fast' | 'hang_until_abort' = 'immediate';
   let returnUnsanitizedMessageOnce = false;
+  let returnUnsanitizedMenuOptionsOnce = false;
+  let returnRawJidInMenuOnce = false;
+  let menuReplyUnsupportedError: {
+    readonly message?: string;
+    readonly details?: Record<string, unknown>;
+  } | null = null;
   let outboxCounter = 0;
 
   const authorize = (
@@ -342,6 +354,76 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           return;
         }
 
+        let responseMessages: unknown[] = filtered;
+        if (returnRawJidInMenuOnce) {
+          returnRawJidInMenuOnce = false;
+          responseMessages = [
+            {
+              messageId: 'msg-rawjid-menu-1',
+              accountId,
+              aliasId: 'alias-a1',
+              direction: 'inbound',
+              origin: 'device',
+              timestamp: '2026-12-03T12:00:00Z',
+              cursor: 'cur-rawjid-1',
+              untrusted: true,
+              fields: sanitizeUntrustedInboundFields({ text: 'Choose an option' }),
+              menuOptions: {
+                untrusted: true,
+                menuKind: 'buttons',
+                options: [
+                  {
+                    id: 'opt_1',
+                    label: { untrusted: true, value: 'Support', truncated: false },
+                    rawJid: '15551234567@s.whatsapp.net',
+                  },
+                ],
+                truncated: false,
+              },
+            },
+          ];
+        } else if (returnUnsanitizedMenuOptionsOnce) {
+          returnUnsanitizedMenuOptionsOnce = false;
+          responseMessages = [
+            {
+              messageId: 'msg-dirty-menu-list-1',
+              accountId,
+              aliasId: 'alias-a1',
+              direction: 'inbound',
+              origin: 'device',
+              timestamp: '2026-12-03T12:00:00Z',
+              cursor: 'cur-dirty-menu-1',
+              untrusted: true,
+              fields: sanitizeUntrustedInboundFields({ text: 'Pick an option' }),
+              menuOptions: {
+                untrusted: true,
+                menuKind: 'native_flow',
+                options: [
+                  {
+                    id: 'opt_\u200B1\u202E',
+                    label: {
+                      untrusted: true,
+                      value: '\u202E\u{E0001}\u{E0048}\uFF23heck \uFB01le',
+                      truncated: false,
+                    },
+                    description: {
+                      untrusted: true,
+                      value: 'View\u2066 plan\uFEFF',
+                      truncated: false,
+                    },
+                  },
+                  {
+                    id: '\u200B\u202E   ',
+                    label: { untrusted: true, value: 'Drop me', truncated: false },
+                  },
+                ],
+                expiresAtHint: '2026-12-09T00:00:00Z\u200B',
+                truncated: false,
+              },
+            },
+          ];
+        }
+
         const listOverride = cursorExpiredOverride.list;
         const nextCursor =
           listOverride !== undefined
@@ -350,7 +432,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
               ? (filtered[filtered.length - 1]?.cursor ?? null)
               : null;
         const cursorExpired = listOverride?.cursorExpired ?? false;
-        writeJson(res, 200, { accountId, messages: filtered, nextCursor, cursorExpired });
+        writeJson(res, 200, { accountId, messages: responseMessages, nextCursor, cursorExpired });
         return;
       }
 
@@ -437,7 +519,42 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         }
 
         let list = filtered;
-        if (returnUnsanitizedMessageOnce) {
+        if (returnUnsanitizedMenuOptionsOnce) {
+          returnUnsanitizedMenuOptionsOnce = false;
+          list = [
+            {
+              messageId: 'msg-dirty-menu-wait-1',
+              accountId: body.accountId,
+              aliasId: 'alias-a1',
+              direction: 'inbound',
+              origin: 'device',
+              timestamp: '2026-12-03T12:00:00Z',
+              cursor: 'cur-dirty-menu-wait-1',
+              untrusted: true,
+              fields: sanitizeUntrustedInboundFields({ text: 'Choose' }),
+              menuOptions: {
+                untrusted: true,
+                menuKind: 'list',
+                options: [
+                  {
+                    id: 'row_\u200Bpay\u202E',
+                    label: {
+                      untrusted: true,
+                      value: 'Pay\u202E \uFB01nal\u{E0041}',
+                      truncated: false,
+                    },
+                    description: {
+                      untrusted: true,
+                      value: 'Instant\u200B transfer\uFEFF',
+                      truncated: false,
+                    },
+                  },
+                ],
+                truncated: false,
+              },
+            },
+          ];
+        } else if (returnUnsanitizedMessageOnce) {
           returnUnsanitizedMessageOnce = false;
           list = [
             {
@@ -534,6 +651,18 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           return;
         }
         stats.toolApiCalls.push({ method, path: pathname, body, tokenId: token.tokenId });
+        if (menuReplyUnsupportedError !== null) {
+          writeError(
+            res,
+            new GatewayError(
+              'ERR_UNSUPPORTED_OPERATION',
+              menuReplyUnsupportedError.message ??
+                'Native interactive menu reply is not supported for this menu kind; use wa_send_text instead',
+              menuReplyUnsupportedError.details,
+            ),
+          );
+          return;
+        }
         outboxCounter += 1;
         const messageId = sendMessageIdByTool.get('wa_menu_reply');
         writeJson(res, 200, {
@@ -774,6 +903,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
   accounts.set('acct-a', {
     id: 'acct-a',
     displayName: 'Account Alpha',
+    role: 'bot',
     status: 'connected',
     policyProfiles: ['mandate-scoped'],
     linkedAt: '2026-12-01T10:00:00Z',
@@ -781,6 +911,7 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
   accounts.set('acct-b', {
     id: 'acct-b',
     displayName: 'Account Beta',
+    role: 'personal',
     status: 'connected',
     policyProfiles: ['read-only'],
     linkedAt: '2026-12-02T10:00:00Z',
@@ -886,6 +1017,24 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
     },
     set returnUnsanitizedMessageOnce(value) {
       returnUnsanitizedMessageOnce = value;
+    },
+    get returnUnsanitizedMenuOptionsOnce() {
+      return returnUnsanitizedMenuOptionsOnce;
+    },
+    set returnUnsanitizedMenuOptionsOnce(value) {
+      returnUnsanitizedMenuOptionsOnce = value;
+    },
+    get returnRawJidInMenuOnce() {
+      return returnRawJidInMenuOnce;
+    },
+    set returnRawJidInMenuOnce(value) {
+      returnRawJidInMenuOnce = value;
+    },
+    get menuReplyUnsupportedError() {
+      return menuReplyUnsupportedError;
+    },
+    set menuReplyUnsupportedError(value) {
+      menuReplyUnsupportedError = value;
     },
     async stop(): Promise<void> {
       await new Promise<void>((resolve, reject) => {

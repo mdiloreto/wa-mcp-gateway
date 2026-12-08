@@ -132,6 +132,9 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
     fakeBroker.stats.abortedWaiters = 0;
     fakeBroker.waitBehavior = 'immediate';
     fakeBroker.returnUnsanitizedMessageOnce = false;
+    fakeBroker.returnUnsanitizedMenuOptionsOnce = false;
+    fakeBroker.returnRawJidInMenuOnce = false;
+    fakeBroker.menuReplyUnsupportedError = null;
     fakeBroker.simulatedDelayMsByToken.clear();
     fakeBroker.inboundMedia.clear();
     fakeBroker.outboxItems.clear();
@@ -1464,6 +1467,228 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
       await expect(
         plain403Client.listMessages('tok', { accountId: 'acct-a', aliasId: 'alias-a2' }),
       ).rejects.toSatisfy((err: unknown) => err instanceof GatewayError && err.code === 'ERR_FORBIDDEN');
+    });
+  });
+
+  describe('V1.2 public desktop readiness contracts', () => {
+    it('forwards account.role on wa_accounts_list for bot and personal accounts', async () => {
+      const [clientA, clientB] = await Promise.all([
+        connectMcpClient(mcpUrl, TOKEN_A),
+        connectMcpClient(mcpUrl, TOKEN_B),
+      ]);
+      try {
+        const resA = await clientA.callTool({ name: 'wa_accounts_list', arguments: {} });
+        expect(resA.isError).not.toBe(true);
+        expect(resA.structuredContent).toMatchObject({
+          accounts: [
+            {
+              id: 'acct-a',
+              role: 'bot',
+            },
+          ],
+        });
+
+        const resB = await clientB.callTool({ name: 'wa_accounts_list', arguments: {} });
+        expect(resB.isError).not.toBe(true);
+        expect(resB.structuredContent).toMatchObject({
+          accounts: [
+            {
+              id: 'acct-b',
+              role: 'personal',
+            },
+          ],
+        });
+      } finally {
+        await Promise.all([clientA.close(), clientB.close()]);
+      }
+    });
+
+    it('forwards and re-sanitizes menuOptions on wa_messages_list and wa_messages_wait, preserving untrusted: true and rejecting raw JIDs', async () => {
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        // 1. wa_messages_list re-sanitizes menuOptions and drops control-only option IDs
+        fakeBroker.returnUnsanitizedMenuOptionsOnce = true;
+        const listRes = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(listRes.isError).not.toBe(true);
+        const listData = listRes.structuredContent as {
+          messages: {
+            messageId: string;
+            untrusted: boolean;
+            menuOptions?: {
+              untrusted: boolean;
+              menuKind: string;
+              options: {
+                id: string;
+                label: { untrusted: boolean; value: string; truncated: boolean };
+                description?: { untrusted: boolean; value: string; truncated: boolean };
+              }[];
+              expiresAtHint?: string;
+              truncated: boolean;
+            };
+          }[];
+        };
+        expect(listData.messages[0]?.untrusted).toBe(true);
+        expect(listData.messages[0]?.menuOptions).toEqual({
+          untrusted: true,
+          menuKind: 'native_flow',
+          options: [
+            {
+              id: 'opt_1',
+              label: { untrusted: true, value: 'Check file', truncated: false },
+              description: { untrusted: true, value: 'View plan', truncated: false },
+            },
+          ],
+          expiresAtHint: '2026-12-09T00:00:00Z',
+          truncated: false,
+        });
+
+        // 2. wa_messages_wait re-sanitizes menuOptions cleanly
+        fakeBroker.returnUnsanitizedMenuOptionsOnce = true;
+        const waitRes = await client.callTool({
+          name: 'wa_messages_wait',
+          arguments: { accountId: 'acct-a', cursor: 'cur-0', timeoutSeconds: 5 },
+        });
+        expect(waitRes.isError).not.toBe(true);
+        const waitData = waitRes.structuredContent as {
+          messages: {
+            messageId: string;
+            untrusted: boolean;
+            menuOptions?: {
+              untrusted: boolean;
+              menuKind: string;
+              options: {
+                id: string;
+                label: { untrusted: boolean; value: string; truncated: boolean };
+                description?: { untrusted: boolean; value: string; truncated: boolean };
+              }[];
+              truncated: boolean;
+            };
+          }[];
+        };
+        expect(waitData.messages[0]?.menuOptions).toEqual({
+          untrusted: true,
+          menuKind: 'list',
+          options: [
+            {
+              id: 'row_pay',
+              label: { untrusted: true, value: 'Pay final', truncated: false },
+              description: { untrusted: true, value: 'Instant transfer', truncated: false },
+            },
+          ],
+          truncated: false,
+        });
+
+        // 3. When all menu option IDs are stripped to empty during re-sanitization, omit menuOptions cleanly
+        fakeBroker.messages.set('acct-a', [
+          {
+            messageId: 'msg-empty-menu-1',
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            direction: 'inbound',
+            origin: 'device',
+            timestamp: '2026-12-03T12:00:00Z',
+            cursor: 'cur-empty-menu-1',
+            untrusted: true,
+            fields: sanitizeUntrustedInboundFields({ text: 'Hidden menu' }),
+            menuOptions: {
+              untrusted: true,
+              menuKind: 'buttons',
+              options: [
+                {
+                  id: '\u200B\u202E',
+                  label: { untrusted: true, value: 'Invisible ID', truncated: false },
+                },
+              ],
+              truncated: false,
+            },
+          },
+        ]);
+        const emptyMenuRes = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(emptyMenuRes.isError).not.toBe(true);
+        const emptyMenuMsg = (
+          emptyMenuRes.structuredContent as { messages: { menuOptions?: unknown }[] }
+        ).messages[0];
+        expect(emptyMenuMsg?.menuOptions).toBeUndefined();
+
+        // 4. Raw JID injected in broker menuOptions fails closed with ERR_VALIDATION and never leaks
+        fakeBroker.returnRawJidInMenuOnce = true;
+        const rawJidRes = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        const rawJidErr = parseToolErrorEnvelope(rawJidRes as never);
+        expect(rawJidErr.code).toBe('ERR_VALIDATION');
+        expect(JSON.stringify(rawJidRes)).not.toContain('@s.whatsapp.net');
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('preserves explicit ERR_UNSUPPORTED_OPERATION fallback metadata (wa_send_text) on wa_menu_reply', async () => {
+      fakeBroker.menuReplyUnsupportedError = {
+        message: 'Native reply not supported for native_flow menu; fall back to wa_send_text',
+        details: { fallback: 'wa_send_text', menuKind: 'native_flow' },
+      };
+
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const res = await client.callTool({
+          name: 'wa_menu_reply',
+          arguments: {
+            accountId: 'acct-a',
+            aliasId: 'alias-a1',
+            targetMessageId: 'msg-native-flow-1',
+            selectedOptionId: 'opt_1',
+            idempotencyKey: 'idem-menu-unsupported-1',
+          },
+        });
+        const err = parseToolErrorEnvelope(res as never);
+        expect(err.code).toBe('ERR_UNSUPPORTED_OPERATION');
+        expect(err.retryable).toBe(false);
+        expect(err.details).toMatchObject({
+          fallback: 'wa_send_text',
+          menuKind: 'native_flow',
+        });
+      } finally {
+        await client.close();
+      }
+    });
+
+    it('locks curated MCP tool surface strictly at 12 tools with zero wa_group_create or wa_chats_list tools', async () => {
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const listed = await client.listTools();
+        const names = listed.tools.map((t) => t.name);
+        expect(listed.tools).toHaveLength(12);
+        expect(names).not.toContain('wa_group_create');
+        expect(names).not.toContain('wa_chats_list');
+
+        const groupCreateRes = await client.callTool({
+          name: 'wa_group_create',
+          arguments: {
+            accountId: 'acct-a',
+            subject: 'Forbidden Group',
+            alias: 'alias_forbidden',
+          },
+        });
+        expect(parseToolErrorEnvelope(groupCreateRes as never).code).toBe('ERR_VALIDATION');
+
+        const chatsListRes = await client.callTool({
+          name: 'wa_chats_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(parseToolErrorEnvelope(chatsListRes as never).code).toBe('ERR_VALIDATION');
+
+        expect(fakeBroker.stats.toolApiCalls).toHaveLength(0);
+      } finally {
+        await client.close();
+      }
     });
   });
 });

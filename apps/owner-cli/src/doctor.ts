@@ -1,7 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_OWNER_SOCKET_PATH, OwnerSocketClient } from './client.js';
+import {
+  DEFAULT_DOCTOR_PROFILE,
+  DoctorProfileSchema,
+  GatewayError,
+  type DoctorProfile,
+} from '@wa-mcp-gateway/core-contracts';
+import {
+  DEFAULT_OWNER_SOCKET_PATH,
+  OwnerSocketClient,
+  validateLoopbackBridgeUrl,
+} from './client.js';
 
 export const WAL_UNSAFE_FSTYPES = [
   'virtiofs',
@@ -38,17 +48,31 @@ export interface DoctorCheckResult {
   readonly details?: Record<string, unknown>;
 }
 
+export interface DoctorWarning {
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface EgressIsolationProbeResult {
+  readonly isolated: boolean;
+  readonly message?: string;
+  readonly details?: Record<string, unknown>;
+}
+
 export interface DoctorReport {
   readonly status: 'ok' | 'fail';
+  readonly profile: DoctorProfile;
   readonly ownerUid: number | null;
   readonly agentUser: string | null;
   readonly agentUid: number | null;
   readonly socketPath: string;
+  readonly bridgeUrl?: string | null;
   readonly checks: readonly DoctorCheckResult[];
+  readonly warnings: readonly DoctorWarning[];
 }
 
 export interface BrokerHealthSnapshot {
-  readonly status: 'ok';
+  readonly status: string;
   readonly stepUpEnrolled: boolean;
   readonly sqlite: {
     readonly dbPath: string;
@@ -66,6 +90,10 @@ export interface BrokerHealthSnapshot {
     readonly online: boolean;
     readonly accountId: string | null;
   }[];
+  readonly egress?: {
+    readonly isolated: boolean;
+    readonly detail?: string;
+  };
 }
 
 export interface SocketStatInfo {
@@ -196,11 +224,17 @@ export interface DoctorProbes {
     groups: readonly string[],
   ) => { readonly hasDocker: boolean; readonly hasSbx: boolean };
   readonly queryBrokerHealth: (socketPath: string) => Promise<BrokerHealthSnapshot>;
+  readonly checkEgressIsolation?: () =>
+    | Promise<EgressIsolationProbeResult>
+    | EgressIsolationProbeResult;
 }
 
 export interface RunHostDoctorOptions {
+  readonly profile?: string;
   readonly platform?: NodeJS.Platform;
   readonly socketPath?: string;
+  readonly bridgeUrl?: string;
+  readonly bridgeSecret?: string;
   readonly agentUser?: string;
   readonly configPath?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -210,6 +244,8 @@ export interface RunHostDoctorOptions {
 interface OwnerConfigFile {
   readonly agentUser?: string;
   readonly socketPath?: string;
+  readonly bridgeUrl?: string;
+  readonly bridgeSecretFile?: string;
 }
 
 export function loadOwnerConfigFile(configPath: string | undefined): OwnerConfigFile {
@@ -228,6 +264,12 @@ export function loadOwnerConfigFile(configPath: string | undefined): OwnerConfig
         : {}),
       ...(typeof rec.socketPath === 'string' && rec.socketPath.trim().length > 0
         ? { socketPath: rec.socketPath.trim() }
+        : {}),
+      ...(typeof rec.bridgeUrl === 'string' && rec.bridgeUrl.trim().length > 0
+        ? { bridgeUrl: rec.bridgeUrl.trim() }
+        : {}),
+      ...(typeof rec.bridgeSecretFile === 'string' && rec.bridgeSecretFile.trim().length > 0
+        ? { bridgeSecretFile: rec.bridgeSecretFile.trim() }
         : {}),
     };
   } catch {
@@ -278,7 +320,57 @@ function defaultCheckMacSipEnabled(): boolean | null {
   }
 }
 
-function createDefaultDoctorProbes(): DoctorProbes {
+const IPV4_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const INTERNAL_SERVICE_HOST_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isInternalOrLoopbackHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase();
+  if (host.length === 0 || host === '0.0.0.0' || host === '::' || host === '[::]') {
+    return false;
+  }
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+    return true;
+  }
+  const v4 = IPV4_REGEX.exec(host);
+  if (v4 !== null) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    const c = Number(v4[3]);
+    const d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+      return false;
+    }
+    if (a === 127 || a === 10) {
+      return true;
+    }
+    if (a === 192 && b === 168) {
+      return true;
+    }
+    if (a === 172 && b >= 16 && b <= 31) {
+      return true;
+    }
+    return false;
+  }
+  return INTERNAL_SERVICE_HOST_REGEX.test(host);
+}
+
+const DESKTOP_TRADEOFF_WARNINGS: readonly DoctorWarning[] = Object.freeze([
+  {
+    code: 'shared_desktop_os_user',
+    message:
+      'Desktop profile runs under a shared desktop OS user: other same-user processes on this workstation may be able to read local capability tokens or Owner HTTP Bridge session secrets. Use --profile hardened on a dedicated Linux host for OS-user isolation.',
+  },
+  {
+    code: 'ptrace_scope_unverified_on_desktop',
+    message:
+      'Desktop profile does not enforce Linux kernel.yama.ptrace_scope >= 1 host isolation; cross-process memory inspection between same-user desktop processes is not guaranteed.',
+  },
+]);
+
+function createDefaultDoctorProbes(bridgeConfig?: {
+  readonly bridgeUrl?: string;
+  readonly bridgeSecret?: string;
+}): DoctorProbes {
   return {
     getOwnerUid: () => (typeof process.getuid === 'function' ? process.getuid() : null),
 
@@ -356,33 +448,220 @@ function createDefaultDoctorProbes(): DoctorProbes {
     },
 
     queryBrokerHealth: async (socketPath: string) => {
-      const client = new OwnerSocketClient({ socketPath });
+      const client =
+        bridgeConfig?.bridgeUrl !== undefined
+          ? new OwnerSocketClient({
+              bridgeUrl: bridgeConfig.bridgeUrl,
+              ...(bridgeConfig.bridgeSecret !== undefined
+                ? { bridgeSecret: bridgeConfig.bridgeSecret }
+                : {}),
+            })
+          : new OwnerSocketClient({ socketPath });
       return client.get<BrokerHealthSnapshot>('/owner/health');
     },
   };
 }
 
 /**
- * Executes all host and broker security invariant checks for `wa-owner doctor`.
- * Fails hard (`status: 'fail'`) on ANY violated invariant.
+ * Executes host and broker security invariant checks for `wa-owner doctor`.
+ * - `hardened` (default): enforces all fail-hard Linux/macOS host OS-user, socket, ptrace/SIP,
+ *   docker/sbx, broker, and SQLite durability checks.
+ * - `desktop`: keeps core gateway invariants fail-hard (broker health, SQLite WAL/synchronous=FULL/
+ *   mountSafe, slot health, egress isolation) while emitting explicit tradeoff warnings for shared
+ *   desktop OS user and `ptrace_scope` limitations.
  */
 export async function runHostDoctor(options: RunHostDoctorOptions = {}): Promise<DoctorReport> {
+  const rawProfile = options.profile ?? DEFAULT_DOCTOR_PROFILE;
+  const parsedProfile = DoctorProfileSchema.safeParse(rawProfile);
+  if (!parsedProfile.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid doctor profile '${rawProfile}': expected 'hardened' or 'desktop'`,
+      { field: 'profile' },
+    );
+  }
+  const profile: DoctorProfile = parsedProfile.data;
+
   const env = options.env ?? process.env;
   const configPath = options.configPath ?? env.WA_OWNER_CONFIG;
   const config = loadOwnerConfigFile(configPath);
 
   const socketPath =
     options.socketPath ?? env.WA_OWNER_SOCKET ?? config.socketPath ?? DEFAULT_OWNER_SOCKET_PATH;
+  const rawBridgeUrl = options.bridgeUrl ?? env.WA_OWNER_BRIDGE_URL ?? config.bridgeUrl;
+  const bridgeUrl =
+    rawBridgeUrl !== undefined && rawBridgeUrl.trim().length > 0
+      ? validateLoopbackBridgeUrl(rawBridgeUrl).baseUrl
+      : undefined;
   const agentUser = options.agentUser ?? env.WA_AGENT_USER ?? config.agentUser ?? null;
 
   const probes: DoctorProbes = {
-    ...createDefaultDoctorProbes(),
+    ...createDefaultDoctorProbes({
+      ...(bridgeUrl !== undefined ? { bridgeUrl } : {}),
+      ...(options.bridgeSecret !== undefined ? { bridgeSecret: options.bridgeSecret } : {}),
+    }),
     ...options.probes,
   };
 
   const checks: DoctorCheckResult[] = [];
+  const warnings: DoctorWarning[] = [];
   const ownerUid = probes.getOwnerUid();
   let agentUid: number | null = null;
+
+  if (profile === 'desktop') {
+    warnings.push(...DESKTOP_TRADEOFF_WARNINGS);
+    if (agentUser !== null && agentUser.trim().length > 0) {
+      agentUid = probes.resolveUserUid(agentUser);
+    }
+
+    const healthTarget = bridgeUrl ?? socketPath;
+    let health: BrokerHealthSnapshot | null = null;
+    try {
+      health = await probes.queryBrokerHealth(healthTarget);
+    } catch (err) {
+      checks.push({
+        id: 'broker_sqlite_durability',
+        status: 'fail',
+        message: `Failed to query broker health over '${healthTarget}': ${err instanceof Error ? err.message : 'unknown error'}`,
+        details: { target: healthTarget },
+      });
+      checks.push({
+        id: 'broker_slots_health',
+        status: 'fail',
+        message: `Broker unreachable over '${healthTarget}'; unable to verify transport slot health`,
+        details: { target: healthTarget },
+      });
+      checks.push({
+        id: 'egress_isolation',
+        status: 'fail',
+        message: `Broker unreachable over '${healthTarget}'; unable to verify egress isolation`,
+        details: { target: healthTarget },
+      });
+    }
+
+    if (health !== null) {
+      const brokerHealthy = health.status === 'ok';
+      const unsafeFs = !health.sqlite.mountSafe || isWalUnsafeFstype(health.sqlite.fstype);
+      const isMemory = health.sqlite.dbPath === ':memory:';
+      const validWal = isMemory || health.sqlite.journalMode.toLowerCase() === 'wal';
+      const validSync = health.sqlite.synchronous === 2;
+      const validFk = health.sqlite.foreignKeys === 1;
+
+      if (!brokerHealthy || unsafeFs || !validWal || !validSync || !validFk) {
+        checks.push({
+          id: 'broker_sqlite_durability',
+          status: 'fail',
+          message: `Broker SQLite durability invariant failed (status=${health.status}, fstype=${String(health.sqlite.fstype)}, mountSafe=${String(health.sqlite.mountSafe)}, journal_mode=${health.sqlite.journalMode}, synchronous=${health.sqlite.synchronous}, foreign_keys=${health.sqlite.foreignKeys})`,
+          details: { status: health.status, ...health.sqlite },
+        });
+      } else {
+        checks.push({
+          id: 'broker_sqlite_durability',
+          status: 'pass',
+          message: `Broker SQLite verified (fstype=${String(health.sqlite.fstype)}, journal_mode=${health.sqlite.journalMode}, synchronous=FULL, foreign_keys=ON)`,
+          details: health.sqlite,
+        });
+      }
+
+      const offlineSlots = health.slots.filter((s) => !s.online);
+      const onlineSlots = health.slots.length - offlineSlots.length;
+      if (offlineSlots.length > 0) {
+        checks.push({
+          id: 'broker_slots_health',
+          status: 'fail',
+          message: `Transport slot health check failed (${onlineSlots}/${health.slots.length} transport slots online; offline: ${offlineSlots.map((s) => s.slotId).join(', ')})`,
+          details: {
+            stepUpEnrolled: health.stepUpEnrolled,
+            totalSlots: health.slots.length,
+            onlineSlots,
+            offlineSlotIds: offlineSlots.map((s) => s.slotId),
+            slots: health.slots,
+          },
+        });
+      } else {
+        checks.push({
+          id: 'broker_slots_health',
+          status: 'pass',
+          message: `Broker reachable (${onlineSlots}/${health.slots.length} transport slots online, stepUpEnrolled=${health.stepUpEnrolled})`,
+          details: {
+            stepUpEnrolled: health.stepUpEnrolled,
+            totalSlots: health.slots.length,
+            onlineSlots,
+            slots: health.slots,
+          },
+        });
+      }
+
+      // Egress isolation check (fail-hard on broken egress isolation)
+      if (probes.checkEgressIsolation !== undefined) {
+        const egressResult = await probes.checkEgressIsolation();
+        checks.push({
+          id: 'egress_isolation',
+          status: egressResult.isolated ? 'pass' : 'fail',
+          message:
+            egressResult.message ??
+            (egressResult.isolated
+              ? 'Container egress isolation verified (egress-proxy enforced)'
+              : 'Egress isolation check failed'),
+          ...(egressResult.details !== undefined ? { details: egressResult.details } : {}),
+        });
+      } else if (health.egress !== undefined) {
+        checks.push({
+          id: 'egress_isolation',
+          status: health.egress.isolated ? 'pass' : 'fail',
+          message:
+            health.egress.detail ??
+            (health.egress.isolated
+              ? 'Broker reported healthy egress-proxy isolation'
+              : 'Broker reported broken egress isolation'),
+          details: { ...health.egress },
+        });
+      } else if (
+        env.WA_EGRESS_ISOLATION_VERIFIED === 'false' ||
+        env.BROKER_EGRESS_DIRECT_ALLOWED === 'true'
+      ) {
+        checks.push({
+          id: 'egress_isolation',
+          status: 'fail',
+          message: 'Egress isolation disabled or unverified by environment configuration',
+        });
+      } else {
+        const exposedSlots = health.slots.filter((s) => !isInternalOrLoopbackHost(s.host));
+        if (exposedSlots.length > 0) {
+          checks.push({
+            id: 'egress_isolation',
+            status: 'fail',
+            message: `Transport slot(s) bound to non-internal host(s): ${exposedSlots.map((s) => `${s.slotId}=${s.host}`).join(', ')}`,
+            details: { exposedSlots: exposedSlots.map((s) => ({ slotId: s.slotId, host: s.host })) },
+          });
+        } else {
+          checks.push({
+            id: 'egress_isolation',
+            status: 'pass',
+            message:
+              'Desktop egress isolation invariants verified (internal/loopback endpoints only; no direct public slot binding)',
+            details: {
+              bridgeUrl: bridgeUrl ?? null,
+              slotHosts: health.slots.map((s) => s.host),
+            },
+          });
+        }
+      }
+    }
+
+    const allPassed = checks.every((c) => c.status === 'pass');
+    return {
+      status: allPassed ? 'ok' : 'fail',
+      profile,
+      ownerUid,
+      agentUser,
+      agentUid,
+      socketPath,
+      ...(bridgeUrl !== undefined ? { bridgeUrl } : {}),
+      checks,
+      warnings,
+    };
+  }
 
   // 1. Dedicated agent OS user separation (agent UID MUST NOT equal owner UID).
   if (agentUser === null || agentUser.trim().length === 0) {
@@ -597,10 +876,13 @@ export async function runHostDoctor(options: RunHostDoctorOptions = {}): Promise
   const allPassed = checks.every((c) => c.status === 'pass');
   return {
     status: allPassed ? 'ok' : 'fail',
+    profile,
     ownerUid,
     agentUser,
     agentUid,
     socketPath,
+    ...(bridgeUrl !== undefined ? { bridgeUrl } : {}),
     checks,
+    warnings,
   };
 }
