@@ -1198,6 +1198,33 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     });
   });
 
+  it('marks a connected account disconnected with reason slot_offline when its slot drops, but leaves halted accounts alone', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    const linkedAt = '2026-12-06T10:00:00.000Z';
+
+    const slot1 = await h.connectSlot('slot-1');
+    h.broker.core.ownerAddAccount({ id: 'acct_up', slotId: 'slot-1' });
+    h.broker.store.accounts.update('acct_up', { status: 'connected', linkedAt });
+    await slot1.close();
+    await waitUntil(() => h.broker.store.accounts.getById('acct_up')?.status === 'disconnected');
+    expect(h.broker.store.accounts.getById('acct_up')).toMatchObject({
+      status: 'disconnected',
+      disconnectReason: 'slot_offline',
+    });
+    expect(
+      h.broker.store.audit.list({ accountId: 'acct_up', eventType: 'account_disconnected' }),
+    ).toHaveLength(1);
+
+    const slot2 = await h.connectSlot('slot-2');
+    h.broker.core.ownerAddAccount({ id: 'acct_replaced', slotId: 'slot-2' });
+    const halted = { status: 'halted', disconnectReason: 'connection_replaced' } as const;
+    h.broker.store.accounts.update('acct_replaced', { ...halted, linkedAt });
+    await slot2.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-2'));
+    expect(h.broker.store.accounts.getById('acct_replaced')).toMatchObject(halted);
+  });
+
   it('supports account.role on create/update with step-up gating and rejects cross-op step-up replay', async () => {
     const h = await setup();
     await h.initPassphrase();
