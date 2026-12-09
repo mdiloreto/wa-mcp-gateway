@@ -37,6 +37,13 @@ import {
   type DoctorProbes,
   type DoctorReport,
 } from './doctor.js';
+import {
+  DEFAULT_SLOT_SECRET_COUNT,
+  MAX_SLOT_SECRET_COUNT,
+  MIN_SLOT_SECRET_COUNT,
+  initSlotSecrets,
+  type SecretInitResult,
+} from './secrets.js';
 
 export interface OwnerCliIo {
   readonly stdout: (text: string) => void;
@@ -78,6 +85,7 @@ const STEPUP_FLAGS = [
 const BOOLEAN_FLAGS = new Set([
   'json',
   'help',
+  'force',
   'keep-existing',
   'revoke-previous',
   'active-only',
@@ -150,11 +158,14 @@ const VALUE_FLAGS = new Set([
   'after-seq',
   'out',
   'agent-user',
+  'dir',
+  'slots',
 ]);
 
 const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   help: new Set<string>(),
   doctor: new Set(['agent-user', 'profile']),
+  'secrets init': new Set(['dir', 'slots', 'force']),
   init: new Set(['secret', 'secret-file', 'type', 'label', 'passphrase']),
   'stepup challenge': new Set(['op', 'params-json', 'mode', 'account', 'factor-id']),
   'stepup enroll': new Set([...STEPUP_FLAGS, 'type', 'label', 'keep-existing', 'passphrase']),
@@ -787,6 +798,22 @@ function formatHumanDoctorReport(report: DoctorReport): string {
   return `${lines.join('\n')}\n`;
 }
 
+function formatHumanSecretsInit(result: SecretInitResult): string {
+  const lines: string[] = [
+    `Slot secrets ready in ${result.dir} (${String(result.slots)} slot(s), force=${String(result.force)}):`,
+  ];
+  for (const entry of result.files) {
+    lines.push(`  [${entry.status.toUpperCase()}] ${entry.path} (${entry.mode})`);
+  }
+  if (result.warnings.length > 0) {
+    lines.push('Warnings:');
+    for (const warning of result.warnings) {
+      lines.push(`  [WARN] ${warning.code}: ${warning.file}: ${warning.message}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 function formatHumanChatsList(data: OwnerChatsListResponse): string {
   if (data.chats.length === 0) {
     return `No known chats found for account '${data.accountId}'.\n`;
@@ -915,6 +942,7 @@ export async function runOwnerCli(
         '  media stage                            Stage owner media (<= 64 MiB)',
         '  audit list|export                      Inspect or export immutable audit log',
         '  backup --out <filename>                Run WAL-consistent VACUUM INTO backup',
+        '  secrets init                           Bootstrap per-slot RPC secrets (cross-platform, 0400/user-restricted)',
         '  doctor [--profile hardened|desktop]    Verify host isolation, broker health, and SQLite durability',
         '',
         'Key Subcommand Options:',
@@ -945,10 +973,51 @@ export async function runOwnerCli(
         '    --read-aliases <id1,id2>             Restrict read/media:download to specific alias IDs (repeatable/comma-separated)',
         '    --identity-aliases <id1,id2>         Restrict group participantAliasId projection to specific alias IDs',
         '    --replaces <tokenId>                 Rotate an existing token while preserving idempotency lineage',
+        '  secrets init:',
+        '    --dir <path>                         Target secrets directory (default: ./secrets or WA_SECRETS_DIR)',
+        '    --slots <N>                          Number of slot secret files to ensure (default: 3, range: 1..32)',
+        '    --force                              Rotate and overwrite existing slot secret files',
         '  doctor:',
         '    --profile <hardened|desktop>         Diagnostics profile (default: hardened)',
       ].join('\n');
       return emitSuccess({ usage }, `${usage}\n`);
+    }
+
+    // ------------------------------------------------------------------------
+    // secrets init (offline cross-platform per-slot secret bootstrap)
+    // ------------------------------------------------------------------------
+    if (group === 'secrets') {
+      if (action === 'init') {
+        assertAllowedFlags(parsed, 'secrets init');
+        const dirFlag = getFlag(parsed, 'dir');
+        const rawSlots = getFlag(parsed, 'slots');
+        let slots = DEFAULT_SLOT_SECRET_COUNT;
+        if (rawSlots !== undefined) {
+          if (!/^\d+$/.test(rawSlots)) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              `Flag --slots must be an integer between ${MIN_SLOT_SECRET_COUNT} and ${MAX_SLOT_SECRET_COUNT} (got '${rawSlots}')`,
+              { field: 'slots', min: MIN_SLOT_SECRET_COUNT, max: MAX_SLOT_SECRET_COUNT },
+            );
+          }
+          slots = Number.parseInt(rawSlots, 10);
+        }
+        const force = parsed.booleans.has('force');
+        const result = initSlotSecrets({
+          ...(dirFlag !== undefined ? { dir: dirFlag } : {}),
+          slots,
+          force,
+          env,
+        });
+        if (!jsonMode && result.warnings.length > 0) {
+          for (const warning of result.warnings) {
+            stderr(`Warning [${warning.code}]: ${warning.file}: ${warning.message}\n`);
+          }
+        }
+        return emitSuccess(result, formatHumanSecretsInit(result));
+      }
+
+      throw new GatewayError('ERR_VALIDATION', `Unknown secrets subcommand '${String(action)}'`);
     }
 
     const bridgeTransport = resolveBridgeTransport(parsed, env, config);

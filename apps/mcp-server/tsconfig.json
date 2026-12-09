@@ -6,6 +6,7 @@
   },
   "include": ["src/**/*.ts"],
   "references": [
-    { "path": "../../packages/core-contracts" }
+    { "path": "../../packages/core-contracts" },
+    { "path": "../mcp-stdio" }
   ]
 }
