@@ -322,7 +322,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
     expect(inboundEvt.event).toBe('inboundMessage');
 
     const connectedPayload = {
-      pnJid: '5491167243055@s.whatsapp.net',
+      pnJid: '15550003333@s.whatsapp.net',
       lidJid: '180075194519755@lid',
     };
     expect(TransportConnectedEventPayloadSchema.parse(connectedPayload)).toEqual(connectedPayload);

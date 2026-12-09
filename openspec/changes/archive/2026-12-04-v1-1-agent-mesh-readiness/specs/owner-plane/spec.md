@@ -6,9 +6,9 @@
 `wa-owner alias add` and `wa-owner alias update` MUST accept repeatable/comma-separated `--alt-jid` for `dm` aliases only (rejecting `group` aliases with `ERR_VALIDATION`, binding into step-up, rejecting self-chat JIDs, and failing closed on `@lid` alt-JIDs until account self-LID is known); on ingest, the broker MUST unify DM chats via `(remoteJid, remoteJidAlt)` and resolve group `participantAliasId` via `(participantJid, participantAltJid)` without leaking raw JIDs.
 
 #### Scenario: Owner registers DM alias with PN primary JID and LID alt-JID under step-up
-- **WHEN** an owner completes step-up on a linked account with known self-LID and runs `wa-owner alias add --account bot --alias flor --type dm --name Flor --jid 5491112345678@s.whatsapp.net --alt-jid 987654321@lid`
+- **WHEN** an owner completes step-up on a linked account with known self-LID and runs `wa-owner alias add --account bot --alias alice --type dm --name Alice --jid 15551234567@s.whatsapp.net --alt-jid 987654321@lid`
 - **THEN** the broker persists both normalized JIDs in `alias_jid_index` pointing to the same `aliasId`
-- **AND** both a DM arriving with `remoteJid: "987654321@lid"` and a group message with `participantJid: "987654321:3@lid"` unify to `flor`'s `aliasId`
+- **AND** both a DM arriving with `remoteJid: "987654321@lid"` and a group message with `participantJid: "987654321:3@lid"` unify to `alice`'s `aliasId`
 
 #### Scenario: Group alias with --alt-jid or @lid alt-JID on unknown self-LID fails closed
 - **WHEN** an owner passes `--alt-jid` to a `type: "group"` alias or passes an `@lid` `--alt-jid` while the account's own `lidJid` is unknown
@@ -18,9 +18,9 @@
 `wa-owner token issue` MUST accept step-up-bound `--read-aliases`, `--identity-aliases` (both rejecting empty sets with `ERR_VALIDATION`), and `--replaces <tokenId>` (inheriting `principal_id = COALESCE(old.principal_id, old.id)` for rotation-safe idempotency), and MUST emit a warning when issuing `read` or `media:download` without `--read-aliases`; broker message projection MUST filter `participantAliasId` by `identityAliasIds` (or `readAliasIds`) and alias existence.
 
 #### Scenario: Issuing group-scoped token with --identity-aliases and --replaces preserves lineage
-- **WHEN** an owner completes step-up and runs `wa-owner token issue --name expense-v2 --account bot --scope read,send:text --read-aliases als_expense --identity-aliases als_flor,als_mateo --replaces tok_expense_v1`
+- **WHEN** an owner completes step-up and runs `wa-owner token issue --name expense-v2 --account bot --scope read,send:text --read-aliases als_expense --identity-aliases als_alice,als_bob --replaces tok_expense_v1`
 - **THEN** the new token persists `readAliasIds`, `identityAliasIds`, and inherits `tok_expense_v1`'s `principal_id` with no unscoped-read warning
-- **AND** messages in `als_expense` project `participantAliasId` only for existing aliases in `identityAliasIds` while DM reads on `als_flor` return `ERR_FORBIDDEN`
+- **AND** messages in `als_expense` project `participantAliasId` only for existing aliases in `identityAliasIds` while DM reads on `als_alice` return `ERR_FORBIDDEN`
 
 #### Scenario: Issuing read or media:download token without --read-aliases warns operator
 - **WHEN** an owner completes step-up and runs `wa-owner token issue --name legacy-ro --account bot --scope read` without `--read-aliases`

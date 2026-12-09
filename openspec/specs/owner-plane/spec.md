@@ -83,9 +83,9 @@ The Owner Plane SHALL support `outbox approve` (step-up gated, re-evaluating pol
 `wa-owner alias add` and `wa-owner alias update` MUST accept repeatable/comma-separated `--alt-jid` for `dm` aliases only (rejecting `group` aliases with `ERR_VALIDATION`, binding into step-up, rejecting self-chat JIDs, and failing closed on `@lid` alt-JIDs until account self-LID is known); on ingest, the broker MUST unify DM chats via `(remoteJid, remoteJidAlt)` and resolve group `participantAliasId` via `(participantJid, participantAltJid)` without leaking raw JIDs.
 
 #### Scenario: Owner registers DM alias with PN primary JID and LID alt-JID under step-up
-- **WHEN** an owner completes step-up on a linked account with known self-LID and runs `wa-owner alias add --account bot --alias flor --type dm --name Flor --jid 5491112345678@s.whatsapp.net --alt-jid 987654321@lid`
+- **WHEN** an owner completes step-up on a linked account with known self-LID and runs `wa-owner alias add --account bot --alias alice --type dm --name Alice --jid 15551234567@s.whatsapp.net --alt-jid 987654321@lid`
 - **THEN** the broker persists both normalized JIDs in `alias_jid_index` pointing to the same `aliasId`
-- **AND** both a DM arriving with `remoteJid: "987654321@lid"` and a group message with `participantJid: "987654321:3@lid"` unify to `flor`'s `aliasId`
+- **AND** both a DM arriving with `remoteJid: "987654321@lid"` and a group message with `participantJid: "987654321:3@lid"` unify to `alice`'s `aliasId`
 
 #### Scenario: Group alias with --alt-jid or @lid alt-JID on unknown self-LID fails closed
 - **WHEN** an owner passes `--alt-jid` to a `type: "group"` alias or passes an `@lid` `--alt-jid` while the account's own `lidJid` is unknown
@@ -95,9 +95,9 @@ The Owner Plane SHALL support `outbox approve` (step-up gated, re-evaluating pol
 `wa-owner token issue` MUST accept step-up-bound `--read-aliases`, `--identity-aliases` (both rejecting empty sets with `ERR_VALIDATION`), and `--replaces <tokenId>` (inheriting `principal_id = COALESCE(old.principal_id, old.id)` for rotation-safe idempotency), and MUST emit a warning when issuing `read` or `media:download` without `--read-aliases`; broker message projection MUST filter `participantAliasId` by `identityAliasIds` (or `readAliasIds`) and alias existence.
 
 #### Scenario: Issuing group-scoped token with --identity-aliases and --replaces preserves lineage
-- **WHEN** an owner completes step-up and runs `wa-owner token issue --name expense-v2 --account bot --scope read,send:text --read-aliases als_expense --identity-aliases als_flor,als_mateo --replaces tok_expense_v1`
+- **WHEN** an owner completes step-up and runs `wa-owner token issue --name expense-v2 --account bot --scope read,send:text --read-aliases als_expense --identity-aliases als_alice,als_bob --replaces tok_expense_v1`
 - **THEN** the new token persists `readAliasIds`, `identityAliasIds`, and inherits `tok_expense_v1`'s `principal_id` with no unscoped-read warning
-- **AND** messages in `als_expense` project `participantAliasId` only for existing aliases in `identityAliasIds` while DM reads on `als_flor` return `ERR_FORBIDDEN`
+- **AND** messages in `als_expense` project `participantAliasId` only for existing aliases in `identityAliasIds` while DM reads on `als_alice` return `ERR_FORBIDDEN`
 
 #### Scenario: Issuing read or media:download token without --read-aliases warns operator
 - **WHEN** an owner completes step-up and runs `wa-owner token issue --name legacy-ro --account bot --scope read` without `--read-aliases`
@@ -138,3 +138,50 @@ Broker `GET /v1/accounts` MUST return `gatewayCapabilities`, `readAliasIds`, and
 - **WHEN** an authenticated agent calls `GET /v1/accounts`
 - **THEN** the response includes `gatewayCapabilities` (all eight V1.1 flags), the caller token's `readAliasIds`, and `identityAliasIds`
 - **AND** replaying an idempotent send after claim or dispatch includes `messageId` matching `GET /v1/outbox/:id`
+
+### Requirement: Step-up-gated wa-owner group create with atomic alias registration
+`wa-owner group create --account <id> --subject <name> [--participants ...] --alias <aliasId>` MUST require operation-bound step-up confirmation (`group:create`), create the WhatsApp group via the bound slot's `createGroup` Transport RPC, and atomically register the returned canonical group JID as the named `group` alias in `durable-store`.
+
+#### Scenario: Step-up verified group creation registers canonical group alias atomically
+- **WHEN** an owner completes step-up confirmation and runs `wa-owner group create --account acct_bot --subject "Household Savings" --participants +15550101001 --alias alias_savings_group --json`
+- **THEN** the broker invokes `createGroup` on `acct_bot`'s bound transport slot, persists `alias_savings_group` (`type: "group"`, canonical `@g.us` JID) in `aliases` and `alias_jid_index`, appends an immutable audit event, and returns the created group and alias metadata
+
+#### Scenario: Group create fails closed without step-up or when alias already exists
+- **WHEN** a caller invokes `wa-owner group create` without valid step-up confirmation or supplies an `--alias` name already registered on `acct_bot`
+- **THEN** the broker rejects the request with `ERR_STEP_UP_REQUIRED` / `ERR_STEP_UP_INVALID` or `ERR_VALIDATION` before calling the transport worker
+
+#### Scenario: Group create rejects self-chat participant or offline slot
+- **WHEN** `wa-owner group create` runs against an unlinked account or an offline transport slot
+- **THEN** the broker fails closed with `ERR_ACCOUNT_NOT_LINKED` or `ERR_SLOT_OFFLINE` without leaving an orphaned alias record
+
+### Requirement: Account role flag on wa-owner account add and account update
+`wa-owner account add` and `wa-owner account update` MUST accept `--role bot|personal` (defaulting to `bot` when omitted on creation), persist the role on the account record, require step-up when changing an existing account's role, and return `role` in owner and agent account views.
+
+#### Scenario: Adding account defaults role to bot and accepts explicit personal role
+- **WHEN** an owner runs `wa-owner account add --id acct_bot` without `--role` and `wa-owner account add --id acct_personal --role personal`
+- **THEN** `acct_bot` is persisted with `role: "bot"` and `acct_personal` is persisted with `role: "personal"`
+
+#### Scenario: Updating an existing account role requires step-up confirmation
+- **WHEN** an owner runs `wa-owner account update --account acct_bot --role personal` with valid operation-bound step-up confirmation
+- **THEN** the broker updates `acct_bot.role` to `"personal"` and records an immutable audit event
+- **AND** invoking the update without step-up fails with `ERR_STEP_UP_REQUIRED`
+
+### Requirement: Owner-only known chat and group discovery command
+`wa-owner chats list --account <id> --json` and its broker Owner Plane endpoint MUST expose synced known contact and group display names, chat types, normalized JIDs, and any linked alias IDs strictly on the Owner Plane (excluding self-chat JIDs) so operators and the Control Center can register aliases without manually copying raw JIDs.
+
+#### Scenario: Owner lists synced chats and groups with sanitized display names and JIDs
+- **WHEN** an owner runs `wa-owner chats list --account acct_bot --json`
+- **THEN** the broker returns known DMs and groups (such as `alias_telecom_bot` and `alias_savings_group`) with normalized JID, chat type, display name, and existing `registeredAliasId` (if any), omitting self-chat PN/LID JIDs
+- **AND** Agent Plane HTTP/MCP endpoints expose no chat-discovery endpoint and never leak raw JIDs
+
+### Requirement: Profile-aware wa-owner doctor command
+`wa-owner doctor` MUST support `--profile hardened|desktop` with default `hardened`, preserving all existing fail-hard Linux UID, socket, `ptrace_scope`, and `docker`/`sbx` checks under `hardened`, while checking container, broker, SQLite WAL/mount, and egress invariants with explicit desktop tradeoff warnings under `desktop`.
+
+#### Scenario: Default doctor invocation preserves hardened profile checks
+- **WHEN** an operator runs `wa-owner doctor --json` without `--profile`
+- **THEN** it executes the `hardened` profile and exits non-zero if `agentUser` shares the owner UID, can access `/run/wa-gateway/owner.sock`, has `docker`/`sbx` access, or `kernel.yama.ptrace_scope == 0`
+
+#### Scenario: Desktop doctor profile validates core invariants and surfaces tradeoff warnings
+- **WHEN** an operator runs `wa-owner doctor --profile desktop --json` against a healthy Docker Desktop deployment
+- **THEN** it verifies broker reachability, SQLite WAL/`synchronous=FULL`/mount-guard status, slot health, and egress isolation, emits explicit `warnings` for shared desktop OS user and `ptrace_scope`, and exits `0`
+- **AND** passing an unknown `--profile` value fails with `ERR_VALIDATION`

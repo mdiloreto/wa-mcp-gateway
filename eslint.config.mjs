@@ -38,4 +38,15 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    files: ['scripts/check-pii.mjs'],
+    ...tseslint.configs.disableTypeChecked,
+    languageOptions: {
+      ...tseslint.configs.disableTypeChecked.languageOptions,
+      globals: {
+        console: 'readonly',
+        process: 'readonly',
+      },
+    },
+  },
 );

@@ -140,7 +140,7 @@ describe('Capability Tokens (256-bit + SHA-256 + Constant-Time Verification)', (
       expiresAt: '2026-06-02T12:00:00.000Z',
       revokedAt: null,
       readAliasIds: ['als_group', 'als_group'],
-      identityAliasIds: ['als_flor'],
+      identityAliasIds: ['als_alice'],
     };
 
     const introspected = introspectCapabilityToken(issued.plaintextToken, scopedRecord, now);
@@ -152,7 +152,7 @@ describe('Capability Tokens (256-bit + SHA-256 + Constant-Time Verification)', (
       tainted: true,
       expiresAt: '2026-06-02T12:00:00.000Z',
       readAliasIds: ['als_group'],
-      identityAliasIds: ['als_flor'],
+      identityAliasIds: ['als_alice'],
       principalId: 'tok_orig_1',
     });
     expect(TokenIntrospectResponseSchema.parse(introspected)).toEqual(introspected);
@@ -247,35 +247,35 @@ describe('Capability Tokens (256-bit + SHA-256 + Constant-Time Verification)', (
   it('enforces H5 identityAliasIds participant projection separate from readAliasIds DM scope', () => {
     const groupExpenseToken = {
       readAliasIds: ['als_group'] as readonly string[],
-      identityAliasIds: ['als_flor'] as readonly string[],
+      identityAliasIds: ['als_alice'] as readonly string[],
     };
 
-    // Group participant identity visible for als_flor, hidden for unlisted participants & even als_group
-    expect(canProjectParticipantAlias(groupExpenseToken, 'als_flor')).toBe(true);
+    // Group participant identity visible for als_alice, hidden for unlisted participants & even als_group
+    expect(canProjectParticipantAlias(groupExpenseToken, 'als_alice')).toBe(true);
     expect(canProjectParticipantAlias(groupExpenseToken, 'als_bob')).toBe(false);
     expect(canProjectParticipantAlias(groupExpenseToken, 'als_group')).toBe(false);
     expect(canProjectParticipantAlias(groupExpenseToken, null)).toBe(false);
     expect(canProjectParticipantAlias(groupExpenseToken, undefined)).toBe(false);
 
-    // Reading als_flor DMs still fails closed with ERR_FORBIDDEN
+    // Reading als_alice DMs still fails closed with ERR_FORBIDDEN
     expectGatewayError(() => {
-      assertAliasReadable(groupExpenseToken, 'als_flor');
+      assertAliasReadable(groupExpenseToken, 'als_alice');
     }, 'ERR_FORBIDDEN');
 
     // When identityAliasIds is null, fall back to readAliasIds
     const readOnlyScoped = {
-      readAliasIds: ['als_group', 'als_flor'] as readonly string[],
+      readAliasIds: ['als_group', 'als_alice'] as readonly string[],
       identityAliasIds: null,
     };
-    expect(canProjectParticipantAlias(readOnlyScoped, 'als_flor')).toBe(true);
+    expect(canProjectParticipantAlias(readOnlyScoped, 'als_alice')).toBe(true);
     expect(canProjectParticipantAlias(readOnlyScoped, 'als_bob')).toBe(false);
 
     // Explicit identityAliasIds on legacy readAliasIds: null still restricts participant projection
     const legacyWithIdentity = {
       readAliasIds: null,
-      identityAliasIds: ['als_flor'] as readonly string[],
+      identityAliasIds: ['als_alice'] as readonly string[],
     };
-    expect(canProjectParticipantAlias(legacyWithIdentity, 'als_flor')).toBe(true);
+    expect(canProjectParticipantAlias(legacyWithIdentity, 'als_alice')).toBe(true);
     expect(canProjectParticipantAlias(legacyWithIdentity, 'als_bob')).toBe(false);
 
     // Fully legacy unscoped allows any non-empty participantAliasId
