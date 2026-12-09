@@ -19,6 +19,7 @@
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --emitDeclarationOnly",
     "lint": "eslint .",
+    "check:pii": "node scripts/check-pii.mjs",
     "test": "vitest run",
     "test:sandbox": "node scripts/test-sandbox.mjs"
   },

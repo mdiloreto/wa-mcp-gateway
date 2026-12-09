@@ -277,13 +277,13 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
       {
         '/': { uid: 0, gid: 0, mode: 0o755 },
         '/Users': { uid: 0, gid: 0, mode: 0o755 },
-        '/Users/alice': { uid: 501, gid: 20, mode: 0o755 },
-        '/Users/alice/.orbstack': { uid: 501, gid: 20, mode: 0o700 },
-        '/Users/alice/.orbstack/run': { uid: 501, gid: 20, mode: 0o755 },
-        '/Users/alice/.orbstack/run/docker.sock': { uid: 501, gid: 20, mode: 0o777 },
+        '/Users/user': { uid: 501, gid: 20, mode: 0o755 },
+        '/Users/user/.orbstack': { uid: 501, gid: 20, mode: 0o700 },
+        '/Users/user/.orbstack/run': { uid: 501, gid: 20, mode: 0o755 },
+        '/Users/user/.orbstack/run/docker.sock': { uid: 501, gid: 20, mode: 0o777 },
       },
       {
-        '/var/run/docker.sock': '/Users/alice/.orbstack/run/docker.sock',
+        '/var/run/docker.sock': '/Users/user/.orbstack/run/docker.sock',
       },
     );
     expect(canUserConnectUnixSocket('/var/run/docker.sock', 502, [502, 20], behind0700)).toBe(
@@ -348,7 +348,7 @@ describe('wa-owner doctor host isolation & durability fail-hard invariants', () 
             status: 'ok',
             stepUpEnrolled: true,
             sqlite: {
-              dbPath: '/Users/owner/wa-gateway/broker.db',
+              dbPath: '/Users/user/wa-gateway/broker.db',
               fstype: 'apfs',
               mountPoint: '/System/Volumes/Data',
               mountSafe: true,

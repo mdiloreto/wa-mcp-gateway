@@ -560,11 +560,11 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     // 1. Adding @lid altJid while account.lidJid is unknown fails closed with 409 ERR_ACCOUNT_NOT_LINKED
     const unknownLidParams = {
       accountId: 'acct-1',
-      alias: 'flor',
-      jid: '5491112345678@s.whatsapp.net',
+      alias: 'alice',
+      jid: '15551234567@s.whatsapp.net',
       altJids: ['987654321@lid'],
       type: 'dm',
-      displayName: 'Flor',
+      displayName: 'Alice',
       allowlisted: true,
     };
     const unknownLidRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
@@ -601,11 +601,11 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     // Self-chat altJid (account's own LID with device suffix) rejected with 403 ERR_FORBIDDEN_SELF_CHAT
     const selfAltParams = {
       accountId: 'acct-1',
-      alias: 'flor-bad',
-      jid: '5491112345678@s.whatsapp.net',
+      alias: 'alice-bad',
+      jid: '15551234567@s.whatsapp.net',
       altJids: ['11112222333@lid'],
       type: 'dm',
-      displayName: 'Flor Bad',
+      displayName: 'Alice Bad',
       allowlisted: false,
     };
     const selfAltRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
@@ -619,11 +619,11 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     // Tampered altJids fails step-up binding with 403 ERR_STEP_UP_INVALID
     const validDmParams = {
       accountId: 'acct-1',
-      alias: 'flor',
-      jid: '5491112345678@s.whatsapp.net',
+      alias: 'alice',
+      jid: '15551234567@s.whatsapp.net',
       altJids: ['987654321@lid'],
       type: 'dm',
-      displayName: 'Flor',
+      displayName: 'Alice',
       allowlisted: true,
     };
     const tamperedAltRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
@@ -635,23 +635,23 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((tamperedAltRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
 
     // Valid DM alias with device-suffixed LID altJid succeeds and normalizes :3 away
-    const addFlor = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+    const addAlice = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
       ...validDmParams,
       altJids: ['987654321:3@lid'],
       stepUp: await createStepUpCred(h.socketPath, 'alias:add', validDmParams),
     });
-    expect(addFlor.status).toBe(201);
-    const florAlias = (addFlor.body as { alias: { id: string; altJids: string[] } }).alias;
-    expect(florAlias.altJids).toEqual(['987654321@lid']);
+    expect(addAlice.status).toBe(201);
+    const aliceAlias = (addAlice.body as { alias: { id: string; altJids: string[] } }).alias;
+    expect(aliceAlias.altJids).toEqual(['987654321@lid']);
 
     // Update DM alias altJids via PATCH under step-up
-    const updAltParams = { aliasId: florAlias.id, altJids: ['987654321@lid', '444333222@lid'] };
-    const updFlor = await ownerUnixRequest(h.socketPath, 'PATCH', `/owner/aliases/${florAlias.id}`, {
+    const updAltParams = { aliasId: aliceAlias.id, altJids: ['987654321@lid', '444333222@lid'] };
+    const updAlice = await ownerUnixRequest(h.socketPath, 'PATCH', `/owner/aliases/${aliceAlias.id}`, {
       altJids: ['987654321@lid', '444333222:1@lid'],
       stepUp: await createStepUpCred(h.socketPath, 'alias:update', updAltParams),
     });
-    expect(updFlor.status).toBe(200);
-    expect((updFlor.body as { alias: { altJids: string[] } }).alias.altJids).toEqual([
+    expect(updAlice.status).toBe(200);
+    expect((updAlice.body as { alias: { altJids: string[] } }).alias.altJids).toEqual([
       '987654321@lid',
       '444333222@lid',
     ]);
@@ -698,12 +698,12 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       scopes: ['read', 'send:text'],
       expiresAt: null,
       readAliasIds: [grpAliasId],
-      identityAliasIds: [florAlias.id],
+      identityAliasIds: [aliceAlias.id],
     };
     // Tampering readAliasIds breaks step-up binding
     const tamperedTokRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
       ...tokV1Params,
-      readAliasIds: [florAlias.id],
+      readAliasIds: [aliceAlias.id],
       stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokV1Params),
     });
     expect(tamperedTokRes.status).toBe(403);
@@ -726,7 +726,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     ).record;
     expect(tokV1.principalId).toBe(tokV1.id);
     expect(tokV1.readAliasIds).toEqual([grpAliasId]);
-    expect(tokV1.identityAliasIds).toEqual([florAlias.id]);
+    expect(tokV1.identityAliasIds).toEqual([aliceAlias.id]);
 
     // Unknown replacesTokenId fails with 404 ERR_NOT_FOUND
     const badReplaceParams = {
@@ -750,7 +750,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       scopes: ['read', 'send:text'],
       expiresAt: null,
       readAliasIds: [grpAliasId],
-      identityAliasIds: [florAlias.id],
+      identityAliasIds: [aliceAlias.id],
       replacesTokenId: tokV1.id,
     };
     const tokV2Res = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
@@ -967,7 +967,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
             event: 'connected',
             timestamp: connectedTimestamp,
             payload: {
-              pnJid: '5491167243055:6@S.WHATSAPP.NET',
+              pnJid: '15550003333:6@S.WHATSAPP.NET',
               lidJid: '180075194519755:6@LID',
             },
           });
@@ -999,7 +999,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       { type: 'qr', qr: '2@REAL-PAIRING-QR' },
       {
         type: 'connected',
-        pnJid: '5491167243055@s.whatsapp.net',
+        pnJid: '15550003333@s.whatsapp.net',
         lidJid: '180075194519755@lid',
       },
       { type: 'done' },
@@ -1010,7 +1010,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       id: 'acct_primary',
       status: 'connected',
       disconnectReason: null,
-      pnJid: '5491167243055@s.whatsapp.net',
+      pnJid: '15550003333@s.whatsapp.net',
       lidJid: '180075194519755@lid',
       linkedAt: connectedTimestamp,
     });
@@ -1048,7 +1048,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(afterReconnect).toMatchObject({
       status: 'connected',
       disconnectReason: null,
-      pnJid: '5491167243055@s.whatsapp.net',
+      pnJid: '15550003333@s.whatsapp.net',
       lidJid: '180075194519755@lid',
       linkedAt: connectedTimestamp,
     });

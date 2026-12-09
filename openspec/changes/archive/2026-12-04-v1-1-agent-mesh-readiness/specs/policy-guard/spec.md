@@ -62,8 +62,8 @@ When `readAliasIds` is non-null (`.min(1)`, rejecting `[]`), broker-authoritativ
 - **THEN** unfiltered `wa_aliases_list`, `wa_messages_list`, and `wa_messages_wait` on `acct_b` return empty results rather than failing open to account-wide reads, and any explicit alias filter on `acct_b` returns `ERR_FORBIDDEN`
 
 #### Scenario: identityAliasIds grants group participant visibility without DM read access
-- **WHEN** a token has `readAliasIds: ["als_group"]` and `identityAliasIds: ["als_flor"]`
-- **THEN** group messages in `als_group` project `participantAliasId: "als_flor"` (while omitting unlisted participants), and reading `als_flor` DMs fails closed with `ERR_FORBIDDEN`
+- **WHEN** a token has `readAliasIds: ["als_group"]` and `identityAliasIds: ["als_alice"]`
+- **THEN** group messages in `als_group` project `participantAliasId: "als_alice"` (while omitting unlisted participants), and reading `als_alice` DMs fails closed with `ERR_FORBIDDEN`
 
 #### Scenario: wa_outbox_status enforces caller principal or readAliasIds boundary
 - **WHEN** a scoped token queries `wa_outbox_status` for an outbox item belonging to another principal on an unauthorized alias or a nonexistent `outboxId`

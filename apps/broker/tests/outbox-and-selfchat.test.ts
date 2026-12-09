@@ -711,9 +711,9 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
 
     const selfPn = '15550001111@s.whatsapp.net';
     const selfLid = '11110000@lid';
-    const florPn = '5491112345678@s.whatsapp.net';
-    const florLid = '987654321@lid';
-    const mateoPn = '5491199998888@s.whatsapp.net';
+    const alicePn = '15551234567@s.whatsapp.net';
+    const aliceLid = '987654321@lid';
+    const bobPn = '15559998888@s.whatsapp.net';
     const groupJid = '120363123456@g.us';
 
     h.broker.core.ownerAddAccount({
@@ -723,31 +723,31 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       lidJid: selfLid,
     });
 
-    const florParams = {
+    const aliceParams = {
       accountId: 'acct-1',
-      alias: 'flor',
-      jid: florPn,
-      altJids: [florLid],
+      alias: 'alice',
+      jid: alicePn,
+      altJids: [aliceLid],
       type: 'dm' as const,
-      displayName: 'Flor',
+      displayName: 'Alice',
       allowlisted: true,
     };
-    const flor = h.broker.core.ownerAddAlias({
-      ...florParams,
-      stepUp: await createStepUpCred(h.socketPath, 'alias:add', florParams),
+    const alice = h.broker.core.ownerAddAlias({
+      ...aliceParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', aliceParams),
     });
 
-    const mateoParams = {
+    const bobParams = {
       accountId: 'acct-1',
-      alias: 'mateo',
-      jid: mateoPn,
+      alias: 'bob',
+      jid: bobPn,
       type: 'dm' as const,
-      displayName: 'Mateo',
+      displayName: 'Bob',
       allowlisted: true,
     };
     h.broker.core.ownerAddAlias({
-      ...mateoParams,
-      stepUp: await createStepUpCred(h.socketPath, 'alias:add', mateoParams),
+      ...bobParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', bobParams),
     });
 
     const grpParams = {
@@ -763,7 +763,7 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       stepUp: await createStepUpCred(h.socketPath, 'alias:add', grpParams),
     });
 
-    // 1. DM arriving with LID device suffix unifies to Flor's aliasId
+    // 1. DM arriving with LID device suffix unifies to Alice's aliasId
     slot1.emitEvent({
       type: 'event',
       slotId: 'slot-1',
@@ -779,9 +779,9 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       },
     });
     await waitUntil(() => h.broker.store.messages.getByMessageId('acct-1', 'dm-lid-1') !== null);
-    expect(h.broker.store.messages.getByMessageId('acct-1', 'dm-lid-1')?.aliasId).toBe(flor.id);
+    expect(h.broker.store.messages.getByMessageId('acct-1', 'dm-lid-1')?.aliasId).toBe(alice.id);
 
-    // 2. DM arriving with unknown remoteJid + Flor's PN in remoteJidAlt unifies to Flor
+    // 2. DM arriving with unknown remoteJid + Alice's PN in remoteJidAlt unifies to Alice
     slot1.emitEvent({
       type: 'event',
       slotId: 'slot-1',
@@ -790,7 +790,7 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       payload: {
         messageId: 'dm-alt-2',
         remoteJid: '55555555@lid',
-        remoteJidAlt: florPn,
+        remoteJidAlt: alicePn,
         fromMe: false,
         timestamp: new Date().toISOString(),
         fields: sanitizeUntrustedInboundFields({ text: 'DM via remoteJidAlt' }),
@@ -798,7 +798,7 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       },
     });
     await waitUntil(() => h.broker.store.messages.getByMessageId('acct-1', 'dm-alt-2') !== null);
-    expect(h.broker.store.messages.getByMessageId('acct-1', 'dm-alt-2')?.aliasId).toBe(flor.id);
+    expect(h.broker.store.messages.getByMessageId('acct-1', 'dm-alt-2')?.aliasId).toBe(alice.id);
 
     // 3. Self-chat drop via remoteJidAlt (even if remoteJid is non-self!) -> MUST be dropped before storage
     slot1.emitEvent({
@@ -808,7 +808,7 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       timestamp: new Date().toISOString(),
       payload: {
         messageId: 'self-via-alt-1',
-        remoteJid: florPn,
+        remoteJid: alicePn,
         remoteJidAlt: '11110000:7@lid',
         fromMe: false,
         timestamp: new Date().toISOString(),
@@ -817,7 +817,7 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       },
     });
 
-    // 4. Group message with Flor's LID in participantAltJid resolves participantAliasId -> flor.id
+    // 4. Group message with Alice's LID in participantAltJid resolves participantAliasId -> alice.id
     slot1.emitEvent({
       type: 'event',
       slotId: 'slot-1',
@@ -837,9 +837,9 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
     await waitUntil(() => h.broker.store.messages.getByMessageId('acct-1', 'grp-part-1') !== null);
     const grpMsg = h.broker.store.messages.getByMessageId('acct-1', 'grp-part-1');
     expect(grpMsg?.aliasId).toBe(grp.id);
-    expect(grpMsg?.participantAliasId).toBe(flor.id);
+    expect(grpMsg?.participantAliasId).toBe(alice.id);
 
-    // 5. Group message with conflicting [participantJid -> flor, participantAltJid -> mateo] omits participantAliasId cleanly
+    // 5. Group message with conflicting [participantJid -> alice, participantAltJid -> bob] omits participantAliasId cleanly
     slot1.emitEvent({
       type: 'event',
       slotId: 'slot-1',
@@ -848,8 +848,8 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
       payload: {
         messageId: 'grp-conflict-1',
         remoteJid: groupJid,
-        participantJid: florPn,
-        participantAltJid: mateoPn,
+        participantJid: alicePn,
+        participantAltJid: bobPn,
         fromMe: false,
         timestamp: new Date().toISOString(),
         fields: sanitizeUntrustedInboundFields({ text: 'Conflicting participants' }),
