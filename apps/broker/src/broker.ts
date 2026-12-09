@@ -116,6 +116,9 @@ export class BrokerDaemon {
       onSlotOnline: (slotId) => {
         coreRef?.handleSlotOnline(slotId);
       },
+      onSlotOffline: (slotId) => {
+        coreRef?.handleSlotOffline(slotId);
+      },
       onSecurityViolation: (violation) => {
         coreRef?.handleSlotSecurityViolation(violation);
       },

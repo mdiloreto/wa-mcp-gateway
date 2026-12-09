@@ -469,6 +469,31 @@ export class BrokerCore {
     this.triggerOutboxDispatch();
   }
 
+  public handleSlotOffline(slotId: string): void {
+    if (this.stopped) {
+      return;
+    }
+    // A transport that stops or crashes never reports its own disconnect, so the slot
+    // closing is the only signal. Only accounts that read as up change: a halted or
+    // unlinked status must survive, because it decides whether auto-reconnect may run.
+    const account = this.store.accounts.getBySlotId(slotId);
+    if (account === null || (account.status !== 'connected' && account.status !== 'connecting')) {
+      return;
+    }
+    this.store.accounts.update(account.id, {
+      status: 'disconnected',
+      disconnectReason: 'slot_offline',
+    });
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'account_disconnected',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: account.id,
+      metadata: { slotId, reason: 'slot_offline' },
+    });
+  }
+
   public handleTransportEvent(authenticatedSlotId: string, event: RpcPushEvent): void {
     // Slot identity is bound strictly to the authenticated slot listener/secret.
     const account = this.store.accounts.getBySlotId(authenticatedSlotId);
