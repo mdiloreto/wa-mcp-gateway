@@ -103,21 +103,36 @@ Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`
 
 ## Quickstart
 
-### Desktop / Easy Mode (macOS, Windows & Linux Docker Desktop)
+### Desktop / Zero-Clone Quickstart (macOS, Windows & Linux Docker Desktop)
 
-Running on a personal macOS, Windows (WSL2 / Docker Desktop), or Linux workstation? Use the cross-platform **`deploy/desktop/compose.desktop.yaml`** profile instead of `deploy/sandbox/compose.yaml`:
+Running on a personal macOS, Windows (WSL2 / Docker Desktop), or Linux workstation? Use the **zero-clone** **`compose.desktop.yaml`** profile instead of cloning or building the monorepo:
 
+- Pulls prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images from `ghcr.io/mdiloreto/wa-mcp-gateway/{broker,transport-worker,egress-proxy,mcp-server}` parameterized by `WA_GATEWAY_IMAGE_TAG` (with digest-pinned `compose.desktop.yaml` and `SHA256SUMS` attached to every GitHub Release).
 - Preserves every container, network, egress-proxy, SQLite WAL named-volume, `read-only` default, mandate, and `ERR_SECRET_TRIPWIRE` invariant while avoiding WAL-unsafe host mounts (`virtiofs`/`grpcfuse`/`9p`/`SMB`).
+- Ships standalone npm packages (`@wa-mcp-gateway/owner-cli` providing `wa-owner`, and `@wa-mcp-gateway/mcp-stdio` providing `wa-mcp-stdio`) plus checksummed GitHub Release `.tgz` tarballs, with one-command cross-platform slot-secret setup (`wa-owner secrets init`).
 - Offers an **opt-in** loopback-only Owner HTTP Bridge (`--profile owner-bridge`, `127.0.0.1:8790`, disabled by default) for local Control Center UIs and host `wa-owner --bridge-url` workflows, plus `wa-owner doctor --profile desktop --json` with explicit shared-OS-user and `ptrace_scope` tradeoff warnings.
-- Supports `bot` vs `personal` account roles (with conservative personal-account mandate defaults), step-up-gated `wa-owner group create`, and owner-only `wa-owner chats list`.
 
 ```bash
-./deploy/sandbox/generate-slot-secrets.sh --slots 3
-docker compose -f deploy/desktop/compose.desktop.yaml --profile slot-1 up -d --build
-# Add `--profile owner-bridge` only when opting in to the loopback Owner HTTP Bridge
+# 1. Install standalone CLIs (Node.js 26.x) or run via `npx @wa-mcp-gateway/owner-cli`
+npm install -g @wa-mcp-gateway/owner-cli @wa-mcp-gateway/mcp-stdio
+
+# 2. Download digest-pinned compose.desktop.yaml into a fresh folder & generate 0400 slot secrets
+mkdir -p wa-mcp-gateway && cd wa-mcp-gateway
+curl -fsSLO https://github.com/mdiloreto/wa-mcp-gateway/releases/latest/download/compose.desktop.yaml
+wa-owner secrets init --dir ./secrets --slots 3
+
+# 3. Boot prebuilt multi-arch GHCR containers (add `--profile owner-bridge` only to opt in to the loopback Owner HTTP Bridge)
+docker compose -f compose.desktop.yaml --profile slot-1 up -d
 ```
 
-See **[`docs/desktop-setup.md`](docs/desktop-setup.md)** for full macOS/Windows/Linux setup, security tradeoffs, and Owner HTTP Bridge pairing instructions.
+Contributors building locally from a cloned repository can overlay the additive build file:
+
+```bash
+node apps/owner-cli/dist/main.js secrets init --dir deploy/desktop/secrets --slots 3
+docker compose -f deploy/desktop/compose.desktop.yaml -f deploy/desktop/compose.desktop.build.yaml --profile slot-1 up -d --build
+```
+
+See **[`docs/desktop-setup.md`](docs/desktop-setup.md)** for full macOS/Windows/Linux setup, tarball checksum verification, security tradeoffs, and Owner HTTP Bridge pairing instructions.
 
 ### Prerequisites (Hardened Linux Profile)
 
@@ -297,12 +312,13 @@ packages/
   transport-baileys/   Isolated Baileys v7 driver, dual proxy agents, SQLite exclusive lock, seenOutboxIds
 apps/
   broker/              Authoritative daemon (Owner Unix socket, Agent HTTP API v1, Slot RPC server, outbox loop)
-  mcp-server/          Zero-credential stateless Streamable HTTP MCP server + thin wa-mcp-stdio bridge
+  mcp-server/          Zero-credential stateless Streamable HTTP MCP server
+  mcp-stdio/           Published @wa-mcp-gateway/mcp-stdio thin loopback stdio bridge (wa-mcp-stdio)
   transport-worker/    Per-slot container process hosting AccountTransport over HMAC-authenticated RPC
   egress-proxy/        Audited HTTP CONNECT :443 allowlist proxy (whatsapp.com/whatsapp.net, global unicast IPs)
-  owner-cli/           Host-installed wa-owner CLI & host isolation doctor
+  owner-cli/           Published @wa-mcp-gateway/owner-cli host CLI (wa-owner), secrets init & isolation doctor
 deploy/sandbox/        Hardened Docker Compose stack, slot-secret generator, and verified sbx v0.47+ microVM manifests
-deploy/desktop/        Cross-platform Docker Desktop Compose profile (WAL-safe named volumes, opt-in owner-bridge)
+deploy/desktop/        Zero-clone Docker Desktop Compose (prebuilt GHCR images) + compose.desktop.build.yaml override
 openspec/specs/        Canonical V1 capability specifications (validated strictly in CI)
 ```
 

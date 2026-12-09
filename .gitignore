@@ -12,6 +12,7 @@ coverage/
 .env
 .env.*
 secrets/
+deploy/desktop/secrets/
 *.key
 *.pem
 
