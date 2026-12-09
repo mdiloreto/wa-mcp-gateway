@@ -12,6 +12,9 @@ export * from './config.js';
 export * from './blob-stream-channel.js';
 export * from './rpc-client.js';
 
+// Under Docker's default 10 s stop grace period, so the worker exits before SIGKILL.
+const SHUTDOWN_TIMEOUT_MS = 8_000;
+
 export interface StartedTransportWorker {
   readonly transport: BaileysAccountTransport;
   readonly rpcWorker: TransportRpcWorker;
@@ -80,8 +83,20 @@ async function runMain(): Promise<void> {
     }
     shuttingDown = true;
     logger.info({ slotId: config.slotId, signal }, 'Shutting down transport worker');
-    await worker.stop();
-    process.exit(exitCode);
+    // A wedged close must not keep the worker alive without a broker session.
+    setTimeout(() => {
+      process.exit(exitCode);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+    try {
+      await worker.stop();
+    } catch (error) {
+      logger.error(
+        { slotId: config.slotId, err: error instanceof Error ? error.message : 'unknown' },
+        'Transport worker shutdown failed',
+      );
+    } finally {
+      process.exit(exitCode);
+    }
   };
 
   process.once('SIGTERM', () => {
