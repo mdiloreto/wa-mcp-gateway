@@ -85,8 +85,9 @@ async function runMain(): Promise<void> {
     logger.info({ slotId: config.slotId, signal }, 'Shutting down transport worker');
     // A wedged close must not keep the worker alive without a broker session.
     setTimeout(() => {
+      logger.error({ slotId: config.slotId, signal }, 'Transport worker shutdown timed out; forcing exit');
       process.exit(exitCode);
-    }, SHUTDOWN_TIMEOUT_MS).unref();
+    }, SHUTDOWN_TIMEOUT_MS);
     try {
       await worker.stop();
     } catch (error) {
