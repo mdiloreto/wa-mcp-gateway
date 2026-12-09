@@ -15,6 +15,7 @@ import {
   TransportCreateGroupInputSchema,
   TransportCreateGroupResultSchema,
   TransportDownloadMediaInputSchema,
+  TransportFetchHistoryInputSchema,
   TransportSendMediaPayloadSchema,
   TransportSendMenuReplyInputSchema,
   TransportSendTextInputSchema,
@@ -29,6 +30,9 @@ import {
   type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
   type TransportDownloadedMedia,
+  type TransportFetchHistoryInput,
+  type TransportFetchHistoryResult,
+  type TransportInboundMessageEventPayload,
   type TransportKnownChatItem,
   type TransportOutboxSeenResult,
   type TransportPushEvent,
@@ -48,6 +52,7 @@ import makeWASocket, {
   proto,
   type AnyMessageContent,
   type BaileysEventEmitter,
+  type BaileysEventMap,
   type BinaryNode,
   type Chat,
   type ChatUpdate,
@@ -59,6 +64,7 @@ import makeWASocket, {
   type UserFacingSocketConfig,
   type WAMediaUploadFunction,
   type WAMessage,
+  type WAMessageKey,
   type WAVersion,
 } from 'baileys';
 import type { Logger } from 'pino';
@@ -110,6 +116,11 @@ export interface BaileysSocketLike {
   sendNode?(frame: BinaryNode): Promise<void>;
   requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
   groupCreate?(subject: string, participants: string[]): Promise<GroupMetadata>;
+  fetchMessageHistory?(
+    count: number,
+    oldestMsgKey: WAMessageKey,
+    oldestMsgTimestamp: number,
+  ): Promise<string>;
   updateMediaMessage?(message: WAMessage): Promise<WAMessage>;
   end(error: Error | undefined): Promise<void> | void;
 }
@@ -157,6 +168,10 @@ export interface BaileysTransportConfig {
   readonly cancelReconnect?: (handle: TimerHandle) => void;
   readonly scheduleConnectTimeout?: (fn: () => void, delayMs: number) => TimerHandle;
   readonly cancelConnectTimeout?: (handle: TimerHandle) => void;
+  /** Settle window after an ON_DEMAND history batch before resolving a fetch (default 1500ms). */
+  readonly historyFetchSettleMs?: number;
+  /** Overall cap for one ON_DEMAND history fetch; resolves with what arrived (default 30000ms). */
+  readonly historyFetchTimeoutMs?: number;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
@@ -167,6 +182,8 @@ const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
 const DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
 const DEFAULT_MAX_KNOWN_CHAT_CACHE_SIZE = 2_000;
+const DEFAULT_HISTORY_FETCH_SETTLE_MS = 1_500;
+const DEFAULT_HISTORY_FETCH_TIMEOUT_MS = 30_000;
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -385,6 +402,22 @@ function tryNormalizeJid(raw: string | null | undefined): string | undefined {
   }
 }
 
+function messageBelongsToJids(msg: WAMessage, acceptedJids: ReadonlySet<string>): boolean {
+  for (const candidate of [msg.key.remoteJid, msg.key.remoteJidAlt]) {
+    if (typeof candidate !== 'string' || candidate.length === 0) {
+      continue;
+    }
+    if (acceptedJids.has(candidate)) {
+      return true;
+    }
+    const normalized = tryNormalizeJid(candidate);
+    if (normalized !== undefined && acceptedJids.has(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function createChunkedAsyncIterable(
   buffer: Buffer,
   chunkSize: number = RPC_BLOB_CHUNK_BYTES,
@@ -409,6 +442,14 @@ class RelayTimeoutError extends Error {
   }
 }
 
+interface PendingHistoryFetch {
+  readonly acceptedJids: ReadonlySet<string>;
+  received: number;
+  settleTimer: TimerHandle | null;
+  timeoutTimer: TimerHandle | null;
+  readonly resolve: (result: TransportFetchHistoryResult) => void;
+}
+
 export class BaileysAccountTransport implements AccountTransport {
   private readonly authStore: AtomicAuthStore;
   private readonly seenOutboxStore: SeenOutboxStore;
@@ -428,6 +469,8 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly relayTimeoutMs: number;
   private readonly maxInboundCacheSize: number;
   private readonly now: () => number;
+  private readonly historyFetchSettleMs: number;
+  private readonly historyFetchTimeoutMs: number;
   private readonly scheduleReconnect: (fn: () => void, delayMs: number) => TimerHandle;
   private readonly cancelReconnect: (handle: TimerHandle) => void;
   private readonly scheduleConnectTimeout: (fn: () => void, delayMs: number) => TimerHandle;
@@ -457,6 +500,7 @@ export class BaileysAccountTransport implements AccountTransport {
   private state: TransportConnectionState = 'idle';
   private socket: BaileysSocketLike | null = null;
   private detachSocketListeners: (() => void) | null = null;
+  private pendingHistoryFetch: PendingHistoryFetch | null = null;
   private reconnectTimer: TimerHandle | null = null;
   private connectWatchdogTimer: TimerHandle | null = null;
   private reconnectAttempt = 0;
@@ -490,6 +534,8 @@ export class BaileysAccountTransport implements AccountTransport {
     this.relayTimeoutMs = config.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS;
     this.maxInboundCacheSize = config.maxInboundCacheSize ?? DEFAULT_MAX_INBOUND_CACHE_SIZE;
     this.now = config.now ?? (() => Date.now());
+    this.historyFetchSettleMs = config.historyFetchSettleMs ?? DEFAULT_HISTORY_FETCH_SETTLE_MS;
+    this.historyFetchTimeoutMs = config.historyFetchTimeoutMs ?? DEFAULT_HISTORY_FETCH_TIMEOUT_MS;
     this.scheduleReconnect = config.scheduleReconnect ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.cancelReconnect = config.cancelReconnect ?? ((handle) => { clearTimeout(handle); });
     this.scheduleConnectTimeout =
@@ -992,6 +1038,121 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   /**
+   * Requests on-demand history for ONE registered chat via Baileys `fetchMessageHistory`
+   * (egress stays on the existing fetchAgent). Resolves with the number of messages that were
+   * emitted through the normal `inboundMessage` path; `0` is valid when nothing older exists.
+   * Only one fetch may be in flight per transport, and only its ON_DEMAND history is processed.
+   */
+  public async fetchHistory(
+    input: TransportFetchHistoryInput,
+  ): Promise<TransportFetchHistoryResult> {
+    const parsed = TransportFetchHistoryInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid fetchHistory request', {
+        field: 'fetchHistory',
+      });
+    }
+
+    const socket = this.getReadySocketForSend();
+    if (socket === null || !this.isSessionLinked(socket)) {
+      throw new GatewayError(
+        'ERR_TRANSPORT_DISCONNECTED',
+        'Account transport must be connected and linked to fetch chat history',
+      );
+    }
+
+    if (typeof socket.fetchMessageHistory !== 'function') {
+      throw new GatewayError(
+        'ERR_UNSUPPORTED_OPERATION',
+        'Active transport socket does not support fetchMessageHistory',
+      );
+    }
+
+    if (this.pendingHistoryFetch !== null) {
+      throw new GatewayError(
+        'ERR_SLOT_UNAVAILABLE',
+        'A chat history fetch is already in progress on this transport',
+      );
+    }
+
+    const { remoteJid, count, anchor } = parsed.data;
+    const normalizedRequested = tryNormalizeJid(remoteJid);
+    const acceptedJids = new Set<string>([remoteJid]);
+    if (normalizedRequested !== undefined) {
+      acceptedJids.add(normalizedRequested);
+    }
+
+    const resultPromise = new Promise<TransportFetchHistoryResult>((resolve) => {
+      const pending: PendingHistoryFetch = {
+        acceptedJids,
+        received: 0,
+        settleTimer: null,
+        timeoutTimer: null,
+        resolve,
+      };
+      this.pendingHistoryFetch = pending;
+      pending.timeoutTimer = setTimeout(() => {
+        this.finishPendingHistoryFetch();
+      }, this.historyFetchTimeoutMs);
+    });
+
+    try {
+      await socket.fetchMessageHistory(
+        count,
+        { remoteJid, id: anchor.messageId, fromMe: anchor.fromMe },
+        anchor.timestampMs,
+      );
+    } catch (error) {
+      this.finishPendingHistoryFetch();
+      if (isGatewayError(error)) {
+        throw error;
+      }
+      throw new GatewayError(
+        mapSendErrorCode(error, 'ERR_TRANSPORT_DISCONNECTED'),
+        error instanceof Error ? error.message : 'Failed to request chat history',
+      );
+    }
+
+    return resultPromise;
+  }
+
+  /**
+   * Resolves the in-flight history fetch (if any) with what has been received so far and
+   * clears its settle/overall timers. Called on settle, timeout, RPC error, or socket teardown.
+   */
+  private finishPendingHistoryFetch(): void {
+    const pending = this.pendingHistoryFetch;
+    if (pending === null) {
+      return;
+    }
+    if (pending.settleTimer !== null) {
+      clearTimeout(pending.settleTimer);
+    }
+    if (pending.timeoutTimer !== null) {
+      clearTimeout(pending.timeoutTimer);
+    }
+    this.pendingHistoryFetch = null;
+    pending.resolve({ received: pending.received });
+  }
+
+  /**
+   * Maps one WAMessage through the shared inbound pipeline and emits it.
+   * Returns the mapped payload (or null when the message has no usable key/content).
+   */
+  private emitMappedInboundMessage(msg: WAMessage): TransportInboundMessageEventPayload | null {
+    this.cacheInboundMessageForLookup(msg);
+    const mapped = mapInboundWAMessage(msg, this.now());
+    if (mapped !== null) {
+      this.emitEvent({
+        event: 'inboundMessage',
+        payload: mapped,
+        timestamp: this.isoNow(),
+      });
+    }
+    return mapped;
+  }
+
+  /**
    * Disconnects active session, wipes all auth credentials + Signal keys + `seenOutboxIds`
    * on `authDir`, fsyncs the directory, and returns `{ wiped: true }`.
    */
@@ -1456,7 +1617,11 @@ export class BaileysAccountTransport implements AccountTransport {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       emitOwnEvents: false,
-      shouldSyncHistoryMessage: () => false,
+      // Only owner-requested ON_DEMAND history while a fetch is in flight; everything else
+      // (INITIAL_BOOTSTRAP / RECENT / FULL / PUSH_NAME and unsolicited ON_DEMAND) stays rejected.
+      shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification): boolean =>
+        msg.syncType === proto.Message.HistorySyncType.ON_DEMAND &&
+        this.pendingHistoryFetch !== null,
     };
 
     this.lastSocketConfig = socketConfig;
@@ -1540,14 +1705,8 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       const discoveredChats: TransportKnownChatItem[] = [];
       for (const msg of payload.messages) {
-        this.cacheInboundMessageForLookup(msg);
-        const mapped = mapInboundWAMessage(msg, this.now());
+        const mapped = this.emitMappedInboundMessage(msg);
         if (mapped !== null) {
-          this.emitEvent({
-            event: 'inboundMessage',
-            payload: mapped,
-            timestamp: this.isoNow(),
-          });
           const knownChat = mapInboundMessageToKnownChat(mapped, this.knownChatNameCache);
           if (knownChat !== null) {
             discoveredChats.push(knownChat);
@@ -1557,6 +1716,39 @@ export class BaileysAccountTransport implements AccountTransport {
       if (discoveredChats.length > 0) {
         this.emitKnownChats(discoveredChats);
       }
+    };
+
+    const onMessagingHistorySet = (
+      payload: BaileysEventMap['messaging-history.set'],
+    ): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      const pending = this.pendingHistoryFetch;
+      if (pending === null) {
+        return;
+      }
+      // Only ON_DEMAND history requested by a pending fetch is ever processed.
+      if (payload.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
+        return;
+      }
+
+      for (const msg of payload.messages) {
+        if (!messageBelongsToJids(msg, pending.acceptedJids)) {
+          continue;
+        }
+        if (this.emitMappedInboundMessage(msg) !== null) {
+          pending.received += 1;
+        }
+      }
+
+      // Resolve after the first batch plus a short settle window to catch further chunks.
+      if (pending.settleTimer !== null) {
+        clearTimeout(pending.settleTimer);
+      }
+      pending.settleTimer = setTimeout(() => {
+        this.finishPendingHistoryFetch();
+      }, this.historyFetchSettleMs);
     };
 
     const onChatsUpsert = (chats: Chat[]): void => {
@@ -1638,6 +1830,7 @@ export class BaileysAccountTransport implements AccountTransport {
     sock.ev.on('creds.update', onCredsUpdate);
     sock.ev.on('connection.update', onConnectionUpdate);
     sock.ev.on('messages.upsert', onMessagesUpsert);
+    sock.ev.on('messaging-history.set', onMessagingHistorySet);
     sock.ev.on('messages.update', onMessagesUpdate);
     sock.ev.on('message-receipt.update', onMessageReceiptUpdate);
     sock.ev.on('chats.upsert', onChatsUpsert);
@@ -1651,6 +1844,7 @@ export class BaileysAccountTransport implements AccountTransport {
       sock.ev.off('creds.update', onCredsUpdate);
       sock.ev.off('connection.update', onConnectionUpdate);
       sock.ev.off('messages.upsert', onMessagesUpsert);
+      sock.ev.off('messaging-history.set', onMessagingHistorySet);
       sock.ev.off('messages.update', onMessagesUpdate);
       sock.ev.off('message-receipt.update', onMessageReceiptUpdate);
       sock.ev.off('chats.upsert', onChatsUpsert);
@@ -1823,6 +2017,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private async teardownSocket(): Promise<void> {
     this.clearConnectWatchdog();
+    this.finishPendingHistoryFetch();
     const active = this.socket;
     this.socket = null;
     if (this.detachSocketListeners !== null) {

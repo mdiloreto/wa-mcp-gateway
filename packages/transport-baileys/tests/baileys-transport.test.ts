@@ -17,6 +17,7 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import {
   WAMessageStatus,
+  proto,
   type AnyMessageContent,
   type BaileysEventMap,
   type BinaryNode,
@@ -27,7 +28,6 @@ import {
   type UserFacingSocketConfig,
   type WAMessage,
   type WAVersion,
-  type proto,
 } from 'baileys';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import pino from 'pino';
@@ -50,6 +50,11 @@ interface FakeSocketController {
   readonly relayed: { jid: string; message: proto.IMessage; options: MessageRelayOptions }[];
   readonly pairingRequests: string[];
   readonly groupCreateCalls: { subject: string; participants: string[] }[];
+  readonly fetchMessageHistoryCalls: {
+    count: number;
+    key: { remoteJid?: string | null; id?: string | null; fromMe?: boolean | null };
+    timestampMs: number;
+  }[];
   readonly sentNodes: BinaryNode[];
   ended: boolean;
   isOpen: boolean;
@@ -76,6 +81,7 @@ function createFakeSocket(): FakeSocketController {
   const relayed: FakeSocketController['relayed'] = [];
   const pairingRequests: string[] = [];
   const groupCreateCalls: { subject: string; participants: string[] }[] = [];
+  const fetchMessageHistoryCalls: FakeSocketController['fetchMessageHistoryCalls'] = [];
   const sentNodes: BinaryNode[] = [];
 
   let relayHandler:
@@ -94,6 +100,7 @@ function createFakeSocket(): FakeSocketController {
     relayed,
     pairingRequests,
     groupCreateCalls,
+    fetchMessageHistoryCalls,
     sentNodes,
     ended: false,
     isOpen: true,
@@ -156,6 +163,18 @@ function createFakeSocket(): FakeSocketController {
           creation: 1700001000,
           participants: participants.map((id) => ({ id })),
         });
+      },
+      fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestamp) => {
+        fetchMessageHistoryCalls.push({
+          count,
+          key: {
+            remoteJid: oldestMsgKey.remoteJid,
+            id: oldestMsgKey.id,
+            fromMe: oldestMsgKey.fromMe,
+          },
+          timestampMs: oldestMsgTimestamp,
+        });
+        return Promise.resolve('pdo-history-request-id');
       },
       end: () => {
         controller.ended = true;
@@ -1884,6 +1903,150 @@ describe('BaileysAccountTransport', () => {
     await expect(transport.createGroup({ subject: 'Offline' })).rejects.toMatchObject({
       code: 'ERR_TRANSPORT_DISCONNECTED',
     });
+  });
+
+  it('accepts only owner-requested ON_DEMAND history, filters to the requested chat, and resolves a single in-flight fetch', async () => {
+    const authDir = await makeTempDir();
+    const createdConfigs: UserFacingSocketConfig[] = [];
+    const fakeSocket = createFakeSocket();
+    const fixedNow = Date.parse('2026-12-08T12:00:00.000Z');
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      now: () => fixedNow,
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 2_000,
+      socketFactory: (cfg) => {
+        createdConfigs.push(cfg);
+        return fakeSocket.socket;
+      },
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    const requestedJid = '15550101001@s.whatsapp.net';
+    const request = {
+      remoteJid: requestedJid,
+      count: 25,
+      anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+    } as const;
+
+    // 1. Disconnected transport fails closed before any history request.
+    await expect(transport.fetchHistory(request)).rejects.toMatchObject({
+      code: 'ERR_TRANSPORT_DISCONNECTED',
+    });
+    expect(fakeSocket.fetchMessageHistoryCalls).toHaveLength(0);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+
+    // 2. Predicate rejects every other history type and unsolicited ON_DEMAND.
+    const predicate = createdConfigs[0]?.shouldSyncHistoryMessage;
+    expect(predicate).toBeDefined();
+    if (predicate === undefined) {
+      throw new Error('Expected shouldSyncHistoryMessage in socket config');
+    }
+    for (const syncType of [
+      proto.Message.HistorySyncType.INITIAL_BOOTSTRAP,
+      proto.Message.HistorySyncType.RECENT,
+      proto.Message.HistorySyncType.FULL,
+      proto.Message.HistorySyncType.PUSH_NAME,
+    ]) {
+      expect(predicate({ syncType })).toBe(false);
+    }
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+
+    // 3. Fetch sends the ms timestamp + message key through Baileys.
+    const fetchPromise = transport.fetchHistory(request);
+    expect(fakeSocket.fetchMessageHistoryCalls).toEqual([
+      {
+        count: 25,
+        key: { remoteJid: requestedJid, id: 'ANCHOR-1', fromMe: false },
+        timestampMs: 1_700_000_000_000,
+      },
+    ]);
+    // Pending fetch allows ON_DEMAND only.
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(true);
+    expect(predicate({ syncType: proto.Message.HistorySyncType.RECENT })).toBe(false);
+
+    // 4. A second concurrent fetch is rejected.
+    await expect(transport.fetchHistory(request)).rejects.toMatchObject({
+      code: 'ERR_SLOT_UNAVAILABLE',
+    });
+
+    // 5. ON_DEMAND batch: requested chat (direct + alt JID) is emitted, other chats dropped.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-1', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'older inbound' },
+          messageTimestamp: 1_690_000_000,
+        },
+        {
+          key: { id: 'HIST-OTHER', remoteJid: '15559999999@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'other chat' },
+        },
+        {
+          key: { id: 'HIST-2', remoteJid: '1001001@lid', remoteJidAlt: requestedJid, fromMe: true },
+          message: { conversation: 'older outbound' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 2 });
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['HIST-1', 'HIST-2']);
+
+    // 6. Unsolicited ON_DEMAND after the fetch settled is ignored by the listener.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-UNSOLICITED', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'unsolicited' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(2);
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+  });
+
+  it('resolves a history fetch with received 0 when no ON_DEMAND batch arrives before the overall timeout', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 10,
+      historyFetchTimeoutMs: 25,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    await expect(
+      transport.fetchHistory({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 5,
+        anchor: { messageId: 'ANCHOR-TIMEOUT', fromMe: true, timestampMs: 0 },
+      }),
+    ).resolves.toEqual({ received: 0 });
   });
 
   it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {

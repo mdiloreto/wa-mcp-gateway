@@ -175,6 +175,9 @@ async function connectFakeSlot(
             participantJids: [...(params.participants ?? [])],
             createdAt: new Date().toISOString(),
           });
+        } else if (cmd.command === 'fetchHistory') {
+          const params = cmd.params as { readonly count: number };
+          sendOk({ received: Math.min(params.count, 3) });
         } else {
           sendOk({ ok: true });
         }
@@ -1690,6 +1693,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       'account add|update|list|link|unlink',
       'group create',
       'chats list',
+      'chats backfill',
       '--role',
       '--allow-multi-alias-personal',
       '--allow-unthrottled-personal',
@@ -1936,6 +1940,78 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(chatsHuman.stdout).toContain('[dm] Telecom Bot | 15550101001@s.whatsapp.net | alias=unregistered');
     expect(chatsHuman.stdout).toContain(
       `[group] Household Savings | 120363999000111222@g.us | alias=${groupData.alias.id}`,
+    );
+
+    // 4b. chats backfill is step-up gated, validates --count, and returns requested/received/anchor
+    const backfillNoStepUp = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      'alias_savings_group',
+      '--json',
+    ]);
+    expect(backfillNoStepUp.result.exitCode).toBe(1);
+    expect((backfillNoStepUp.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const backfillBadCount = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      'alias_savings_group',
+      '--count',
+      '0',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(backfillBadCount.result.exitCode).toBe(1);
+    expect((backfillBadCount.json as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    const backfill = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      'alias_savings_group',
+      '--count',
+      '5',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(backfill.result.exitCode).toBe(0);
+    expect(backfill.json).toEqual({
+      accountId: 'acct_bot',
+      alias: 'alias_savings_group',
+      requested: 5,
+      received: 3,
+      anchor: 'synthetic',
+    });
+
+    const backfillHuman = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      'alias_savings_group',
+      '--count',
+      '5',
+      '--stepup-passphrase',
+      PASSPHRASE,
+    ]);
+    expect(backfillHuman.result.exitCode).toBe(0);
+    expect(backfillHuman.stdout).toContain(
+      "Backfill for alias 'alias_savings_group' on account 'acct_bot': requested 5, received 3 (anchor: synthetic).",
     );
 
     // 5. Personal account mandate guardrails, overrides, and risk warnings

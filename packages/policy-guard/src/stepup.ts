@@ -50,6 +50,7 @@ export const STEP_UP_GATED_OPS = [
   'stepup:enroll',
   'group:create',
   'account:update',
+  'chat:backfill',
 ] as const;
 
 export type StepUpGatedOp = (typeof STEP_UP_GATED_OPS)[number];

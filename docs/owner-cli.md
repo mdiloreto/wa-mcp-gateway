@@ -179,6 +179,32 @@ wa-owner mandate revoke --id <mandateId> --json
 | `mandate list` | `--active-only` | Excludes revoked and expired mandates. |
 | `mandate list` | `--expiring-within-days <n>` | Owner-only filter returning active mandates expiring within `N` days (positive integer). |
 
+### Chat Discovery & History Backfill
+
+`wa-owner chats` exposes synced chat/group metadata and on-demand history for ONE registered alias chat. Backfill asks the linked phone for older messages (WhatsApp on-demand history sync), is gated by operation-bound step-up (`chat:backfill`), and stores whatever comes back through the normal inbound pipeline so agents with read scope on that alias see it via `wa_messages_list`.
+
+```bash
+# List synced known chats/groups (normalized JID, type, display name, registered alias id)
+wa-owner chats list --account work --json
+
+# Fetch older messages for one registered alias (count defaults to 50, max 200)
+wa-owner chats backfill --account work --alias finance --count 100 --stepup-code 123456 --json
+# Human output: Backfill for alias 'finance' on account 'work': requested 100, received 12 (anchor: stored).
+
+# Request a step-up challenge first, then submit the code (same as other gated commands)
+wa-owner chats backfill --account work --alias finance --stepup-oob-account work
+wa-owner chats backfill --account work --alias finance \
+  --stepup-challenge <challengeId> --stepup-code <XXXX-XXXX> --json
+```
+
+The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stored"`). If the alias has no stored messages yet, a synthetic anchor is sent (`anchor: "synthetic"`) and whether the phone honours it depends on WhatsApp. `received: 0` is a valid answer when the phone has nothing older or is offline.
+
+| Command | Flag | Behavior |
+| --- | --- | --- |
+| `chats backfill` | `--account <id>` | Linked account that owns the alias. |
+| `chats backfill` | `--alias <aliasName>` | Registered alias chat to backfill (required). |
+| `chats backfill` | `--count <n>` | Messages to request (`1..200`, default `50`). |
+
 ### Outbox Approvals, Media Staging, Audit & Backups
 
 ```bash

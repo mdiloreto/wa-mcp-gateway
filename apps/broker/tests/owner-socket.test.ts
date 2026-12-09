@@ -1506,6 +1506,172 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(h.broker.store.aliases.getByName('acct_bot', 'alias_offline_group')).toBeNull();
   });
 
+  it('step-up gates owner chat backfill, resolves stored/synthetic anchors, forwards fetchHistory, and audits without JIDs or content', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    const slot1 = await h.connectSlot('slot-1', {
+      onFetchHistory: (input) => ({ received: input.count > 10 ? 7 : 2 }),
+    });
+
+    await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct_bot',
+      displayName: 'Bot',
+      slotId: 'slot-1',
+    });
+
+    const aliasName = 'alias_backfill_dm';
+    const aliasJid = '15559990001@s.whatsapp.net';
+    const defaultCount = 50;
+    const baseParams = { accountId: 'acct_bot', alias: aliasName, count: defaultCount };
+
+    // 1. Missing step-up -> 403 ERR_STEP_UP_REQUIRED before any RPC
+    const noStepUp = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      accountId: 'acct_bot',
+      alias: aliasName,
+    });
+    expect(noStepUp.status).toBe(403);
+    expect((noStepUp.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    expect(slot1.fetchedHistories).toHaveLength(0);
+
+    // 2. Unlinked account -> 409 ERR_ACCOUNT_NOT_LINKED before any RPC
+    const unlinked = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...baseParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', baseParams),
+    });
+    expect(unlinked.status).toBe(409);
+    expect((unlinked.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
+    expect(slot1.fetchedHistories).toHaveLength(0);
+
+    await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct_bot/identity', {
+      pnJid: '15550001111@s.whatsapp.net',
+      lidJid: '99998888777@lid',
+      status: 'connected',
+    });
+
+    // 3. Unknown alias -> 404 ERR_NOT_FOUND before any RPC
+    const unknownAlias = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...baseParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', baseParams),
+    });
+    expect(unknownAlias.status).toBe(404);
+    expect((unknownAlias.body as { code: string }).code).toBe('ERR_NOT_FOUND');
+    expect(slot1.fetchedHistories).toHaveLength(0);
+
+    // 4. Register the alias, then backfill with no stored messages -> synthetic anchor
+    const aliasParams = {
+      accountId: 'acct_bot',
+      alias: aliasName,
+      jid: aliasJid,
+      type: 'dm',
+      displayName: 'Backfill DM',
+      allowlisted: true,
+    };
+    const addAlias = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...aliasParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', aliasParams),
+    });
+    expect(addAlias.status).toBe(201);
+    const aliasId = (addAlias.body as { alias: { id: string } }).alias.id;
+
+    const syntheticRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...baseParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', baseParams),
+    });
+    expect(syntheticRes.status).toBe(200);
+    expect(syntheticRes.body).toMatchObject({
+      accountId: 'acct_bot',
+      alias: aliasName,
+      requested: defaultCount,
+      received: 7,
+      anchor: 'synthetic',
+    });
+    expect(slot1.fetchedHistories).toHaveLength(1);
+    expect(slot1.fetchedHistories[0]).toMatchObject({
+      remoteJid: aliasJid,
+      count: defaultCount,
+      anchor: { fromMe: true },
+    });
+    expect(slot1.fetchedHistories[0]?.anchor.messageId).toMatch(/^[0-9A-F]{20}$/);
+
+    // 5. Stored anchor = OLDEST message by WhatsApp timestamp (inbound -> fromMe false)
+    h.broker.store.messages.append({
+      accountId: 'acct_bot',
+      aliasId,
+      messageId: 'STORED-NEWER',
+      direction: 'outbound',
+      timestamp: '2026-12-02T00:00:00.000Z',
+      fields: { untrusted: true, truncated: false },
+    });
+    h.broker.store.messages.append({
+      accountId: 'acct_bot',
+      aliasId,
+      messageId: 'STORED-OLDEST',
+      direction: 'inbound',
+      timestamp: '2026-12-01T00:00:00.000Z',
+      fields: { untrusted: true, truncated: false },
+    });
+
+    const storedParams = { accountId: 'acct_bot', alias: aliasName, count: 5 };
+    const storedRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...storedParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', storedParams),
+    });
+    expect(storedRes.status).toBe(200);
+    expect(storedRes.body).toMatchObject({
+      requested: 5,
+      received: 2,
+      anchor: 'stored',
+    });
+    expect(slot1.fetchedHistories[1]).toEqual({
+      remoteJid: aliasJid,
+      count: 5,
+      anchor: {
+        messageId: 'STORED-OLDEST',
+        fromMe: false,
+        timestampMs: Date.parse('2026-12-01T00:00:00.000Z'),
+      },
+    });
+
+    // 6. Count bounds rejected by the strict owner body schema
+    const badCount = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      accountId: 'acct_bot',
+      alias: aliasName,
+      count: 201,
+    });
+    expect(badCount.status).toBe(400);
+    expect((badCount.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // 7. Audit events carry alias metadata + counts only (no JIDs, no message content)
+    const audits = h.broker.store.audit.list({
+      accountId: 'acct_bot',
+      eventType: 'chat_history_backfill',
+    });
+    expect(audits).toHaveLength(2);
+    for (const audit of audits) {
+      expect(Object.keys(audit.metadata).sort()).toEqual([
+        'alias',
+        'aliasId',
+        'anchor',
+        'received',
+        'requested',
+      ]);
+      expect(JSON.stringify(audit.metadata)).not.toContain('@');
+      expect(audit.metadata.aliasId).toBe(aliasId);
+    }
+
+    // 8. Offline slot fails closed with 503 ERR_SLOT_OFFLINE
+    await slot1.close();
+    await waitUntil(() => !h.broker.slotRpc.isSlotOnline('slot-1'));
+    const offlineParams = { accountId: 'acct_bot', alias: aliasName, count: 3 };
+    const offlineRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...offlineParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', offlineParams),
+    });
+    expect(offlineRes.status).toBe(503);
+    expect((offlineRes.body as { code: string }).code).toBe('ERR_SLOT_OFFLINE');
+  });
+
   it('ingests knownChats push events dropping self-chat PN/LID JIDs and serves GET /owner/accounts/:id/chats joined with registeredAliasId', async () => {
     const h = await setup();
     await h.initPassphrase();

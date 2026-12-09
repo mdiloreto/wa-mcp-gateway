@@ -481,6 +481,22 @@ export class MessagesRepository {
   }
 
   /**
+   * Returns the oldest stored message for one alias chat ordered by the WhatsApp
+   * message timestamp (account sequence breaks ties), used as the history backfill anchor.
+   */
+  public getOldestForAlias(accountId: string, aliasId: string): StoredMessageRecord | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE account_id = ? AND alias_id = ?
+         ORDER BY timestamp ASC, account_seq ASC
+         LIMIT 1`,
+      )
+      .get(accountId, aliasId) as MessageRow | undefined;
+    return row === undefined ? null : mapRowToMessage(row);
+  }
+
+  /**
    * Evaluates whether a caller's cursor sequence has fallen behind retention/TTL pruning.
    * - Scoped/filtered queries (`effectiveAliasIds !== null`) inspect ONLY `alias_prune_watermarks`
    *   for the effective alias set (zero cross-alias noise or side channel).

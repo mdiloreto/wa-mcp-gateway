@@ -17,6 +17,8 @@ import {
   TransportConnectedEventPayloadSchema,
   TransportCreateGroupInputSchema,
   TransportCreateGroupResultSchema,
+  TransportFetchHistoryInputSchema,
+  TransportFetchHistoryResultSchema,
   TransportInboundMessageEventPayloadSchema,
   TransportKnownChatsEventPayloadSchema,
   TransportPushEventSchema,
@@ -204,7 +206,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
     expect(verifyHandshakeHmac(secret, response.slotId, response.nonce, 'not-hex')).toBe(false);
   });
 
-  it('enumerates all 12 RPC commands and 7 push events and validates DTOs', () => {
+  it('enumerates all 13 RPC commands and 7 push events and validates DTOs', () => {
     expect(RPC_COMMAND_NAMES).toEqual([
       'connect',
       'disconnect',
@@ -218,6 +220,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
       'tombstoneOutbox',
       'wipeAuth',
       'createGroup',
+      'fetchHistory',
     ]);
     expect(RPC_EVENT_NAMES).toEqual([
       'qr',
@@ -272,6 +275,71 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
         result: createGroupResult,
       }).ok,
     ).toBe(true);
+
+    const fetchHistoryCmd = RpcCommandRequestSchema.parse({
+      type: 'command',
+      requestId: 'req-history-1',
+      command: 'fetchHistory',
+      params: {
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 50,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 1_766_000_000_000 },
+      },
+    });
+    expect(fetchHistoryCmd.command).toBe('fetchHistory');
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 0,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 201,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 10,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: -1 },
+      }).success,
+    ).toBe(false);
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 10,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0, extra: 1 },
+      }).success,
+    ).toBe(false);
+
+    const fetchHistoryResult = { received: 3 };
+    expect(TransportFetchHistoryResultSchema.parse(fetchHistoryResult)).toEqual(
+      fetchHistoryResult,
+    );
+    expect(TransportFetchHistoryResultSchema.safeParse({ received: -1 }).success).toBe(false);
+    expect(
+      TransportFetchHistoryResultSchema.safeParse({ received: 1, extra: true }).success,
+    ).toBe(false);
+    expect(
+      RpcCommandResponseSchema.parse({
+        type: 'response',
+        requestId: 'req-history-1',
+        ok: true,
+        result: fetchHistoryResult,
+      }),
+    ).toMatchObject({ ok: true, result: { received: 3 } });
+    expect(
+      RpcCommandResponseSchema.safeParse({
+        type: 'response',
+        requestId: 'req-history-1',
+        ok: true,
+        result: { received: 'three' },
+      }).success,
+    ).toBe(false);
 
     const evt = RpcPushEventSchema.parse({
       type: 'event',

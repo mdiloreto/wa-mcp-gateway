@@ -630,4 +630,59 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
       store.close();
     }
   });
+
+  it('returns the oldest stored message per alias by WhatsApp timestamp for history backfill anchors', () => {
+    const { store } = createTestStore();
+    try {
+      store.accounts.create({ id: 'acc_1', displayName: 'Primary', slotId: 'slot-1' });
+      const alias = store.aliases.create({
+        accountId: 'acc_1',
+        alias: 'finance',
+        jid: '15559990000@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Finance',
+      });
+      const other = store.aliases.create({
+        accountId: 'acc_1',
+        alias: 'other',
+        jid: '15559991111@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Other',
+      });
+
+      expect(store.messages.getOldestForAlias('acc_1', alias.id)).toBeNull();
+
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: alias.id,
+        messageId: 'msg-newer',
+        direction: 'outbound',
+        timestamp: '2026-06-02T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'newer' }),
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: alias.id,
+        messageId: 'msg-oldest',
+        direction: 'inbound',
+        timestamp: '2026-06-01T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'oldest' }),
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: other.id,
+        messageId: 'msg-other',
+        direction: 'inbound',
+        timestamp: '2026-05-01T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'other alias' }),
+      });
+
+      const oldest = store.messages.getOldestForAlias('acc_1', alias.id);
+      expect(oldest?.messageId).toBe('msg-oldest');
+      expect(oldest?.direction).toBe('inbound');
+      expect(oldest?.timestamp).toBe('2026-06-01T00:00:00.000Z');
+    } finally {
+      store.close();
+    }
+  });
 });

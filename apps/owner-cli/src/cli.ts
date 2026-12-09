@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   ALLOWED_MEDIA_MIME_TYPES,
+  DEFAULT_CHAT_BACKFILL_COUNT,
   DEFAULT_DOCTOR_PROFILE,
   DoctorProfileSchema,
   GatewayError,
+  MAX_CHAT_BACKFILL_COUNT,
   MAX_GROUP_PARTICIPANTS_COUNT,
   MAX_GROUP_SUBJECT_LENGTH,
   MAX_MANDATE_RATE_COUNT,
@@ -22,6 +24,7 @@ import {
   type AccountRole,
   type Mandate,
   type MandateRateLimit,
+  type OwnerChatBackfillResponse,
   type OwnerChatsListResponse,
   type OwnerMandateMutationResponse,
 } from '@wa-mcp-gateway/core-contracts';
@@ -124,6 +127,7 @@ const VALUE_FLAGS = new Set([
   'alias-id',
   'jid',
   'alt-jid',
+  'count',
   'profiles',
   'profile',
   'approval-default',
@@ -173,6 +177,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'allowlisted',
   ]),
   'chats list': new Set(['account']),
+  'chats backfill': new Set([...STEPUP_FLAGS, 'account', 'alias', 'count']),
   'alias add': new Set([
     ...STEPUP_FLAGS,
     'account',
@@ -802,6 +807,10 @@ function formatHumanChatsList(data: OwnerChatsListResponse): string {
   return `${lines.join('\n')}\n`;
 }
 
+function formatHumanChatBackfill(data: OwnerChatBackfillResponse): string {
+  return `Backfill for alias '${data.alias}' on account '${data.accountId}': requested ${String(data.requested)}, received ${String(data.received)} (anchor: ${data.anchor}).\n`;
+}
+
 function formatHumanMandateMutation(data: OwnerMandateMutationResponse): string {
   const lines = [JSON.stringify(data, null, 2)];
   if (data.warnings !== undefined && data.warnings.length > 0) {
@@ -907,6 +916,7 @@ export async function runOwnerCli(
         '  account add|update|list|link|unlink    Manage accounts, roles (bot|personal), and online transport slots',
         '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
         '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
+        '  chats backfill                         Fetch older messages for one registered alias chat (step-up gated)',
         '  alias add|update|remove|list           Manage WhatsApp recipient/group aliases',
         '  policy set|get                         Configure account/alias policy profiles',
         '  mandate create|renew|revoke|list       Manage token-bound outbound mandates',
@@ -930,6 +940,10 @@ export async function runOwnerCli(
         '    --allowlisted                        Optionally mark created group alias as allowlisted',
         '  chats list:',
         '    --account <id>                       Account ID whose known chats should be listed',
+        '  chats backfill:',
+        '    --account <id>                       Linked account ID owning the alias',
+        '    --alias <aliasName>                  Registered alias chat to backfill',
+        `    --count <n>                          Messages to request (1..${MAX_CHAT_BACKFILL_COUNT}, default ${DEFAULT_CHAT_BACKFILL_COUNT})`,
         '  alias add|update:',
         '    --alt-jid <jid>                      Secondary DM JID(s) (repeatable or comma-separated; DM aliases only)',
         '  mandate create|renew:',
@@ -1343,7 +1357,7 @@ export async function runOwnerCli(
     }
 
     // ------------------------------------------------------------------------
-    // chats list (owner-only synced known chat/group discovery)
+    // chats list | backfill (owner-only synced chat discovery + on-demand history)
     // ------------------------------------------------------------------------
     if (group === 'chats') {
       if (action === 'list') {
@@ -1360,6 +1374,45 @@ export async function runOwnerCli(
           })),
         };
         return emitSuccess(sanitized, formatHumanChatsList(sanitized));
+      }
+
+      if (action === 'backfill') {
+        assertAllowedFlags(parsed, 'chats backfill');
+        const accountId = requireFlag(parsed, 'account');
+        const alias = requireFlag(parsed, 'alias');
+        if (alias.length > 128 || hasAsciiControlChar(alias)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Backfill --alias must be 1..128 characters without control characters',
+            { field: 'alias' },
+          );
+        }
+        const rawCount = getFlag(parsed, 'count');
+        const count = rawCount !== undefined ? Number(rawCount) : DEFAULT_CHAT_BACKFILL_COUNT;
+        if (!Number.isInteger(count) || count < 1 || count > MAX_CHAT_BACKFILL_COUNT) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Backfill --count must be an integer between 1 and ${MAX_CHAT_BACKFILL_COUNT}`,
+            { field: 'count' },
+          );
+        }
+
+        const stepUpRes = await resolveStepUpCredential(client, parsed, 'chat:backfill', {
+          accountId,
+          alias,
+          count,
+        });
+        if (stepUpRes.kind === 'oob_sent') {
+          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        }
+
+        const data = await client.post<OwnerChatBackfillResponse>('/owner/chats/backfill', {
+          accountId,
+          alias,
+          count,
+          ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
+        });
+        return emitSuccess(data, formatHumanChatBackfill(data));
       }
 
       throw new GatewayError('ERR_VALIDATION', `Unknown chats subcommand '${String(action)}'`);

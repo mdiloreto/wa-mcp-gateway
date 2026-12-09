@@ -9,6 +9,7 @@ import {
   MandateApprovalModeSchema,
   OutboxStatusSchema,
   OwnerAccountUpdateBodySchema,
+  OwnerChatBackfillBodySchema,
   OwnerGroupCreateBodySchema,
   OwnerMandateCreateBodySchema,
   OwnerMandateRenewBodySchema,
@@ -360,6 +361,21 @@ export class OwnerSocketServer {
           stepUp: body.stepUp,
         });
         sendJson(res, 201, created);
+        return;
+      }
+
+      // POST /owner/chats/backfill
+      if (method === 'POST' && pathname === '/owner/chats/backfill') {
+        const body = OwnerChatBackfillBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const backfilled = await this.core.backfillChatHistory({
+          accountId: body.accountId,
+          alias: body.alias,
+          ...(body.count !== undefined ? { count: body.count } : {}),
+          stepUp: body.stepUp,
+        });
+        sendJson(res, 200, backfilled);
         return;
       }
 

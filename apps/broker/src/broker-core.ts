@@ -1,10 +1,14 @@
 import { statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import {
   GATEWAY_CAPABILITIES,
   GatewayError,
+  DEFAULT_CHAT_BACKFILL_COUNT,
   MAX_AGENT_MEDIA_BYTES,
+  MAX_CHAT_BACKFILL_COUNT,
   MAX_GROUP_PARTICIPANTS_COUNT,
   MAX_GROUP_SUBJECT_LENGTH,
+  OwnerChatBackfillResponseSchema,
   OwnerGroupCreateResponseSchema,
   PN_JID_DOMAIN,
   QUOTED_MESSAGE_ID_REGEX,
@@ -31,6 +35,7 @@ import {
   type OutboxApprovalReason,
   type OutboxStatus,
   type OutboxStatusView,
+  type OwnerChatBackfillResponse,
   type OwnerChatsListResponse,
   type OwnerGroupCreateResponse,
   type OwnerMandateMutationResponse,
@@ -1524,6 +1529,110 @@ export class BrokerCore {
         { groupJid: group.groupJid },
       );
     }
+  }
+
+  /**
+   * Owner-gated on-demand history backfill for ONE registered alias chat. The transport
+   * emits fetched messages through the normal inbound pipeline, so alias resolution, self-chat
+   * drop, and message-id dedupe all stay in force.
+   */
+  public async backfillChatHistory(input: {
+    readonly accountId: string;
+    readonly alias: string;
+    readonly count?: number;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): Promise<OwnerChatBackfillResponse> {
+    const alias = input.alias.trim();
+    if (alias.length === 0 || alias.length > 128 || hasAsciiControlChar(alias)) {
+      throw new GatewayError('ERR_VALIDATION', 'Chat alias name must be between 1 and 128 characters', {
+        field: 'alias',
+      });
+    }
+
+    const count = input.count ?? DEFAULT_CHAT_BACKFILL_COUNT;
+    if (!Number.isInteger(count) || count < 1 || count > MAX_CHAT_BACKFILL_COUNT) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Backfill count must be an integer between 1 and ${MAX_CHAT_BACKFILL_COUNT}`,
+        { field: 'count' },
+      );
+    }
+
+    this.stepUp.verifyOperationStepUp({
+      operation: 'chat:backfill',
+      params: { accountId: input.accountId, alias, count },
+      stepUp: input.stepUp,
+    });
+
+    const account = this.store.accounts.getById(input.accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+    }
+    if (!isAccountLinkedForGroupCreate(account) || account.slotId === null) {
+      throw new GatewayError(
+        'ERR_ACCOUNT_NOT_LINKED',
+        `Account '${input.accountId}' must be linked before fetching chat history`,
+      );
+    }
+    if (!this.slotRpc.isSlotOnline(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_OFFLINE', `Slot '${account.slotId}' is offline`);
+    }
+
+    const aliasRecord = this.store.aliases.getByName(account.id, alias);
+    if (aliasRecord === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Alias '${alias}' not found on account '${account.id}'`);
+    }
+
+    const oldest = this.store.messages.getOldestForAlias(account.id, aliasRecord.id);
+    let anchor: { messageId: string; fromMe: boolean; timestampMs: number };
+    let anchorKind: 'stored' | 'synthetic';
+    if (oldest !== null) {
+      const parsedTs = Date.parse(oldest.timestamp);
+      anchor = {
+        messageId: oldest.messageId,
+        fromMe: oldest.direction === 'outbound',
+        timestampMs: Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : Date.now(),
+      };
+      anchorKind = 'stored';
+    } else {
+      // No stored message exists to anchor on. A synthetic key is best-effort: whether the
+      // phone honours it is being verified live, so this branch stays deliberately small.
+      anchor = {
+        messageId: randomBytes(10).toString('hex').toUpperCase(),
+        fromMe: true,
+        timestampMs: Date.now(),
+      };
+      anchorKind = 'synthetic';
+    }
+
+    const { received } = await this.slotRpc.fetchHistory(account.slotId, {
+      remoteJid: aliasRecord.jid,
+      count,
+      anchor,
+    });
+
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'chat_history_backfill',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: account.id,
+      metadata: {
+        aliasId: aliasRecord.id,
+        alias,
+        requested: count,
+        received,
+        anchor: anchorKind,
+      },
+    });
+
+    return OwnerChatBackfillResponseSchema.parse({
+      accountId: account.id,
+      alias,
+      requested: count,
+      received,
+      anchor: anchorKind,
+    });
   }
 
   public ownerListAccounts(): {
