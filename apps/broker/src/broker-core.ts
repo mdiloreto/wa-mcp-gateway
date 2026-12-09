@@ -480,10 +480,22 @@ export class BrokerCore {
     if (account === null || (account.status !== 'connected' && account.status !== 'connecting')) {
       return;
     }
-    this.store.accounts.update(account.id, {
-      status: 'disconnected',
-      disconnectReason: 'slot_offline',
-    });
+    try {
+      this.store.accounts.update(account.id, {
+        status: 'disconnected',
+        disconnectReason: 'slot_offline',
+      });
+    } catch (err) {
+      this.logger.error(
+        {
+          slotId,
+          accountId: account.id,
+          err: err instanceof Error ? err.message : 'unknown',
+        },
+        'Failed to mark account disconnected after its slot went offline',
+      );
+      return;
+    }
     this.store.audit.append({
       severity: 'warn',
       eventType: 'account_disconnected',
