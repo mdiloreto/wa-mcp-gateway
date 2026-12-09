@@ -20,6 +20,7 @@
     "typecheck": "tsc -b --emitDeclarationOnly",
     "lint": "eslint .",
     "check:pii": "node scripts/check-pii.mjs",
+    "audit:public": "node scripts/audit-public-release.mjs",
     "test": "vitest run",
     "test:sandbox": "node scripts/test-sandbox.mjs"
   },
