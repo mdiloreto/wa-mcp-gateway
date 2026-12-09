@@ -30,6 +30,7 @@ export interface TransportRpcWorkerOptions {
   readonly transport: AccountTransport;
   readonly logger?: Logger;
   readonly handshakeTimeoutMs?: number;
+  readonly onConnectionLost?: () => void;
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -62,6 +63,7 @@ export class TransportRpcWorker {
   private readonly transport: AccountTransport;
   private readonly logger: Logger;
   private readonly handshakeTimeoutMs: number;
+  private readonly onConnectionLost: (() => void) | undefined;
 
   private readonly decoder = new RpcFrameDecoder();
   private readonly inboundStreams = new Map<string, InboundBlobStreamChannel>();
@@ -83,6 +85,7 @@ export class TransportRpcWorker {
     this.transport = options.transport;
     this.logger = options.logger ?? createRedactedTransportLogger();
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.onConnectionLost = options.onConnectionLost;
   }
 
   public isAuthenticated(): boolean {
@@ -124,6 +127,7 @@ export class TransportRpcWorker {
       });
 
       sock.on('close', () => {
+        const wasAuthenticated = this.authenticated;
         this.authenticated = false;
         this.detachTransportEvents();
         const closeErr = new GatewayError('ERR_SLOT_OFFLINE', 'Broker RPC connection closed');
@@ -131,6 +135,9 @@ export class TransportRpcWorker {
         this.abortAllInboundStreams(closeErr);
         if (this.socket === sock) {
           this.socket = null;
+        }
+        if (wasAuthenticated && !this.stopped) {
+          this.onConnectionLost?.();
         }
       });
     });

@@ -15,6 +15,7 @@ export * from './rpc-client.js';
 export interface StartedTransportWorker {
   readonly transport: BaileysAccountTransport;
   readonly rpcWorker: TransportRpcWorker;
+  readonly brokerLost: Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -31,6 +32,11 @@ export async function startTransportWorker(
     ...transportOverrides,
   });
 
+  let resolveBrokerLost: () => void = () => undefined;
+  const brokerLost = new Promise<void>((resolve) => {
+    resolveBrokerLost = resolve;
+  });
+
   const rpcWorker = new TransportRpcWorker({
     slotId: config.slotId,
     brokerHost: config.brokerHost,
@@ -39,6 +45,7 @@ export async function startTransportWorker(
     transport,
     logger,
     handshakeTimeoutMs: config.handshakeTimeoutMs,
+    onConnectionLost: resolveBrokerLost,
   });
 
   try {
@@ -51,6 +58,7 @@ export async function startTransportWorker(
   return {
     transport,
     rpcWorker,
+    brokerLost,
     async stop(): Promise<void> {
       await rpcWorker.stop();
       await transport.close();
@@ -65,17 +73,30 @@ async function runMain(): Promise<void> {
   const worker = await startTransportWorker(config, { logger });
   logger.info({ slotId: config.slotId }, 'Transport worker authenticated to broker RPC (idle until bound)');
 
-  const shutdown = async (signal: string): Promise<void> => {
+  let shuttingDown = false;
+  const shutdown = async (signal: string, exitCode: number): Promise<void> => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     logger.info({ slotId: config.slotId, signal }, 'Shutting down transport worker');
     await worker.stop();
-    process.exit(0);
+    process.exit(exitCode);
   };
 
   process.once('SIGTERM', () => {
-    void shutdown('SIGTERM');
+    void shutdown('SIGTERM', 0);
   });
   process.once('SIGINT', () => {
-    void shutdown('SIGINT');
+    void shutdown('SIGINT', 0);
+  });
+
+  void worker.brokerLost.then(() => {
+    logger.warn(
+      { slotId: config.slotId },
+      'Broker RPC session lost; exiting so the container restarts',
+    );
+    void shutdown('broker-lost', 1);
   });
 }
 
