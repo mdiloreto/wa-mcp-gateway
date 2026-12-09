@@ -2,13 +2,17 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import {
+  AccountRoleSchema,
   AccountStatusSchema,
   AliasTypeSchema,
   GatewayError,
-  MandateActionSchema,
   MandateApprovalModeSchema,
-  MandateRateLimitSchema,
   OutboxStatusSchema,
+  OwnerAccountUpdateBodySchema,
+  OwnerGroupCreateBodySchema,
+  OwnerMandateCreateBodySchema,
+  OwnerMandateRenewBodySchema,
+  OwnerStepUpCredentialSchema,
   PolicyProfileSchema,
   TokenScopeSchema,
 } from '@wa-mcp-gateway/core-contracts';
@@ -22,11 +26,7 @@ export const DEFAULT_OWNER_SOCKET_PATH = '/run/wa-gateway/owner.sock';
 const MAX_OWNER_CONTROL_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_OWNER_MEDIA_BODY_BYTES = 96 * 1024 * 1024; // ~64 MiB decoded base64 + JSON envelope
 
-const StepUpCredentialSchema = z.strictObject({
-  challengeId: z.string().min(1),
-  code: z.string().min(1).optional(),
-  passphrase: z.string().min(1).optional(),
-});
+const StepUpCredentialSchema = OwnerStepUpCredentialSchema;
 
 const FactorEnrollSchema = z.discriminatedUnion('factorType', [
   z.strictObject({
@@ -65,6 +65,7 @@ const OwnerEnrollFactorBodySchema = z.strictObject({
 const OwnerAccountAddBodySchema = z.strictObject({
   id: z.string().min(1).max(128),
   displayName: z.string().min(1).max(128).optional(),
+  role: AccountRoleSchema.optional(),
   slotId: z.string().min(1).optional(),
   pnJid: z.string().min(1).nullable().optional(),
   lidJid: z.string().min(1).nullable().optional(),
@@ -125,31 +126,6 @@ const OwnerPolicySetBodySchema = z.strictObject({
   stepUp: StepUpCredentialSchema.optional(),
 });
 
-const OwnerMandateCreateBodySchema = z.strictObject({
-  accountId: z.string().min(1),
-  tokenIds: z.array(z.string().min(1)).min(1),
-  aliasIds: z.array(z.string().min(1)).min(1),
-  actions: z.array(MandateActionSchema).min(1),
-  budgetTotal: z.number().int().min(0),
-  expiresAt: z.string().min(1),
-  approvalMode: MandateApprovalModeSchema.optional(),
-  rateLimit: MandateRateLimitSchema.nullable().optional(),
-  stepUp: StepUpCredentialSchema.optional(),
-});
-
-const OwnerMandateRenewBodySchema = z.strictObject({
-  tokenIds: z.array(z.string().min(1)).min(1).optional(),
-  aliasIds: z.array(z.string().min(1)).min(1).optional(),
-  actions: z.array(MandateActionSchema).min(1).optional(),
-  budgetTotal: z.number().int().min(0).optional(),
-  expiresAt: z.string().min(1),
-  approvalMode: MandateApprovalModeSchema.optional(),
-  rateLimit: MandateRateLimitSchema.nullable().optional(),
-  clearRateLimit: z.boolean().optional(),
-  revokePrevious: z.boolean().optional(),
-  stepUp: StepUpCredentialSchema.optional(),
-});
-
 const OwnerTokenIssueBodySchema = z.strictObject({
   name: z.string().min(1).max(128),
   accountIds: z.array(z.string().min(1)),
@@ -187,6 +163,8 @@ export interface OwnerSocketServerOptions {
   readonly socketPath?: string;
 }
 
+const ACCOUNT_ID_REGEX = /^\/owner\/accounts\/([^/]+)$/;
+const ACCOUNT_CHATS_REGEX = /^\/owner\/accounts\/([^/]+)\/chats$/;
 const ACCOUNT_LINK_REGEX = /^\/owner\/accounts\/([^/]+)\/link$/;
 const ACCOUNT_UNLINK_REGEX = /^\/owner\/accounts\/([^/]+)\/unlink$/;
 const ACCOUNT_IDENTITY_REGEX = /^\/owner\/accounts\/([^/]+)\/identity$/;
@@ -254,6 +232,10 @@ export class OwnerSocketServer {
     }
   }
 
+  public async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    return this.handleRequest(req, res);
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const method = (req.method ?? 'GET').toUpperCase();
@@ -319,6 +301,7 @@ export class OwnerSocketServer {
         const account = this.core.ownerAddAccount({
           id: body.id,
           ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+          ...(body.role !== undefined ? { role: body.role } : {}),
           ...(body.slotId !== undefined ? { slotId: body.slotId } : {}),
           ...(body.pnJid !== undefined ? { pnJid: body.pnJid } : {}),
           ...(body.lidJid !== undefined ? { lidJid: body.lidJid } : {}),
@@ -330,6 +313,53 @@ export class OwnerSocketServer {
       // GET /owner/accounts
       if (method === 'GET' && pathname === '/owner/accounts') {
         sendJson(res, 200, this.core.ownerListAccounts());
+        return;
+      }
+
+      // PATCH /owner/accounts/:id
+      if (method === 'PATCH') {
+        const accountMatch = ACCOUNT_ID_REGEX.exec(pathname);
+        if (accountMatch?.[1] !== undefined) {
+          const accountId = decodeURIComponent(accountMatch[1]);
+          const body = OwnerAccountUpdateBodySchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+          );
+          const account = this.core.ownerUpdateAccount({
+            accountId,
+            ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+            ...(body.role !== undefined ? { role: body.role } : {}),
+            stepUp: body.stepUp,
+          });
+          sendJson(res, 200, { account });
+          return;
+        }
+      }
+
+      // GET /owner/accounts/:id/chats
+      if (method === 'GET') {
+        const chatsMatch = ACCOUNT_CHATS_REGEX.exec(pathname);
+        if (chatsMatch?.[1] !== undefined) {
+          const accountId = decodeURIComponent(chatsMatch[1]);
+          sendJson(res, 200, this.core.ownerListKnownChats(accountId));
+          return;
+        }
+      }
+
+      // POST /owner/groups
+      if (method === 'POST' && pathname === '/owner/groups') {
+        const body = OwnerGroupCreateBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const created = await this.core.ownerCreateGroup({
+          accountId: body.accountId,
+          subject: body.subject,
+          ...(body.participants !== undefined ? { participants: body.participants } : {}),
+          alias: body.alias,
+          ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
+          ...(body.allowlisted !== undefined ? { allowlisted: body.allowlisted } : {}),
+          stepUp: body.stepUp,
+        });
+        sendJson(res, 201, created);
         return;
       }
 
@@ -483,7 +513,7 @@ export class OwnerSocketServer {
         const body = OwnerMandateCreateBodySchema.parse(
           await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
         );
-        const mandate = this.core.ownerCreateMandate({
+        const result = this.core.ownerCreateMandateWithPolicy({
           accountId: body.accountId,
           tokenIds: body.tokenIds,
           aliasIds: body.aliasIds,
@@ -492,9 +522,18 @@ export class OwnerSocketServer {
           expiresAt: body.expiresAt,
           ...(body.approvalMode !== undefined ? { approvalMode: body.approvalMode } : {}),
           ...(body.rateLimit !== undefined ? { rateLimit: body.rateLimit } : {}),
+          ...(body.allowMultiAliasPersonal !== undefined
+            ? { allowMultiAliasPersonal: body.allowMultiAliasPersonal }
+            : {}),
+          ...(body.allowUnthrottledPersonal !== undefined
+            ? { allowUnthrottledPersonal: body.allowUnthrottledPersonal }
+            : {}),
           stepUp: body.stepUp,
         });
-        sendJson(res, 201, { mandate });
+        sendJson(res, 201, {
+          mandate: result.mandate,
+          ...(result.warnings.length > 0 ? { warnings: result.warnings } : {}),
+        });
         return;
       }
 
@@ -536,7 +575,7 @@ export class OwnerSocketServer {
           const body = OwnerMandateRenewBodySchema.parse(
             await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
           );
-          const mandate = this.core.ownerRenewMandate({
+          const result = this.core.ownerRenewMandateWithPolicy({
             previousMandateId,
             ...(body.tokenIds !== undefined ? { tokenIds: body.tokenIds } : {}),
             ...(body.aliasIds !== undefined ? { aliasIds: body.aliasIds } : {}),
@@ -547,9 +586,18 @@ export class OwnerSocketServer {
             ...(body.rateLimit !== undefined ? { rateLimit: body.rateLimit } : {}),
             ...(body.clearRateLimit !== undefined ? { clearRateLimit: body.clearRateLimit } : {}),
             ...(body.revokePrevious !== undefined ? { revokePrevious: body.revokePrevious } : {}),
+            ...(body.allowMultiAliasPersonal !== undefined
+              ? { allowMultiAliasPersonal: body.allowMultiAliasPersonal }
+              : {}),
+            ...(body.allowUnthrottledPersonal !== undefined
+              ? { allowUnthrottledPersonal: body.allowUnthrottledPersonal }
+              : {}),
             stepUp: body.stepUp,
           });
-          sendJson(res, 201, { mandate });
+          sendJson(res, 201, {
+            mandate: result.mandate,
+            ...(result.warnings.length > 0 ? { warnings: result.warnings } : {}),
+          });
           return;
         }
       }
@@ -732,6 +780,21 @@ export class OwnerSocketServer {
     accountId: string,
     body: z.infer<typeof OwnerAccountLinkBodySchema>,
   ): Promise<void> {
+    const acceptHeader = typeof req.headers.accept === 'string' ? req.headers.accept.toLowerCase() : '';
+    const useSse = acceptHeader.includes('text/event-stream');
+    const formatStreamEvent = (ev: AccountLinkStreamEvent): string =>
+      useSse ? `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n` : `${JSON.stringify(ev)}\n`;
+    const streamHeaders: Record<string, string> = useSse
+      ? {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          connection: 'keep-alive',
+        }
+      : {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-store',
+        };
+
     if (body.mode === 'pairing_code') {
       const result = await this.core.ownerStartAccountLink({
         accountId,
@@ -740,14 +803,11 @@ export class OwnerSocketServer {
         stepUp: body.stepUp,
       });
       if (body.stream) {
-        res.writeHead(200, {
-          'content-type': 'application/x-ndjson; charset=utf-8',
-          'cache-control': 'no-store',
-        });
+        res.writeHead(200, streamHeaders);
         if (result.pairingCode !== undefined) {
-          res.write(`${JSON.stringify({ type: 'pairingCode', pairingCode: result.pairingCode })}\n`);
+          res.write(formatStreamEvent({ type: 'pairingCode', pairingCode: result.pairingCode }));
         }
-        res.write(`${JSON.stringify({ type: 'done' })}\n`);
+        res.write(formatStreamEvent({ type: 'done' }));
         res.end();
         return;
       }
@@ -777,7 +837,7 @@ export class OwnerSocketServer {
       unsubscribe();
       req.off('close', finishStream);
       if (streamStarted && !res.writableEnded) {
-        res.write(`${JSON.stringify({ type: 'done' })}\n`);
+        res.write(formatStreamEvent({ type: 'done' }));
         res.end();
       }
       resolveWait?.();
@@ -791,7 +851,7 @@ export class OwnerSocketServer {
         bufferedEvents.push(ev);
         return;
       }
-      res.write(`${JSON.stringify(ev)}\n`);
+      res.write(formatStreamEvent(ev));
       if (ev.type === 'qr' || ev.type === 'pairingCode') {
         emittedCount += 1;
         if (emittedCount >= maxEvents) {
@@ -815,12 +875,9 @@ export class OwnerSocketServer {
       throw err;
     }
 
-    // Step-up & slot checks passed; switch to NDJSON server-push stream.
+    // Step-up & slot checks passed; switch to NDJSON/SSE server-push stream.
     streamStarted = true;
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson; charset=utf-8',
-      'cache-control': 'no-store',
-    });
+    res.writeHead(200, streamHeaders);
 
     req.on('close', finishStream);
     timer = setTimeout(finishStream, timeoutMs);

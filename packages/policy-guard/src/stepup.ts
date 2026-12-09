@@ -48,6 +48,8 @@ export const STEP_UP_GATED_OPS = [
   'backup:create',
   'outbox:resolve',
   'stepup:enroll',
+  'group:create',
+  'account:update',
 ] as const;
 
 export type StepUpGatedOp = (typeof STEP_UP_GATED_OPS)[number];

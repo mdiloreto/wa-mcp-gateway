@@ -86,9 +86,9 @@ Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`
 
 | Tool | Required `TokenScope` | Key Parameters | Purpose & Guardrails |
 | --- | --- | --- | --- |
-| `wa_accounts_list` | `read` | *(none)* | Lists accounts authorized for the caller token plus V1.1 `gatewayCapabilities`, `readAliasIds`, and `identityAliasIds`. |
+| `wa_accounts_list` | `read` | *(none)* | Lists accounts authorized for the caller token (including `role: "bot" \| "personal"`) plus V1.1/V1.2 `gatewayCapabilities`, `readAliasIds`, and `identityAliasIds`. |
 | `wa_aliases_list` | `read` | `accountId` | Lists registered DM and group aliases authorized by the caller's `readAliasIds` scope. Never exposes raw JIDs. |
-| `wa_messages_list` | `read` | `accountId`, `aliasId?` \| `aliasIds?`, `cursor?`, `limit?` | Lists up to `100` recent messages wrapped in Unicode-sanitized `untrusted: true` envelopes with `origin`, scoped `participantAliasId`, same-chat `quotedMessageId`, and per-alias `cursorExpired`. |
+| `wa_messages_list` | `read` | `accountId`, `aliasId?` \| `aliasIds?`, `cursor?`, `limit?` | Lists up to `100` recent messages wrapped in Unicode-sanitized `untrusted: true` envelopes (including structured `menuOptions`) with `origin`, scoped `participantAliasId`, same-chat `quotedMessageId`, and per-alias `cursorExpired`. |
 | `wa_messages_wait` | `read` | `accountId`, `aliasId?` \| `aliasIds?`, `cursor?`, `timeoutSeconds?`, `limit?` | Long-polls for new messages after a monotonic cursor (`<= 45s`, `<= 100` messages) with server-side alias filtering and `cursorExpired` gap signaling. Empty timeouts add no new taint; client aborts release waiters immediately. |
 | `wa_outbox_status` | `read` | `accountId`, `outboxId` | Inspects the 11-state delivery lifecycle (`pending_approval` through `read` / `failed` / `cancelled`), scoped to caller principal or `readAliasIds` (oracle-free `ERR_FORBIDDEN`). |
 | `wa_mandates_list` | `mandates:read` | `accountId` | Lists active token-bound mandates, permitted actions, remaining budgets, rolling `rateLimit` / `rateUsedInWindow`, `expiringSoon`, `lowBudget`, and approval modes. |
@@ -103,7 +103,23 @@ Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`
 
 ## Quickstart
 
-### Prerequisites
+### Desktop / Easy Mode (macOS, Windows & Linux Docker Desktop)
+
+Running on a personal macOS, Windows (WSL2 / Docker Desktop), or Linux workstation? Use the cross-platform **`deploy/desktop/compose.desktop.yaml`** profile instead of `deploy/sandbox/compose.yaml`:
+
+- Preserves every container, network, egress-proxy, SQLite WAL named-volume, `read-only` default, mandate, and `ERR_SECRET_TRIPWIRE` invariant while avoiding WAL-unsafe host mounts (`virtiofs`/`grpcfuse`/`9p`/`SMB`).
+- Offers an **opt-in** loopback-only Owner HTTP Bridge (`--profile owner-bridge`, `127.0.0.1:8790`, disabled by default) for local Control Center UIs and host `wa-owner --bridge-url` workflows, plus `wa-owner doctor --profile desktop --json` with explicit shared-OS-user and `ptrace_scope` tradeoff warnings.
+- Supports `bot` vs `personal` account roles (with conservative personal-account mandate defaults), step-up-gated `wa-owner group create`, and owner-only `wa-owner chats list`.
+
+```bash
+./deploy/sandbox/generate-slot-secrets.sh --slots 3
+docker compose -f deploy/desktop/compose.desktop.yaml --profile slot-1 up -d --build
+# Add `--profile owner-bridge` only when opting in to the loopback Owner HTTP Bridge
+```
+
+See **[`docs/desktop-setup.md`](docs/desktop-setup.md)** for full macOS/Windows/Linux setup, security tradeoffs, and Owner HTTP Bridge pairing instructions.
+
+### Prerequisites (Hardened Linux Profile)
 
 - **Linux host** with **Docker Engine >= 28** and Docker Compose v2/v5
 - **Node.js `26.x`** on the host (for building and running host-installed `wa-owner` and `wa-mcp-stdio`)
@@ -269,6 +285,7 @@ bearer_token_env_var = "WA_MCP_TOKEN"
 | [`docs/mcp-clients.md`](docs/mcp-clients.md) | Copy-paste Streamable HTTP and `stdio` bridge configs for Claude Code, Codex CLI, OpenCode, and Hermes |
 | [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 28-code error registry, V1.1 agent-mesh contracts, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
 | [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, verified `sbx v0.47+` microVM end-to-end packaging, secret rotation, and `VACUUM INTO` backup/restore |
+| [`docs/desktop-setup.md`](docs/desktop-setup.md) | Cross-platform Docker Desktop profile (`deploy/desktop/compose.desktop.yaml`) for macOS/Windows/Linux, Desktop vs Hardened security tradeoffs, opt-in Owner HTTP Bridge pairing, `wa-owner doctor --profile desktop`, `bot` vs `personal` roles, `group create`, and `chats list` |
 
 ### Workspace Layout
 
@@ -285,6 +302,7 @@ apps/
   egress-proxy/        Audited HTTP CONNECT :443 allowlist proxy (whatsapp.com/whatsapp.net, global unicast IPs)
   owner-cli/           Host-installed wa-owner CLI & host isolation doctor
 deploy/sandbox/        Hardened Docker Compose stack, slot-secret generator, and verified sbx v0.47+ microVM manifests
+deploy/desktop/        Cross-platform Docker Desktop Compose profile (WAL-safe named volumes, opt-in owner-bridge)
 openspec/specs/        Canonical V1 capability specifications (validated strictly in CI)
 ```
 

@@ -1,11 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  ACCOUNT_ROLES,
+  AccountRoleSchema,
+  AccountSchema,
+  AgentAccountSummarySchema,
   AgentAliasSchema,
   AgentMessageSchema,
   AliasSchema,
+  DEFAULT_ACCOUNT_ROLE,
+  DEFAULT_DOCTOR_PROFILE,
+  DOCTOR_PROFILES,
+  DoctorProfileSchema,
   E164Schema,
+  GATEWAY_CAPABILITIES,
   GATEWAY_V1_1_CAPABILITIES,
+  GATEWAY_V1_2_CAPABILITIES,
+  GatewayCapabilitySchema,
   GatewayError,
   MANDATE_EXPIRING_SOON_DAYS,
   MANDATE_LOW_BUDGET_RATIO,
@@ -19,11 +30,27 @@ import {
   MIN_MANDATE_RATE_PERIOD_SECONDS,
   MandateRateLimitSchema,
   MandateSchema,
+  OwnerAccountUpdateBodySchema,
+  OwnerChatsListResponseSchema,
+  OwnerCreatedGroupSchema,
+  OwnerGroupCreateBodySchema,
+  OwnerGroupCreateResponseSchema,
+  OwnerKnownChatSchema,
+  OwnerMandateCreateBodySchema,
+  OwnerMandateMutationResponseSchema,
+  OwnerMandateRenewBodySchema,
+  PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   QUOTED_MESSAGE_ID_REGEX,
   TOKEN_SCOPES,
   TOKEN_SCOPE_TOOL_MAP,
   TOOL_REQUIRED_SCOPE_MAP,
   TokenIntrospectResponseSchema,
+  TransportCreateGroupInputSchema,
+  TransportCreateGroupResultSchema,
+  TransportKnownChatItemSchema,
+  TransportKnownChatsEventPayloadSchema,
+  UntrustedMenuOptionSchema,
+  UntrustedMenuOptionsSchema,
   WaAccountsListOutputSchema,
   WaMenuReplyOutputSchema,
   WaMessagesListInputSchema,
@@ -41,10 +68,13 @@ import {
   hasScopeForTool,
   isSelfChatJid,
   isTaintingScopeSet,
+  normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
   resolveRequestedAliasFilter,
+  sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
+  type AccountRole,
 } from '../src/index.js';
 
 describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers', () => {
@@ -623,6 +653,306 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
         approvalReason: 'default_policy',
         replayed: false,
       });
+    }
+  });
+
+  it('validates V1.2 AccountRoleSchema, normalizeAccountRole, DoctorProfileSchema, and PERSONAL_DEFAULT_MANDATE_RATE_LIMIT', () => {
+    expect(ACCOUNT_ROLES).toEqual(['bot', 'personal']);
+    expect(DEFAULT_ACCOUNT_ROLE).toBe('bot');
+    expect(AccountRoleSchema.parse('bot')).toBe('bot');
+    expect(AccountRoleSchema.parse('personal')).toBe('personal');
+    expect(AccountRoleSchema.safeParse('admin').success).toBe(false);
+
+    expect(normalizeAccountRole()).toBe('bot');
+    expect(normalizeAccountRole(undefined)).toBe('bot');
+    expect(normalizeAccountRole(null)).toBe('bot');
+    expect(normalizeAccountRole('bot')).toBe('bot');
+    expect(normalizeAccountRole('personal')).toBe('personal');
+    try {
+      normalizeAccountRole('admin' as AccountRole);
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+    }
+
+    expect(DOCTOR_PROFILES).toEqual(['hardened', 'desktop']);
+    expect(DEFAULT_DOCTOR_PROFILE).toBe('hardened');
+    expect(DoctorProfileSchema.parse('hardened')).toBe('hardened');
+    expect(DoctorProfileSchema.parse('desktop')).toBe('desktop');
+    expect(DoctorProfileSchema.safeParse('custom').success).toBe(false);
+
+    expect(PERSONAL_DEFAULT_MANDATE_RATE_LIMIT).toEqual({ count: 5, periodSeconds: 3600 });
+    expect(MandateRateLimitSchema.parse(PERSONAL_DEFAULT_MANDATE_RATE_LIMIT)).toEqual({
+      count: 5,
+      periodSeconds: 3600,
+    });
+
+    const ownerAccount = {
+      id: 'acct_personal',
+      slotId: 'slot-1',
+      displayName: 'Personal Account',
+      role: 'personal',
+      status: 'connected',
+      policyProfiles: ['read-only'],
+      pnJid: '15550101001@s.whatsapp.net',
+      lidJid: null,
+      linkedAt: '2026-12-08T00:00:00.000Z',
+      createdAt: '2026-12-08T00:00:00.000Z',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+    };
+    expect(AccountSchema.parse(ownerAccount)).toEqual(ownerAccount);
+    expect(AccountSchema.parse({ ...ownerAccount, role: 'bot' }).role).toBe('bot');
+    expect(AccountSchema.safeParse({ ...ownerAccount, role: 'admin' }).success).toBe(false);
+    expect(AccountSchema.safeParse({ ...ownerAccount, extra: true }).success).toBe(false);
+
+    const agentSummary = {
+      id: 'acct_personal',
+      displayName: 'Personal Account',
+      role: 'personal',
+      status: 'connected',
+      policyProfiles: ['read-only'],
+      linkedAt: '2026-12-08T00:00:00.000Z',
+    };
+    expect(AgentAccountSummarySchema.parse(agentSummary)).toEqual(agentSummary);
+    expect(AgentAccountSummarySchema.parse({ ...agentSummary, role: 'bot' }).role).toBe('bot');
+    expect(AgentAccountSummarySchema.safeParse({ ...agentSummary, role: 'admin' }).success).toBe(
+      false,
+    );
+    expect(
+      AgentAccountSummarySchema.safeParse({
+        ...agentSummary,
+        pnJid: '15550101001@s.whatsapp.net',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates V1.2 AgentMessageSchema.menuOptions strictly and rejects raw JIDs', () => {
+    const menuOptions = sanitizeMenuOptions({
+      menuKind: 'native_flow',
+      options: [
+        {
+          id: 'opt_balance',
+          label: 'Check\u202E Balance',
+          description: 'View\u200B current plan',
+        },
+      ],
+      expiresAtHint: '2026-12-09T00:00:00.000Z',
+    });
+    expect(menuOptions).toBeDefined();
+
+    const msgWithMenu = {
+      messageId: '3EB0MENU1234',
+      accountId: 'acct_bot',
+      aliasId: 'alias_telecom_bot',
+      direction: 'inbound',
+      origin: 'device',
+      timestamp: '2026-12-08T12:00:00.000Z',
+      cursor: 'cur_99',
+      untrusted: true,
+      fields: sanitizeUntrustedInboundFields({ text: 'Choose an option' }),
+      menuOptions,
+    };
+    const parsed = AgentMessageSchema.parse(msgWithMenu);
+    expect(parsed.menuOptions).toEqual({
+      untrusted: true,
+      menuKind: 'native_flow',
+      options: [
+        {
+          id: 'opt_balance',
+          label: { untrusted: true, value: 'Check Balance', truncated: false },
+          description: { untrusted: true, value: 'View current plan', truncated: false },
+        },
+      ],
+      expiresAtHint: '2026-12-09T00:00:00.000Z',
+      truncated: false,
+    });
+
+    expect(
+      AgentMessageSchema.safeParse({
+        ...msgWithMenu,
+        menuOptions: {
+          ...menuOptions,
+          rawJid: '15550101001@s.whatsapp.net',
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates V1.2 Owner DTOs (group create, known chats, account update, mandate personal overrides) and V1.2 gatewayCapabilities', () => {
+    expect(GATEWAY_V1_2_CAPABILITIES).toEqual([
+      'owner_group_create',
+      'structured_menu_options',
+      'account_role_metadata',
+    ]);
+    expect(GATEWAY_CAPABILITIES).toEqual([
+      ...GATEWAY_V1_1_CAPABILITIES,
+      ...GATEWAY_V1_2_CAPABILITIES,
+    ]);
+    expect(GATEWAY_CAPABILITIES).toHaveLength(11);
+    for (const cap of GATEWAY_CAPABILITIES) {
+      expect(GatewayCapabilitySchema.parse(cap)).toBe(cap);
+    }
+    expect(GatewayCapabilitySchema.safeParse('unknown_capability').success).toBe(false);
+
+    const v12AccountsOutput = {
+      accounts: [
+        {
+          id: 'acct_bot',
+          displayName: 'Bot Account',
+          role: 'bot',
+          status: 'connected',
+          policyProfiles: ['read-only'],
+          linkedAt: '2026-12-08T00:00:00.000Z',
+        },
+      ],
+      gatewayCapabilities: [...GATEWAY_CAPABILITIES],
+      readAliasIds: null,
+      identityAliasIds: null,
+    };
+    expect(WaAccountsListOutputSchema.parse(v12AccountsOutput)).toEqual(v12AccountsOutput);
+    expect(
+      WaAccountsListOutputSchema.safeParse({
+        ...v12AccountsOutput,
+        gatewayCapabilities: ['not_a_real_capability'],
+      }).success,
+    ).toBe(false);
+
+    const groupCreateBody = {
+      accountId: 'acct_bot',
+      subject: 'Household Savings',
+      participants: ['+15550101001'],
+      alias: 'alias_savings_group',
+      displayName: 'Household Savings',
+      allowlisted: true,
+    };
+    expect(OwnerGroupCreateBodySchema.parse(groupCreateBody)).toEqual(groupCreateBody);
+    expect(OwnerGroupCreateBodySchema.safeParse({ ...groupCreateBody, extra: 1 }).success).toBe(
+      false,
+    );
+
+    const groupCreateResp = {
+      group: {
+        groupJid: '120363000000000001@g.us',
+        subject: 'Household Savings',
+        participantJids: ['15550101001@s.whatsapp.net'],
+        createdAt: '2026-12-08T12:00:00.000Z',
+      },
+      alias: {
+        id: 'als_savings',
+        accountId: 'acct_bot',
+        alias: 'alias_savings_group',
+        type: 'group',
+        displayName: 'Household Savings',
+        jid: '120363000000000001@g.us',
+        allowlisted: true,
+        createdAt: '2026-12-08T12:00:00.000Z',
+        updatedAt: '2026-12-08T12:00:00.000Z',
+      },
+    };
+    expect(OwnerGroupCreateResponseSchema.parse(groupCreateResp)).toEqual(groupCreateResp);
+    expect(
+      OwnerGroupCreateResponseSchema.safeParse({ ...groupCreateResp, extra: true }).success,
+    ).toBe(false);
+
+    const chatsList = {
+      accountId: 'acct_bot',
+      chats: [
+        {
+          jid: '15550101001@s.whatsapp.net',
+          type: 'dm',
+          displayName: 'Telecom Bot',
+          lastActivityAt: '2026-12-08T11:00:00.000Z',
+          registeredAliasId: 'alias_telecom_bot',
+        },
+        {
+          jid: '120363000000000001@g.us',
+          type: 'group',
+          displayName: 'Household Savings',
+          lastActivityAt: null,
+          registeredAliasId: null,
+        },
+      ],
+    };
+    expect(OwnerChatsListResponseSchema.parse(chatsList)).toEqual(chatsList);
+    expect(
+      OwnerKnownChatSchema.safeParse({
+        jid: '15550101001@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Telecom Bot',
+        extra: 'nope',
+      }).success,
+    ).toBe(false);
+
+    expect(OwnerAccountUpdateBodySchema.parse({ role: 'personal' })).toEqual({ role: 'personal' });
+    expect(OwnerAccountUpdateBodySchema.safeParse({ role: 'admin' }).success).toBe(false);
+
+    const mandateCreate = {
+      accountId: 'acct_personal',
+      tokenIds: ['tok_1'],
+      aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+      actions: ['send:text'],
+      budgetTotal: 10,
+      expiresAt: '2026-12-31T00:00:00.000Z',
+      allowMultiAliasPersonal: true,
+      allowUnthrottledPersonal: false,
+    };
+    expect(OwnerMandateCreateBodySchema.parse(mandateCreate)).toEqual(mandateCreate);
+
+    const mandateRenew = {
+      expiresAt: '2027-01-31T00:00:00.000Z',
+      clearRateLimit: true,
+      allowUnthrottledPersonal: true,
+    };
+    expect(OwnerMandateRenewBodySchema.parse(mandateRenew)).toEqual(mandateRenew);
+
+    const mandateResp = {
+      mandate: {
+        id: 'mnd_personal_1',
+        version: 1,
+        previousMandateId: null,
+        accountId: 'acct_personal',
+        tokenIds: ['tok_1'],
+        aliasIds: ['alias_telecom_bot'],
+        actions: ['send:text'],
+        budgetTotal: 10,
+        budgetRemaining: 10,
+        expiresAt: '2026-12-31T00:00:00.000Z',
+        revokedAt: null,
+        approvalMode: 'auto',
+        rateLimit: { count: 5, periodSeconds: 3600 },
+        createdAt: '2026-12-08T00:00:00.000Z',
+      },
+      warnings: ['personal_account_mandate_risk', 'personal_account_auto_approval'],
+    };
+    expect(OwnerMandateMutationResponseSchema.parse(mandateResp)).toEqual(mandateResp);
+
+    // Every new V1.2 schema exports pure JSON Schema with additionalProperties: false
+    const v12StrictSchemas = [
+      AccountSchema,
+      AgentAccountSummarySchema,
+      AgentMessageSchema,
+      WaAccountsListOutputSchema,
+      UntrustedMenuOptionSchema,
+      UntrustedMenuOptionsSchema,
+      OwnerAccountUpdateBodySchema,
+      OwnerMandateCreateBodySchema,
+      OwnerMandateRenewBodySchema,
+      OwnerMandateMutationResponseSchema,
+      OwnerGroupCreateBodySchema,
+      OwnerCreatedGroupSchema,
+      OwnerGroupCreateResponseSchema,
+      OwnerKnownChatSchema,
+      OwnerChatsListResponseSchema,
+      TransportCreateGroupInputSchema,
+      TransportCreateGroupResultSchema,
+      TransportKnownChatItemSchema,
+      TransportKnownChatsEventPayloadSchema,
+    ];
+    for (const schema of v12StrictSchemas) {
+      const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
+      expect(jsonSchema.type).toBe('object');
+      expect(jsonSchema.additionalProperties).toBe(false);
     }
   });
 });

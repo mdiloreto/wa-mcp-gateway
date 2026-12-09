@@ -1,10 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  GatewayError,
+  MAX_MENU_OPTIONS_COUNT,
+  MAX_MENU_OPTION_DESCRIPTION_LENGTH,
+  MAX_MENU_OPTION_ID_LENGTH,
+  MAX_MENU_OPTION_LABEL_LENGTH,
+  MENU_KINDS,
+  MenuKindSchema,
   UNTRUSTED_FIELD_LIMITS,
   UNTRUSTED_FIELD_NAMES,
   UntrustedInboundFieldsSchema,
+  UntrustedMenuOptionsSchema,
   createUntrustedEnvelopeSchema,
+  sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
   sanitizeUntrustedText,
   wrapUntrustedData,
@@ -110,6 +119,142 @@ describe('untrusted inbound data framing and Unicode sanitization', () => {
         data: { body: 'hi' },
         truncated: false,
         extra: 1,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('sanitizes structured menuOptions (bidi/zero-width/tag strip, NFKC, bounds, truncation, untrusted framing)', () => {
+    expect(MENU_KINDS).toEqual(['buttons', 'list', 'native_flow']);
+    expect(MAX_MENU_OPTIONS_COUNT).toBe(50);
+    for (const kind of MENU_KINDS) {
+      expect(MenuKindSchema.parse(kind)).toBe(kind);
+    }
+
+    const sanitized = sanitizeMenuOptions({
+      menuKind: 'native_flow',
+      options: [
+        {
+          id: 'opt_\u200Bbalance\u0007\u202E',
+          label: '\u202E\u{E0001}\u{E0048}\uFF23heck \uFB01le',
+          description: 'View\u2066 current\uFEFF plan\u200D',
+        },
+        {
+          // Empty after stripping hidden/control characters -> dropped cleanly
+          id: '\u200B\u202E\u0000   ',
+          label: 'Should be skipped',
+        },
+      ],
+      expiresAtHint: '2026-12-09T00:00:00Z\u200B\u0007',
+    });
+
+    expect(sanitized).toBeDefined();
+    expect(UntrustedMenuOptionsSchema.parse(sanitized)).toEqual({
+      untrusted: true,
+      menuKind: 'native_flow',
+      options: [
+        {
+          id: 'opt_balance',
+          label: { untrusted: true, value: 'Check file', truncated: false },
+          description: { untrusted: true, value: 'View current plan', truncated: false },
+        },
+      ],
+      expiresAtHint: '2026-12-09T00:00:00Z',
+      truncated: false,
+    });
+
+    // Caps at MAX_MENU_OPTIONS_COUNT (50) and sets truncated: true
+    const sixtyOptions = Array.from({ length: 60 }, (_, idx) => ({
+      id: `opt_${idx + 1}`,
+      label: `Option ${idx + 1}`,
+    }));
+    const capped = sanitizeMenuOptions({
+      menuKind: 'list',
+      options: sixtyOptions,
+    });
+    expect(capped).toBeDefined();
+    expect(capped?.options).toHaveLength(MAX_MENU_OPTIONS_COUNT);
+    expect(capped?.truncated).toBe(true);
+    expect(UntrustedMenuOptionsSchema.parse(capped)).toEqual(capped);
+
+    // Oversized id (including surrogate-pair emoji), label, and description truncate safely within schema bounds
+    const oversized = sanitizeMenuOptions({
+      menuKind: 'buttons',
+      options: [
+        {
+          id: '😀'.repeat(200),
+          label: 'L'.repeat(MAX_MENU_OPTION_LABEL_LENGTH + 20),
+          description: 'D'.repeat(MAX_MENU_OPTION_DESCRIPTION_LENGTH + 20),
+        },
+      ],
+      expiresAtHint: '9'.repeat(100),
+    });
+    expect(oversized).toBeDefined();
+    expect(oversized?.truncated).toBe(true);
+    expect(oversized?.options[0]?.id.length).toBeLessThanOrEqual(MAX_MENU_OPTION_ID_LENGTH);
+    expect(oversized?.options[0]?.label.truncated).toBe(true);
+    expect(oversized?.options[0]?.description?.truncated).toBe(true);
+    expect(oversized?.expiresAtHint).toHaveLength(64);
+    expect(UntrustedMenuOptionsSchema.parse(oversized)).toEqual(oversized);
+
+    // Re-sanitizing an already-framed UntrustedMenuOptions preserves truncated: true
+    expect(oversized).toBeDefined();
+    if (oversized !== undefined) {
+      const resanitized = sanitizeMenuOptions(oversized);
+      expect(resanitized?.truncated).toBe(true);
+      expect(UntrustedMenuOptionsSchema.parse(resanitized)).toEqual(resanitized);
+    }
+
+    // Zero valid options after stripping controls -> returns undefined safely
+    expect(
+      sanitizeMenuOptions({
+        menuKind: 'buttons',
+        options: [{ id: '\u200B\u202E', label: 'Empty ID' }],
+      }),
+    ).toBeUndefined();
+
+    // Invalid menuKind throws ERR_VALIDATION
+    try {
+      sanitizeMenuOptions({
+        menuKind: 'unknown_kind' as 'buttons',
+        options: [{ id: 'a', label: 'A' }],
+      });
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+    }
+
+    // Strict schema rejects rawJid, untrusted: false, empty options, and > 50 options
+    expect(
+      UntrustedMenuOptionsSchema.safeParse({
+        ...sanitized,
+        rawJid: '15551234567@s.whatsapp.net',
+      }).success,
+    ).toBe(false);
+    expect(
+      UntrustedMenuOptionsSchema.safeParse({
+        ...sanitized,
+        options: [
+          {
+            id: 'opt_1',
+            label: { untrusted: true, value: 'Hi', truncated: false },
+            rawJid: '15551234567@s.whatsapp.net',
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      UntrustedMenuOptionsSchema.safeParse({
+        ...sanitized,
+        untrusted: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      UntrustedMenuOptionsSchema.safeParse({
+        untrusted: true,
+        menuKind: 'buttons',
+        options: [],
+        truncated: false,
       }).success,
     ).toBe(false);
   });

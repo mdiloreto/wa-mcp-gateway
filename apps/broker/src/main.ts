@@ -5,6 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import { z } from 'zod';
 import { createBrokerDaemon, type BrokerDaemonOptions } from './broker.js';
+import type { BrokerEgressHealth } from './broker-core.js';
+import {
+  DEFAULT_OWNER_BRIDGE_HOST,
+  DEFAULT_OWNER_BRIDGE_PAIRING_TTL_MS,
+  DEFAULT_OWNER_BRIDGE_PORT,
+  DEFAULT_OWNER_BRIDGE_SESSION_TTL_MS,
+  type OwnerHttpBridgeConfig,
+} from './owner-http-bridge.js';
 import { DEFAULT_OWNER_SOCKET_PATH } from './owner-socket-server.js';
 import type { SlotListenerConfig } from './slot-rpc-server.js';
 
@@ -47,6 +55,109 @@ function parsePositiveIntegerEnv(
     throw new GatewayError('ERR_VALIDATION', `Invalid positive integer in ${name}`);
   }
   return num;
+}
+
+function parseBooleanEnv(
+  raw: string | undefined,
+  fallback: boolean,
+  name: string,
+): boolean {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  throw new GatewayError('ERR_VALIDATION', `Invalid boolean value in ${name}`);
+}
+
+function parseCommaListEnv(raw: string | undefined): string[] | undefined {
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+export function loadOwnerHttpBridgeConfigFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): OwnerHttpBridgeConfig | undefined {
+  const enabled = parseBooleanEnv(
+    env.BROKER_OWNER_BRIDGE_ENABLED,
+    false,
+    'BROKER_OWNER_BRIDGE_ENABLED',
+  );
+  if (!enabled) {
+    return undefined;
+  }
+
+  const rawHost = env.BROKER_OWNER_BRIDGE_HOST?.trim();
+  const host =
+    rawHost !== undefined && rawHost.length > 0 ? rawHost : DEFAULT_OWNER_BRIDGE_HOST;
+  const port = parsePortEnv(
+    env.BROKER_OWNER_BRIDGE_PORT,
+    DEFAULT_OWNER_BRIDGE_PORT,
+    'BROKER_OWNER_BRIDGE_PORT',
+  );
+  const allowedHosts = parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_HOSTS);
+  const allowedOrigins = parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS);
+  const pairingSecret = env.BROKER_OWNER_BRIDGE_PAIRING_SECRET?.trim();
+  const pairingSecretFilePath = env.BROKER_OWNER_BRIDGE_PAIRING_SECRET_FILE?.trim();
+  const pairingSecretTtlMs = parsePositiveIntegerEnv(
+    env.BROKER_OWNER_BRIDGE_PAIRING_TTL_MS,
+    DEFAULT_OWNER_BRIDGE_PAIRING_TTL_MS,
+    'BROKER_OWNER_BRIDGE_PAIRING_TTL_MS',
+  );
+  const sessionSecret = env.BROKER_OWNER_BRIDGE_SESSION_SECRET?.trim();
+  const sessionSecretFilePath = env.BROKER_OWNER_BRIDGE_SESSION_SECRET_FILE?.trim();
+  const sessionTtlMs = parsePositiveIntegerEnv(
+    env.BROKER_OWNER_BRIDGE_SESSION_TTL_MS,
+    DEFAULT_OWNER_BRIDGE_SESSION_TTL_MS,
+    'BROKER_OWNER_BRIDGE_SESSION_TTL_MS',
+  );
+
+  return {
+    enabled: true,
+    host,
+    port,
+    ...(allowedHosts !== undefined ? { allowedHosts } : {}),
+    ...(allowedOrigins !== undefined ? { allowedOrigins } : {}),
+    ...(pairingSecret !== undefined && pairingSecret.length > 0 ? { pairingSecret } : {}),
+    ...(pairingSecretFilePath !== undefined && pairingSecretFilePath.length > 0
+      ? { pairingSecretFilePath }
+      : {}),
+    pairingSecretTtlMs,
+    ...(sessionSecret !== undefined && sessionSecret.length > 0 ? { sessionSecret } : {}),
+    ...(sessionSecretFilePath !== undefined && sessionSecretFilePath.length > 0
+      ? { sessionSecretFilePath }
+      : {}),
+    sessionTtlMs,
+  };
+}
+
+export function loadEgressHealthFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BrokerEgressHealth | undefined {
+  const raw = env.BROKER_EGRESS_ISOLATED;
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const isolated = parseBooleanEnv(raw, false, 'BROKER_EGRESS_ISOLATED');
+  return isolated
+    ? {
+        isolated: true,
+        detail: 'Docker internal egress-proxy topology (egress-wan isolated)',
+      }
+    : {
+        isolated: false,
+        detail: 'Broker configured with BROKER_EGRESS_ISOLATED=false (egress isolation disabled)',
+      };
 }
 
 export function loadSlotConfigsFromEnv(
@@ -98,6 +209,8 @@ export function buildBrokerOptionsFromEnv(
     600_000,
     'BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS',
   );
+  const ownerHttpBridge = loadOwnerHttpBridgeConfigFromEnv(env);
+  const egress = loadEgressHealthFromEnv(env);
 
   return {
     dbPath,
@@ -109,6 +222,8 @@ export function buildBrokerOptionsFromEnv(
     agentHttpPort,
     slots,
     logLevel,
+    ...(ownerHttpBridge !== undefined ? { ownerHttpBridge } : {}),
+    ...(egress !== undefined ? { egress } : {}),
     ...(accountDownAlertAccountId !== undefined && accountDownAlertAccountId.length > 0
       ? {
           accountDownAlert: {

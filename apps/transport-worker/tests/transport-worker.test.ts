@@ -38,11 +38,13 @@ import {
 
 interface FakeSocketCtrl {
   readonly socket: BaileysSocketLike;
+  readonly groupCreateCalls: { subject: string; participants: string[] }[];
   emit<K extends keyof BaileysEventMap>(event: K, payload: BaileysEventMap[K]): void;
 }
 
 function createFakeBaileysSocket(): FakeSocketCtrl {
   const emitter = new EventEmitter();
+  const groupCreateCalls: { subject: string; participants: string[] }[] = [];
   const socket: BaileysSocketLike = {
     ev: {
       on(event, listener) {
@@ -65,10 +67,21 @@ function createFakeBaileysSocket(): FakeSocketCtrl {
       return options.messageId ?? 'msg';
     },
     requestPairingCode: (digits: string) => Promise.resolve(`PAIR-${digits.slice(-4)}`),
+    groupCreate: (subject: string, participants: string[]) => {
+      groupCreateCalls.push({ subject, participants: [...participants] });
+      return Promise.resolve({
+        id: '120363000000000001@g.us',
+        owner: '15550009999@s.whatsapp.net',
+        subject,
+        creation: 1700002500,
+        participants: participants.map((id) => ({ id })),
+      });
+    },
     end: () => undefined,
   };
   return {
     socket,
+    groupCreateCalls,
     emit(event, payload) {
       emitter.emit(event, payload);
     },
@@ -370,7 +383,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
     expect(pinned.waVersion).toEqual([2, 3000, 1020000000]);
   });
 
-  it('authenticates via HMAC-SHA256, dispatches all 11 RPC commands, verifies blobStream SHA-256, routes downloads through proxy, and pushes all 6 events', async () => {
+  it('authenticates via HMAC-SHA256, dispatches all 12 RPC commands, verifies blobStream SHA-256, routes downloads through proxy, and pushes all 7 events', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'wa-worker-e2e-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
@@ -415,8 +428,25 @@ describe('transport-worker authenticated slot RPC integration', () => {
     });
     cleanups.push(() => worker.stop());
 
-    // Unbound slot stays idle after RPC authentication
+    // Unbound slot stays idle after RPC authentication and rejects createGroup before any socket creation
     expect(worker.rpcWorker.isAuthenticated()).toBe(true);
+    expect(sockets).toHaveLength(0);
+    expect(
+      await broker.sendCommand({
+        type: 'command',
+        requestId: 'req-create-group-offline',
+        command: 'createGroup',
+        params: {
+          subject: 'Household Savings',
+          participants: ['+15550101001'],
+        },
+      }),
+    ).toMatchObject({
+      type: 'response',
+      requestId: 'req-create-group-offline',
+      ok: false,
+      error: { code: 'ERR_TRANSPORT_DISCONNECTED' },
+    });
     expect(sockets).toHaveLength(0);
 
     // 1. linkQr -> opens connecting socket and pushes QR event
@@ -638,7 +668,70 @@ describe('transport-worker authenticated slot RPC integration', () => {
     const reassembled = Buffer.concat(broker.downloadedBlobs.get('dl-stream-1') ?? []);
     expect(reassembled.equals(proxyAndUpstream.payload)).toBe(true);
 
-    // Emit receipt and disconnect events to verify all 6 push event types
+    // 10. createGroup over authenticated slot RPC normalizes E.164/PN participants and returns canonical @g.us JID
+    expect(
+      await broker.sendCommand({
+        type: 'command',
+        requestId: 'req-create-group',
+        command: 'createGroup',
+        params: {
+          subject: 'Household Savings',
+          participants: ['+15550101001', '15550101002:3@s.whatsapp.net'],
+        },
+      }),
+    ).toEqual({
+      type: 'response',
+      requestId: 'req-create-group',
+      ok: true,
+      result: {
+        groupJid: '120363000000000001@g.us',
+        subject: 'Household Savings',
+        participantJids: ['15550101001@s.whatsapp.net', '15550101002@s.whatsapp.net'],
+        createdAt: new Date(1700002500 * 1000).toISOString(),
+      },
+    });
+    expect(sockets[0]?.groupCreateCalls).toEqual([
+      {
+        subject: 'Household Savings',
+        participants: ['15550101001@s.whatsapp.net', '15550101002@s.whatsapp.net'],
+      },
+    ]);
+
+    // Unsupported sendMenuReply returns explicit ERR_UNSUPPORTED_OPERATION + fallback: 'wa_send_text' over RPC
+    expect(
+      await broker.sendCommand({
+        type: 'command',
+        requestId: 'req-menu-unsup',
+        command: 'sendMenuReply',
+        params: {
+          outboxId: 'out-menu-unsup-1',
+          messageId: 'MSG-MENU-UNSUP-1',
+          recipientJid: '15559998888@s.whatsapp.net',
+          targetMessageId: 'NO-SUCH-MENU',
+          selectedOptionId: 'opt_1',
+        },
+      }),
+    ).toEqual({
+      type: 'response',
+      requestId: 'req-menu-unsup',
+      ok: true,
+      result: {
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      },
+    });
+
+    // Emit synced group & contact metadata, receipt, and disconnect events to verify all 7 push event types
+    sockets[0]?.emit('groups.upsert', [
+      {
+        id: '120363000000000001@g.us',
+        owner: '15550009999@s.whatsapp.net',
+        subject: 'Household Savings',
+        creation: 1700002500,
+        participants: [],
+      },
+    ]);
     sockets[0]?.emit('messages.update', [
       {
         key: { id: 'MSG-RPC-1', remoteJid: '15559998888@s.whatsapp.net', fromMe: true },
@@ -660,6 +753,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
       'inboundMessage',
       'receipt',
       'disconnect',
+      'knownChats',
     ]);
     for (let i = 0; i < 50; i += 1) {
       const seen = new Set(broker.events.map((e) => e.event));
@@ -669,8 +763,14 @@ describe('transport-worker authenticated slot RPC integration', () => {
 
     const pushedEventTypes = new Set(broker.events.map((e) => e.event));
     expect(pushedEventTypes).toEqual(expectedEvents);
+    const knownChatsEvent = broker.events.find(
+      (e) =>
+        e.event === 'knownChats' &&
+        e.payload.chats.some((c) => c.jid === '120363000000000001@g.us'),
+    );
+    expect(knownChatsEvent).toBeDefined();
 
-    // 10. disconnect & 11. wipeAuth
+    // 11. disconnect & 12. wipeAuth
     expect(
       await broker.sendCommand({
         type: 'command',

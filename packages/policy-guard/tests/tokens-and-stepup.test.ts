@@ -418,7 +418,7 @@ describe('RFC 6238 TOTP & Passphrase-Derived Key', () => {
 });
 
 describe('Owner Step-Up Engine (Bootstrap, Op-Binding, Lockout, TTL, OOB)', () => {
-  it('exposes the exact full set of 14 gated owner operations', () => {
+  it('exposes the exact full set of 16 gated owner operations including group:create and account:update', () => {
     expect(STEP_UP_GATED_OPS).toEqual([
       'mandate:create',
       'mandate:renew',
@@ -434,6 +434,8 @@ describe('Owner Step-Up Engine (Bootstrap, Op-Binding, Lockout, TTL, OOB)', () =
       'backup:create',
       'outbox:resolve',
       'stepup:enroll',
+      'group:create',
+      'account:update',
     ]);
     for (const op of STEP_UP_GATED_OPS) {
       expect(isStepUpGatedOp(op)).toBe(true);
@@ -755,5 +757,137 @@ describe('Owner Step-Up Engine (Bootstrap, Op-Binding, Lockout, TTL, OOB)', () =
     expect(rotated.factor.factorType).toBe('totp');
     expect(engine.listActiveFactors()).toHaveLength(1);
     expect(engine.listActiveFactors()[0]?.label).toBe('rotated-totp');
+  });
+
+  it('gates group:create and account:update with RFC 8785 opHash binding, rejecting cross-op replay and param tampering', () => {
+    const engine = new StepUpEngine();
+    const bootstrap = engine.initBootstrap();
+    const t0 = new Date('2026-06-15T12:00:00.000Z');
+
+    const enrolled = engine.bootstrapInit({
+      bootstrapSecret: bootstrap.plaintextSecret,
+      factor: { factorType: 'totp', label: 'owner-totp' },
+      now: t0,
+    });
+    const secret = enrolled.totpProvisioning?.secretBase32;
+    if (secret === undefined) {
+      throw new Error('Expected totpProvisioning.secretBase32');
+    }
+
+    // Challenge bound to group:create cannot be replayed against account:update
+    const groupCreateParams = {
+      accountId: 'acct_bot',
+      alias: 'alias_savings_group',
+      subject: 'Household Savings',
+      participants: ['+15550101001'],
+    };
+    const chGroupCreate = engine.createChallenge({
+      operation: 'group:create',
+      params: groupCreateParams,
+      now: t0,
+    });
+    const code0 = generateTotpCode(secret, { timestampMs: t0.getTime() });
+
+    expectGatewayError(
+      () =>
+        engine.verifyChallenge({
+          challengeId: chGroupCreate.id,
+          operation: 'account:update',
+          params: { accountId: 'acct_personal', role: 'bot' },
+          code: code0,
+          now: t0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+    // Challenge is permanently invalidated after cross-op replay attempt.
+    expect(engine.getChallenge(chGroupCreate.id)?.invalidatedAt).not.toBeNull();
+    expectGatewayError(
+      () =>
+        engine.verifyChallenge({
+          challengeId: chGroupCreate.id,
+          operation: 'group:create',
+          params: groupCreateParams,
+          code: code0,
+          now: t0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+
+    // Valid group:create challenge succeeds with key-order-independent RFC 8785 params.
+    const chGroupValid = engine.createChallenge({
+      operation: 'group:create',
+      params: groupCreateParams,
+      now: t0,
+    });
+    const verifiedGroup = engine.verifyChallenge({
+      challengeId: chGroupValid.id,
+      operation: 'group:create',
+      params: {
+        subject: 'Household Savings',
+        participants: ['+15550101001'],
+        alias: 'alias_savings_group',
+        accountId: 'acct_bot',
+      },
+      code: code0,
+      now: t0,
+    });
+    expect(verifiedGroup.verified).toBe(true);
+    expect(verifiedGroup.operation).toBe('group:create');
+
+    // account:update challenge rejects role-tampering and enforces 5-minute TTL + 5-attempt lockout.
+    const t1 = new Date(t0.getTime() + 30_000);
+    const code1 = generateTotpCode(secret, { timestampMs: t1.getTime() });
+    const chRoleTamper = engine.createChallenge({
+      operation: 'account:update',
+      params: { accountId: 'acct_bot', role: 'personal' },
+      now: t1,
+    });
+    expectGatewayError(
+      () =>
+        engine.verifyChallenge({
+          challengeId: chRoleTamper.id,
+          operation: 'account:update',
+          params: { accountId: 'acct_bot', role: 'bot' },
+          code: code1,
+          now: t1,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+    expect(engine.getChallenge(chRoleTamper.id)?.invalidatedAt).not.toBeNull();
+
+    // Valid account:update succeeds on matching params, and expired account:update fails.
+    const chRoleValid = engine.createChallenge({
+      operation: 'account:update',
+      params: { accountId: 'acct_bot', role: 'personal' },
+      now: t1,
+    });
+    const verifiedRole = engine.verifyChallenge({
+      challengeId: chRoleValid.id,
+      operation: 'account:update',
+      params: { role: 'personal', accountId: 'acct_bot' },
+      code: code1,
+      now: t1,
+    });
+    expect(verifiedRole.verified).toBe(true);
+    expect(verifiedRole.operation).toBe('account:update');
+
+    const chRoleExpired = engine.createChallenge({
+      operation: 'account:update',
+      params: { accountId: 'acct_bot', role: 'bot' },
+      now: t1,
+    });
+    const tExpired = new Date(t1.getTime() + STEP_UP_CHALLENGE_TTL_MS);
+    const codeExpired = generateTotpCode(secret, { timestampMs: tExpired.getTime() });
+    expectGatewayError(
+      () =>
+        engine.verifyChallenge({
+          challengeId: chRoleExpired.id,
+          operation: 'account:update',
+          params: { accountId: 'acct_bot', role: 'bot' },
+          code: codeExpired,
+          now: tExpired,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
   });
 });

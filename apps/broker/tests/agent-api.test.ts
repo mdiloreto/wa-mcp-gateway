@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import {
   AGENT_API_V1_PATHS,
-  GATEWAY_V1_1_CAPABILITIES,
+  GATEWAY_CAPABILITIES,
+  sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -685,11 +686,11 @@ describe('Broker Agent HTTP API v1', () => {
       stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
     });
 
-    // 1. /v1/accounts exposes readAliasIds, identityAliasIds, and all 8 V1.1 gatewayCapabilities
+    // 1. /v1/accounts exposes readAliasIds, identityAliasIds, and all 11 V1.1 + V1.2 gatewayCapabilities
     const acctsRes = await agentFetch(h.baseUrl, 'GET', AGENT_API_V1_PATHS.accountsList, scopedTok.token);
     expect(acctsRes.status).toBe(200);
     expect(acctsRes.body).toMatchObject({
-      gatewayCapabilities: [...GATEWAY_V1_1_CAPABILITIES],
+      gatewayCapabilities: [...GATEWAY_CAPABILITIES],
       readAliasIds: [expensesGroup.id],
       identityAliasIds: [aliceAliasId],
     });
@@ -1203,6 +1204,242 @@ describe('Broker Agent HTTP API v1', () => {
       outboxId: sendABody.outboxId,
       messageId: canonicalMessageId,
       replayed: true,
+    });
+  });
+
+  it('surfaces account.role on /v1/accounts, projects menuOptions on /v1/messages & /v1/messages/wait, preserves sendMenuReply unsupported fallback without rewriting to sendText, and exposes zero known_chats on Agent Plane', async () => {
+    const h = await createTestBroker();
+    harnesses.push(h);
+    await h.initPassphrase();
+
+    const slot1 = await h.connectSlot('slot-1', {
+      onSendMenuReply: () => ({
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      }),
+    });
+    await h.connectSlot('slot-2');
+
+    h.broker.core.ownerAddAccount({
+      id: 'acct_bot',
+      displayName: 'Bot Account',
+      role: 'bot',
+      slotId: 'slot-1',
+      pnJid: '15550001111@s.whatsapp.net',
+    });
+    h.broker.core.ownerAddAccount({
+      id: 'acct_personal',
+      displayName: 'Personal Account',
+      role: 'personal',
+      slotId: 'slot-2',
+      pnJid: '15550002222@s.whatsapp.net',
+    });
+
+    const aliasParams = {
+      accountId: 'acct_bot',
+      alias: 'telecom',
+      jid: '15557778888@s.whatsapp.net',
+      type: 'dm' as const,
+      displayName: 'Telecom Bot',
+      allowlisted: true,
+    };
+    const alias = h.broker.core.ownerAddAlias({
+      ...aliasParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', aliasParams),
+    });
+
+    const polParams = {
+      accountId: 'acct_bot',
+      aliasId: null,
+      profiles: ['mandate-scoped' as const],
+      approvalDefault: 'auto' as const,
+      quotas: {},
+    };
+    h.broker.core.ownerSetPolicy({
+      ...polParams,
+      stepUp: await createStepUpCred(h.socketPath, 'policy:set', polParams),
+    });
+
+    const tokParams = {
+      name: 'v12-agent',
+      accountIds: ['acct_bot', 'acct_personal'],
+      scopes: ['read' as const, 'send:menu' as const, 'send:text' as const],
+      expiresAt: null,
+    };
+    const tok = h.broker.core.ownerIssueToken({
+      ...tokParams,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokParams),
+    });
+
+    const mParams = {
+      accountId: 'acct_bot',
+      tokenIds: [tok.record.id],
+      aliasIds: [alias.id],
+      actions: ['send:menu' as const, 'send:text' as const],
+      budgetTotal: 5,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'auto' as const,
+    };
+    const mandate = h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+
+    // 1. /v1/accounts returns account.role and advertises all 11 V1.1 + V1.2 gatewayCapabilities flags
+    const acctsRes = await agentFetch(h.baseUrl, 'GET', AGENT_API_V1_PATHS.accountsList, tok.token);
+    expect(acctsRes.status).toBe(200);
+    const acctsBody = acctsRes.body as {
+      accounts: { id: string; role: string }[];
+      gatewayCapabilities: string[];
+    };
+    expect(acctsBody.accounts.find((a) => a.id === 'acct_bot')?.role).toBe('bot');
+    expect(acctsBody.accounts.find((a) => a.id === 'acct_personal')?.role).toBe('personal');
+    expect(acctsBody.gatewayCapabilities).toEqual([...GATEWAY_CAPABILITIES]);
+
+    // 2. Seed known_chats and confirm Agent Plane NEVER exposes chat discovery or raw JIDs
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'knownChats',
+      timestamp: new Date().toISOString(),
+      payload: {
+        chats: [
+          {
+            jid: '15556669999@s.whatsapp.net',
+            chatType: 'dm',
+            displayName: 'Private Unregistered Contact',
+            lastActivityAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    await waitFor(
+      () => h.broker.store.knownChats.listByAccount('acct_bot').length === 1,
+      'knownChats persisted for owner',
+    );
+    for (const forbiddenPath of [
+      '/v1/chats?accountId=acct_bot',
+      '/v1/accounts/acct_bot/chats',
+      '/owner/accounts/acct_bot/chats',
+    ]) {
+      const denied = await agentFetch(h.baseUrl, 'GET', forbiddenPath, tok.token);
+      expect(denied.status).toBe(404);
+      expect(JSON.stringify(denied.body)).not.toContain('15556669999');
+    }
+
+    // 3. Emit inbound interactive menu message with structured menuOptions
+    const menuOptions = sanitizeMenuOptions({
+      menuKind: 'native_flow',
+      options: [
+        { id: 'opt_bill', label: 'Pay Bill\u202E', description: 'View and pay invoice' },
+        { id: 'opt_help', label: 'Support' },
+      ],
+      expiresAtHint: '2026-12-09T00:00:00.000Z',
+    });
+    expect(menuOptions).toBeDefined();
+
+    // Start /v1/messages/wait BEFORE emitting so we verify both wait AND list project menuOptions
+    const waitPromise = agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.messagesWait, tok.token, {
+      accountId: 'acct_bot',
+      aliasId: alias.id,
+      timeoutSeconds: 3,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: '2026-12-08T12:00:00.000Z',
+      payload: {
+        messageId: 'menu-in-1',
+        remoteJid: '15557778888@s.whatsapp.net',
+        fromMe: false,
+        timestamp: '2026-12-08T12:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'Choose an option:' }),
+        hasMedia: false,
+        ...(menuOptions !== undefined ? { menuOptions } : {}),
+      },
+    });
+
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe(200);
+    const waitMessages = (
+      waitRes.body as {
+        messages: { messageId: string; menuOptions?: typeof menuOptions }[];
+      }
+    ).messages;
+    expect(waitMessages).toHaveLength(1);
+    expect(waitMessages[0]?.menuOptions).toEqual(menuOptions);
+
+    const listRes = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `${AGENT_API_V1_PATHS.messagesList}?accountId=acct_bot&aliasId=${alias.id}`,
+      tok.token,
+    );
+    expect(listRes.status).toBe(200);
+    const listMessages = (
+      listRes.body as {
+        messages: { messageId: string; menuOptions?: typeof menuOptions }[];
+      }
+    ).messages;
+    expect(listMessages).toHaveLength(1);
+    expect(listMessages[0]?.menuOptions).toEqual(menuOptions);
+
+    // 4. sendMenuReply returning ERR_UNSUPPORTED_OPERATION + fallback: 'wa_send_text':
+    // records failed_prewrite, refunds budget, preserves fallback in audit metadata, and NEVER calls sendText!
+    const sendMenuRes = await agentFetch(
+      h.baseUrl,
+      'POST',
+      AGENT_API_V1_PATHS.sendMenuReply,
+      tok.token,
+      {
+        accountId: 'acct_bot',
+        aliasId: alias.id,
+        targetMessageId: 'menu-in-1',
+        selectedOptionId: 'opt_bill',
+        selectedText: 'Pay Bill',
+        idempotencyKey: 'menu-fallback-1',
+        mandateId: mandate.id,
+      },
+    );
+    expect(sendMenuRes.status).toBe(200);
+    const outboxId = (sendMenuRes.body as { outboxId: string }).outboxId;
+
+    await h.broker.core.dispatchQueuedOutbox();
+    await waitFor(
+      () => h.broker.store.outbox.getById(outboxId)?.status === 'failed_prewrite',
+      'menu reply failed_prewrite',
+    );
+
+    const statusRes = await agentFetch(
+      h.baseUrl,
+      'GET',
+      `/v1/outbox/${outboxId}?accountId=acct_bot`,
+      tok.token,
+    );
+    expect(statusRes.status).toBe(200);
+    expect((statusRes.body as { item: { status: string; errorCode?: string } }).item).toMatchObject({
+      status: 'failed_prewrite',
+      errorCode: 'ERR_UNSUPPORTED_OPERATION',
+    });
+
+    // Zero silent rewrite to sendText, mandate budget refunded back to 5
+    expect(slot1.sentMenuReplies).toHaveLength(1);
+    expect(slot1.sentTexts).toHaveLength(0);
+    expect(h.broker.store.mandates.getById(mandate.id)?.budgetRemaining).toBe(5);
+
+    const failedAudits = h.broker.store.audit.list({
+      accountId: 'acct_bot',
+      eventType: 'outbox_failed_prewrite',
+    });
+    expect(failedAudits).toHaveLength(1);
+    expect(failedAudits[0]?.metadata).toMatchObject({
+      action: 'send:menu',
+      errorCode: 'ERR_UNSUPPORTED_OPERATION',
+      fallback: 'wa_send_text',
     });
   });
 });

@@ -5,7 +5,9 @@ import {
   MAX_MANDATE_TTL_DAYS,
   MCP_TOOL_NAMES,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
+  PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   TOKEN_SCOPE_TOOL_MAP,
+  type AccountRole,
   type Mandate,
   type McpToolName,
   type TokenScope,
@@ -15,6 +17,7 @@ import {
   assertAccountInTokenScope,
   assertAltJidsAllowedForAliasType,
   assertMandateWithinRateLimit,
+  assertNoOutboundSecrets,
   assertNoUnknownSelfLidAltJids,
   assertNotSelfChat,
   assertNotSelfChatJids,
@@ -23,6 +26,7 @@ import {
   computeInitialTokenTaint,
   evaluateMediaDownloadPolicy,
   evaluateMediaStagePolicy,
+  evaluatePersonalMandateGuardrails,
   evaluateSendPolicy,
   hashCapabilityToken,
   isAnySelfChatTarget,
@@ -30,6 +34,7 @@ import {
   isSelfChatEvent,
   isSelfChatTarget,
   isTokenEffectivelyTainted,
+  prepareMandateMutationPolicy,
   reevaluateOutboxAuthorization,
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
@@ -1421,5 +1426,386 @@ describe('Policy Guard V1.1: Create/Renew 90-Day Mandate Cap, Bounded rateLimit 
       cancelReason: 'policy_reeval',
       errorCode: 'ERR_MANDATE_EXPIRED',
     });
+  });
+});
+
+describe('Policy Guard V1.2: bot vs personal account-role mandate guardrails & preserved invariants', () => {
+  it('preserves existing V1.1 bot account behavior unchanged (multi-alias, optional rateLimit, clearRateLimit, zero warnings)', () => {
+    const botCreate = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'bot',
+      aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+      approvalMode: 'auto',
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(botCreate).toEqual({
+      accountRole: 'bot',
+      expiresAt: FUTURE,
+      aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+      approvalMode: 'auto',
+      rateLimit: undefined,
+      clearRateLimit: false,
+      defaultRateLimitApplied: false,
+      overridesUsed: {
+        allowMultiAliasPersonal: false,
+        allowUnthrottledPersonal: false,
+      },
+      warnings: [],
+    });
+
+    // Omitted accountRole defaults cleanly to 'bot'.
+    const defaultRoleCreate = prepareMandateMutationPolicy({
+      operation: 'create',
+      aliasIds: ['al_1', 'al_2'],
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(defaultRoleCreate.accountRole).toBe('bot');
+    expect(defaultRoleCreate.rateLimit).toBeUndefined();
+    expect(defaultRoleCreate.warnings).toEqual([]);
+
+    // Bot renew allows clearRateLimit: true with zero warnings.
+    const botRenew = prepareMandateMutationPolicy({
+      operation: 'renew',
+      accountRole: 'bot',
+      aliasIds: ['al_1', 'al_2'],
+      approvalMode: 'auto',
+      expiresAt: FUTURE,
+      clearRateLimit: true,
+      now: NOW,
+    });
+    expect(botRenew.rateLimit).toBeNull();
+    expect(botRenew.clearRateLimit).toBe(true);
+    expect(botRenew.warnings).toEqual([]);
+  });
+
+  it('enforces single-alias default on personal accounts and requires explicit override on create and renew', () => {
+    // Multi-alias create on personal fails closed without allowMultiAliasPersonal
+    expectGatewayError(
+      () =>
+        prepareMandateMutationPolicy({
+          operation: 'create',
+          accountRole: 'personal',
+          aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+          expiresAt: FUTURE,
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+
+    // Multi-alias renew on personal also fails closed without allowMultiAliasPersonal
+    expectGatewayError(
+      () =>
+        prepareMandateMutationPolicy({
+          operation: 'renew',
+          accountRole: 'personal',
+          aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+          expiresAt: FUTURE,
+          previousRateLimit: { count: 5, periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+
+    // Duplicate entries of the SAME single alias collapse to 1 alias and succeed without override.
+    const dedupedSingle = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot', 'alias_telecom_bot'],
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(dedupedSingle.aliasIds).toEqual(['alias_telecom_bot']);
+    expect(dedupedSingle.overridesUsed.allowMultiAliasPersonal).toBe(false);
+    expect(dedupedSingle.warnings).toEqual(['personal_account_mandate']);
+
+    // Explicit allowMultiAliasPersonal=true succeeds and records override + structured risk warning.
+    const overridden = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_savings_group', 'alias_telecom_bot'],
+      expiresAt: FUTURE,
+      allowMultiAliasPersonal: true,
+      now: NOW,
+    });
+    expect(overridden.overridesUsed.allowMultiAliasPersonal).toBe(true);
+    expect(overridden.warnings).toEqual([
+      'personal_account_mandate',
+      'personal_account_multi_alias_override',
+    ]);
+  });
+
+  it('applies conservative default human-pacing rateLimit on personal create and rejects clearRateLimit without override', () => {
+    // Omitted rateLimit on personal create applies PERSONAL_DEFAULT_MANDATE_RATE_LIMIT (5/3600s)
+    const createdDefault = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(createdDefault.rateLimit).toEqual(PERSONAL_DEFAULT_MANDATE_RATE_LIMIT);
+    expect(createdDefault.rateLimit).toEqual({ count: 5, periodSeconds: 3600 });
+    expect(createdDefault.defaultRateLimitApplied).toBe(true);
+    expect(createdDefault.warnings).toEqual(['personal_account_mandate']);
+
+    // Explicit null rateLimit without allowUnthrottledPersonal also receives conservative default on create.
+    const createdNull = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      rateLimit: null,
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(createdNull.rateLimit).toEqual(PERSONAL_DEFAULT_MANDATE_RATE_LIMIT);
+    expect(createdNull.defaultRateLimitApplied).toBe(true);
+
+    // Explicit rateLimit on personal create is honored verbatim.
+    const createdCustom = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      rateLimit: { count: 3, periodSeconds: 1800 },
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(createdCustom.rateLimit).toEqual({ count: 3, periodSeconds: 1800 });
+    expect(createdCustom.defaultRateLimitApplied).toBe(false);
+
+    // Explicit allowUnthrottledPersonal=true allows unthrottled create with warning.
+    const createdUnthrottled = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      allowUnthrottledPersonal: true,
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(createdUnthrottled.rateLimit).toBeNull();
+    expect(createdUnthrottled.defaultRateLimitApplied).toBe(false);
+    expect(createdUnthrottled.overridesUsed.allowUnthrottledPersonal).toBe(true);
+    expect(createdUnthrottled.warnings).toEqual([
+      'personal_account_mandate',
+      'personal_account_unthrottled_override',
+    ]);
+
+    // Renew with clearRateLimit: true fails closed without allowUnthrottledPersonal.
+    expectGatewayError(
+      () =>
+        prepareMandateMutationPolicy({
+          operation: 'renew',
+          accountRole: 'personal',
+          aliasIds: ['alias_telecom_bot'],
+          expiresAt: FUTURE,
+          clearRateLimit: true,
+          previousRateLimit: { count: 5, periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+
+    // Renew with rateLimit: null also fails closed without allowUnthrottledPersonal.
+    expectGatewayError(
+      () =>
+        prepareMandateMutationPolicy({
+          operation: 'renew',
+          accountRole: 'personal',
+          aliasIds: ['alias_telecom_bot'],
+          expiresAt: FUTURE,
+          rateLimit: null,
+          previousRateLimit: { count: 5, periodSeconds: 3600 },
+          now: NOW,
+        }),
+      'ERR_VALIDATION',
+    );
+
+    // Renew with clearRateLimit: true + allowUnthrottledPersonal: true succeeds with warning.
+    const renewedUnthrottled = prepareMandateMutationPolicy({
+      operation: 'renew',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      expiresAt: FUTURE,
+      clearRateLimit: true,
+      allowUnthrottledPersonal: true,
+      previousRateLimit: { count: 5, periodSeconds: 3600 },
+      now: NOW,
+    });
+    expect(renewedUnthrottled.rateLimit).toBeNull();
+    expect(renewedUnthrottled.clearRateLimit).toBe(true);
+    expect(renewedUnthrottled.overridesUsed.allowUnthrottledPersonal).toBe(true);
+    expect(renewedUnthrottled.warnings).toEqual([
+      'personal_account_mandate',
+      'personal_account_unthrottled_override',
+    ]);
+
+    // Renewing a previously unthrottled mandate (e.g. account switched bot -> personal) without override
+    // applies the conservative default human-pacing rateLimit automatically.
+    const renewedFromUnthrottled = prepareMandateMutationPolicy({
+      operation: 'renew',
+      accountRole: 'personal',
+      aliasIds: ['alias_telecom_bot'],
+      expiresAt: FUTURE,
+      previousRateLimit: null,
+      now: NOW,
+    });
+    expect(renewedFromUnthrottled.rateLimit).toEqual(PERSONAL_DEFAULT_MANDATE_RATE_LIMIT);
+    expect(renewedFromUnthrottled.defaultRateLimitApplied).toBe(true);
+
+    // Rejects invalid account role and empty aliasIds fail-closed.
+    expectGatewayError(
+      () =>
+        evaluatePersonalMandateGuardrails({
+          operation: 'create',
+          accountRole: 'invalid' as unknown as AccountRole,
+          aliasIds: ['alias_telecom_bot'],
+        }),
+      'ERR_VALIDATION',
+    );
+    expectGatewayError(
+      () =>
+        evaluatePersonalMandateGuardrails({
+          operation: 'create',
+          accountRole: 'personal',
+          aliasIds: [],
+        }),
+      'ERR_VALIDATION',
+    );
+  });
+
+  it('emits elevated warnings for personal auto-approval and unconditionally preserves read-only, self-chat denial, lethal-trifecta tainting, rolling rate limits, and ERR_SECRET_TRIPWIRE', () => {
+    // Auto-approval + multi-alias + unthrottled on personal emits all structured risk warnings.
+    const risky = prepareMandateMutationPolicy({
+      operation: 'create',
+      accountRole: 'personal',
+      aliasIds: ['al_dm', 'al_grp'],
+      approvalMode: 'auto',
+      allowMultiAliasPersonal: true,
+      allowUnthrottledPersonal: true,
+      expiresAt: FUTURE,
+      now: NOW,
+    });
+    expect(risky.warnings).toEqual([
+      'personal_account_mandate',
+      'personal_account_auto_approval',
+      'personal_account_multi_alias_override',
+      'personal_account_unthrottled_override',
+    ]);
+
+    const personalReadOnly = makeAccount({ role: 'personal', policyProfiles: ['read-only'] });
+    const personalWritable = makeAccount({ role: 'personal', policyProfiles: ['mandate-scoped'] });
+    const dmAlias = makeAlias();
+    const selfAlias = makeAlias({ id: 'al_self', jid: personalWritable.lidJid ?? '998877665544@lid' });
+    const taintedToken = makeToken({ scopes: ['read', 'send:text', 'media:stage'] });
+    const personalMandate = makeMandate({
+      aliasIds: [dmAlias.id],
+      approvalMode: 'required',
+      rateLimit: { ...PERSONAL_DEFAULT_MANDATE_RATE_LIMIT },
+    });
+
+    // 1. read-only default still denies sends and media staging on personal accounts.
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: taintedToken,
+          accountId: personalReadOnly.id,
+          account: personalReadOnly,
+          alias: dmAlias,
+          action: 'send:text',
+          mandates: [personalMandate],
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+    expectGatewayError(
+      () =>
+        evaluateMediaStagePolicy({
+          token: taintedToken,
+          accountId: personalReadOnly.id,
+          account: personalReadOnly,
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+
+    // 2. PN/LID self-chat denial holds unconditionally on personal accounts.
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: taintedToken,
+          accountId: personalWritable.id,
+          account: personalWritable,
+          alias: selfAlias,
+          action: 'send:text',
+          mandates: [makeMandate({ aliasIds: [selfAlias.id] })],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+
+    // 3. Lethal-trifecta tainting still forces pending_approval with approvalReason: 'lethal_trifecta'.
+    const sendDecision = evaluateSendPolicy({
+      token: taintedToken,
+      accountId: personalWritable.id,
+      account: personalWritable,
+      alias: dmAlias,
+      action: 'send:text',
+      mandates: [personalMandate],
+      mandateRateUsedInWindow: 4,
+      now: NOW,
+    });
+    expect(sendDecision).toEqual({
+      allowed: true,
+      initialStatus: 'pending_approval',
+      approvalReason: 'lethal_trifecta',
+      mandateId: personalMandate.id,
+      tainted: true,
+    });
+
+    // 4. Default human-pacing rate limit (5/3600s) is enforced across send and claim paths.
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: taintedToken,
+          accountId: personalWritable.id,
+          account: personalWritable,
+          alias: dmAlias,
+          action: 'send:text',
+          mandates: [personalMandate],
+          mandateRateUsedInWindow: 5,
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+    const claimRateLimited = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox: {
+        id: 'obx_personal_rate',
+        accountId: personalWritable.id,
+        aliasId: dmAlias.id,
+        tokenId: taintedToken.id,
+        mandateId: personalMandate.id,
+        action: 'send:text',
+        budgetDebited: true,
+      },
+      token: taintedToken,
+      account: personalWritable,
+      alias: dmAlias,
+      mandate: personalMandate,
+      mandateRateUsedInWindow: 5,
+      now: NOW,
+    });
+    expect(claimRateLimited).toMatchObject({
+      allowed: false,
+      claimAction: 'skip',
+      retryable: true,
+      errorCode: 'ERR_RATE_LIMITED',
+    });
+
+    // 5. Outbound secret tripwire (ERR_SECRET_TRIPWIRE) remains unconditionally active.
+    expectGatewayError(() => {
+      assertNoOutboundSecrets('Here is my AWS key AKIAIOSFODNN7EXAMPLE');
+    }, 'ERR_SECRET_TRIPWIRE');
   });
 });

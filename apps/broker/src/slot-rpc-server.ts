@@ -10,6 +10,8 @@ import {
   RpcHandshakeResponseSchema,
   RpcHandshakeResultSchema,
   RpcPushEventSchema,
+  TransportCreateGroupInputSchema,
+  TransportCreateGroupResultSchema,
   TransportOutboxSeenResultSchema,
   TransportSendResultSchema,
   TransportTombstoneResultSchema,
@@ -19,6 +21,8 @@ import {
   type RpcCommandRequest,
   type RpcCommandResponse,
   type RpcPushEvent,
+  type TransportCreateGroupInput,
+  type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
   type TransportMediaMetadata,
   type TransportOutboxSeenResult,
@@ -572,6 +576,20 @@ export class SlotRpcServer {
       params: {},
     });
     return TransportWipeAuthResultSchema.parse(this.unwrapOkResponse(res));
+  }
+
+  public async createGroup(
+    slotId: string,
+    input: TransportCreateGroupInput,
+  ): Promise<TransportCreateGroupResult> {
+    const params = TransportCreateGroupInputSchema.parse(input);
+    const res = await this.invoke(slotId, {
+      type: 'command',
+      requestId: `req_${randomUUID()}`,
+      command: 'createGroup',
+      params,
+    });
+    return TransportCreateGroupResultSchema.parse(this.unwrapOkResponse(res));
   }
 
   // ==========================================================================

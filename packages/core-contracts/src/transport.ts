@@ -1,7 +1,16 @@
 import { z } from 'zod';
 import { type TransportSendResult } from './outbox.js';
-import { AllowedMediaMimeTypeSchema, SHA256_HEX_REGEX } from './schemas.js';
-import { UntrustedInboundFieldsSchema } from './untrusted.js';
+import {
+  AliasTypeSchema,
+  AllowedMediaMimeTypeSchema,
+  MAX_GROUP_PARTICIPANTS_COUNT,
+  MAX_GROUP_SUBJECT_LENGTH,
+  SHA256_HEX_REGEX,
+} from './schemas.js';
+import {
+  UntrustedInboundFieldsSchema,
+  UntrustedMenuOptionsSchema,
+} from './untrusted.js';
 
 export const KNOWN_DISCONNECT_CODES = [515, 408, 428, 503, 440, 403, 411, 500, 401] as const;
 
@@ -213,6 +222,37 @@ export const TransportWipeAuthResultSchema = z.strictObject({
 });
 export type TransportWipeAuthResult = z.infer<typeof TransportWipeAuthResultSchema>;
 
+export const TransportCreateGroupInputSchema = z.strictObject({
+  subject: z.string().min(1).max(MAX_GROUP_SUBJECT_LENGTH),
+  participants: z.array(z.string().min(1)).max(MAX_GROUP_PARTICIPANTS_COUNT).optional(),
+});
+export type TransportCreateGroupInput = z.infer<typeof TransportCreateGroupInputSchema>;
+
+export const TransportCreateGroupResultSchema = z.strictObject({
+  groupJid: z.string().min(1),
+  subject: z.string().min(1).max(MAX_GROUP_SUBJECT_LENGTH),
+  participantJids: z.array(z.string().min(1)),
+  createdAt: z.string().min(1),
+});
+export type TransportCreateGroupResult = z.infer<typeof TransportCreateGroupResultSchema>;
+
+export const MAX_KNOWN_CHATS_EVENT_BATCH = 500;
+
+export const TransportKnownChatItemSchema = z.strictObject({
+  jid: z.string().min(1),
+  chatType: AliasTypeSchema,
+  displayName: z.string().min(1).max(256),
+  lastActivityAt: z.string().min(1).nullable().optional(),
+});
+export type TransportKnownChatItem = z.infer<typeof TransportKnownChatItemSchema>;
+
+export const TransportKnownChatsEventPayloadSchema = z.strictObject({
+  chats: z.array(TransportKnownChatItemSchema).min(1).max(MAX_KNOWN_CHATS_EVENT_BATCH),
+});
+export type TransportKnownChatsEventPayload = z.infer<
+  typeof TransportKnownChatsEventPayloadSchema
+>;
+
 export const TransportQrEventPayloadSchema = z.strictObject({
   qr: z.string().min(1),
   expiresAt: z.string().min(1).optional(),
@@ -239,6 +279,7 @@ export const TransportInboundMessageEventPayloadSchema = z.strictObject({
   hasMedia: z.boolean(),
   mediaMimeType: z.string().min(1).optional(),
   mediaSizeBytes: z.number().int().min(0).optional(),
+  menuOptions: UntrustedMenuOptionsSchema.optional(),
 });
 export type TransportInboundMessageEventPayload = z.infer<
   typeof TransportInboundMessageEventPayloadSchema
@@ -304,6 +345,11 @@ export const TransportPushEventSchema = z.discriminatedUnion('event', [
     payload: TransportConnectedEventPayloadSchema,
     timestamp: z.string().min(1),
   }),
+  z.strictObject({
+    event: z.literal('knownChats'),
+    payload: TransportKnownChatsEventPayloadSchema,
+    timestamp: z.string().min(1),
+  }),
 ]);
 export type TransportPushEvent = z.infer<typeof TransportPushEventSchema>;
 
@@ -319,5 +365,6 @@ export interface AccountTransport {
   queryOutboxSeen(outboxId: string): Promise<TransportOutboxSeenResult>;
   tombstoneOutbox(outboxId: string): Promise<TransportTombstoneResult>;
   wipeAuth(): Promise<TransportWipeAuthResult>;
+  createGroup?(input: TransportCreateGroupInput): Promise<TransportCreateGroupResult>;
   onEvent(listener: (event: TransportPushEvent) => void): () => void;
 }

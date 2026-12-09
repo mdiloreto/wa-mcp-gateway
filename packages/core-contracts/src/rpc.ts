@@ -30,9 +30,12 @@ import {
 } from './schemas.js';
 import {
   TransportConnectedEventPayloadSchema,
+  TransportCreateGroupInputSchema,
+  TransportCreateGroupResultSchema,
   TransportDisconnectEventPayloadSchema,
   TransportDownloadMediaInputSchema,
   TransportInboundMessageEventPayloadSchema,
+  TransportKnownChatsEventPayloadSchema,
   TransportMediaMetadataSchema,
   TransportOutboxSeenResultSchema,
   TransportPairingCodeEventPayloadSchema,
@@ -325,7 +328,7 @@ export function verifyHandshakeHmac(
 }
 
 // ============================================================================
-// Transport RPC Commands (11) & Server-Push Events (6)
+// Transport RPC Commands (12) & Server-Push Events (7)
 // ============================================================================
 
 export const RPC_COMMAND_NAMES = [
@@ -340,6 +343,7 @@ export const RPC_COMMAND_NAMES = [
   'queryOutboxSeen',
   'tombstoneOutbox',
   'wipeAuth',
+  'createGroup',
 ] as const;
 
 export const RpcCommandNameSchema = z.enum(RPC_COMMAND_NAMES);
@@ -352,6 +356,7 @@ export const RPC_EVENT_NAMES = [
   'receipt',
   'disconnect',
   'connected',
+  'knownChats',
 ] as const;
 
 export const RpcEventNameSchema = z.enum(RPC_EVENT_NAMES);
@@ -436,6 +441,12 @@ export const RpcCommandRequestSchema = z.discriminatedUnion('command', [
     command: z.literal('wipeAuth'),
     params: z.strictObject({}),
   }),
+  z.strictObject({
+    type: z.literal('command'),
+    requestId: z.string().min(1),
+    command: z.literal('createGroup'),
+    params: TransportCreateGroupInputSchema,
+  }),
 ]);
 export type RpcCommandRequest = z.infer<typeof RpcCommandRequestSchema>;
 
@@ -454,6 +465,7 @@ export const RpcCommandResultPayloadSchema = z.union([
   TransportOutboxSeenResultSchema,
   TransportTombstoneResultSchema,
   TransportWipeAuthResultSchema,
+  TransportCreateGroupResultSchema,
   RpcDownloadMediaResponseResultSchema,
 ]);
 
@@ -514,6 +526,13 @@ export const RpcPushEventSchema = z.discriminatedUnion('event', [
     slotId: z.string().min(1),
     event: z.literal('connected'),
     payload: TransportConnectedEventPayloadSchema,
+    timestamp: z.string().min(1),
+  }),
+  z.strictObject({
+    type: z.literal('event'),
+    slotId: z.string().min(1),
+    event: z.literal('knownChats'),
+    payload: TransportKnownChatsEventPayloadSchema,
     timestamp: z.string().min(1),
   }),
 ]);

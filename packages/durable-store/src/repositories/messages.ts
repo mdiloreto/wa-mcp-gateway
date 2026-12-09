@@ -4,7 +4,10 @@ import {
   MAX_WAIT_MESSAGES,
   MessageOriginSchema,
   UntrustedInboundFieldsSchema,
+  UntrustedMenuOptionsSchema,
+  sanitizeMenuOptions,
   type UntrustedInboundFields,
+  type UntrustedMenuOptions,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
@@ -134,6 +137,7 @@ interface MessageRow {
   readonly fields_json: string;
   readonly media_meta_json: string | null;
   readonly interactive_menu_json: string | null;
+  readonly menu_options_json: string | null;
   readonly created_at: string;
 }
 
@@ -148,6 +152,10 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
   const interactiveMenu: ObservedInteractiveMenu | undefined =
     row.interactive_menu_json !== null
       ? (JSON.parse(row.interactive_menu_json) as ObservedInteractiveMenu)
+      : undefined;
+  const menuOptions: UntrustedMenuOptions | undefined =
+    row.menu_options_json !== null
+      ? UntrustedMenuOptionsSchema.parse(JSON.parse(row.menu_options_json))
       : undefined;
 
   const base: StoredMessageRecord = {
@@ -164,6 +172,7 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
     untrusted: true,
     fields,
     ...(media !== undefined ? { media } : {}),
+    ...(menuOptions !== undefined ? { menuOptions } : {}),
     ...(interactiveMenu !== undefined ? { interactiveMenu } : {}),
   };
 
@@ -254,6 +263,15 @@ export class MessagesRepository {
     const validatedFields = UntrustedInboundFieldsSchema.parse(input.fields);
     const validatedMedia =
       input.media !== undefined ? AgentMessageMediaMetaSchema.parse(input.media) : null;
+    let validatedMenuOptions: UntrustedMenuOptions | null = null;
+    if (input.menuOptions !== undefined && input.menuOptions !== null) {
+      const parsedMenuOptions = UntrustedMenuOptionsSchema.parse(input.menuOptions);
+      const sanitizedMenuOptions = sanitizeMenuOptions(parsedMenuOptions);
+      validatedMenuOptions =
+        sanitizedMenuOptions !== undefined
+          ? UntrustedMenuOptionsSchema.parse(sanitizedMenuOptions)
+          : null;
+    }
     const validatedOrigin = MessageOriginSchema.parse(input.origin ?? 'device');
     const participantAliasId = input.participantAliasId ?? null;
     const quotedMessageId = input.quotedMessageId ?? null;
@@ -302,8 +320,8 @@ export class MessagesRepository {
           `INSERT INTO messages (
             id, account_id, alias_id, message_id, account_seq, direction,
             origin, participant_alias_id, quoted_message_id,
-            timestamp, fields_json, media_meta_json, interactive_menu_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            timestamp, fields_json, media_meta_json, interactive_menu_json, menu_options_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           rowId,
@@ -319,6 +337,7 @@ export class MessagesRepository {
           JSON.stringify(validatedFields),
           validatedMedia !== null ? JSON.stringify(validatedMedia) : null,
           input.interactiveMenu !== undefined ? JSON.stringify(input.interactiveMenu) : null,
+          validatedMenuOptions !== null ? JSON.stringify(validatedMenuOptions) : null,
           now,
         );
 

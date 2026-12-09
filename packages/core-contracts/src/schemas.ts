@@ -7,7 +7,10 @@ import {
   OutboxStatusSchema,
   OutboxStatusViewSchema,
 } from './outbox.js';
-import { UntrustedInboundFieldsSchema } from './untrusted.js';
+import {
+  UntrustedInboundFieldsSchema,
+  UntrustedMenuOptionsSchema,
+} from './untrusted.js';
 
 export const E164_REGEX = /^\+?[1-9]\d{6,14}$/;
 export const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -27,6 +30,23 @@ export const GATEWAY_V1_1_CAPABILITIES = [
 export const GatewayV11CapabilitySchema = z.enum(GATEWAY_V1_1_CAPABILITIES);
 export type GatewayV11Capability = z.infer<typeof GatewayV11CapabilitySchema>;
 
+export const GATEWAY_V1_2_CAPABILITIES = [
+  'owner_group_create',
+  'structured_menu_options',
+  'account_role_metadata',
+] as const;
+
+export const GatewayV12CapabilitySchema = z.enum(GATEWAY_V1_2_CAPABILITIES);
+export type GatewayV12Capability = z.infer<typeof GatewayV12CapabilitySchema>;
+
+export const GATEWAY_CAPABILITIES = [
+  ...GATEWAY_V1_1_CAPABILITIES,
+  ...GATEWAY_V1_2_CAPABILITIES,
+] as const;
+
+export const GatewayCapabilitySchema = z.enum(GATEWAY_CAPABILITIES);
+export type GatewayCapability = z.infer<typeof GatewayCapabilitySchema>;
+
 export const MAX_MANDATE_TTL_DAYS = 90;
 export const MIN_MANDATE_RATE_PERIOD_SECONDS = 60;
 export const MAX_MANDATE_RATE_PERIOD_SECONDS = 7_776_000;
@@ -34,6 +54,38 @@ export const MAX_MANDATE_RATE_COUNT = 10_000;
 export const MANDATE_EXPIRING_SOON_DAYS = 7;
 export const MANDATE_LOW_BUDGET_RATIO = 0.1;
 export const MAX_MESSAGE_FILTER_ALIAS_IDS = 64;
+export const MAX_GROUP_SUBJECT_LENGTH = 128;
+export const MAX_GROUP_PARTICIPANTS_COUNT = 256;
+
+export const PERSONAL_DEFAULT_MANDATE_RATE_LIMIT = Object.freeze({
+  count: 5,
+  periodSeconds: 3600,
+} as const);
+
+export const ACCOUNT_ROLES = ['bot', 'personal'] as const;
+export const AccountRoleSchema = z.enum(ACCOUNT_ROLES);
+export type AccountRole = z.infer<typeof AccountRoleSchema>;
+export const DEFAULT_ACCOUNT_ROLE: AccountRole = 'bot';
+
+export function normalizeAccountRole(role?: AccountRole | null): AccountRole {
+  if (role === undefined || role === null) {
+    return DEFAULT_ACCOUNT_ROLE;
+  }
+  const parsed = AccountRoleSchema.safeParse(role);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid account role: expected 'bot' or 'personal'`,
+      { field: 'role' },
+    );
+  }
+  return parsed.data;
+}
+
+export const DOCTOR_PROFILES = ['hardened', 'desktop'] as const;
+export const DoctorProfileSchema = z.enum(DOCTOR_PROFILES);
+export type DoctorProfile = z.infer<typeof DoctorProfileSchema>;
+export const DEFAULT_DOCTOR_PROFILE: DoctorProfile = 'hardened';
 
 export const E164Schema = z.string().regex(E164_REGEX);
 
@@ -154,6 +206,7 @@ export const AccountSchema = z.strictObject({
   id: z.string().min(1),
   slotId: z.string().min(1).nullable(),
   displayName: z.string().min(1).max(128),
+  role: AccountRoleSchema.optional(),
   status: AccountStatusSchema,
   policyProfiles: z.array(PolicyProfileSchema).min(1),
   pnJid: z.string().min(1).nullable(),
@@ -168,6 +221,7 @@ export type Account = z.infer<typeof AccountSchema>;
 export const AgentAccountSummarySchema = z.strictObject({
   id: z.string().min(1),
   displayName: z.string().min(1).max(128),
+  role: AccountRoleSchema.optional(),
   status: AccountStatusSchema,
   policyProfiles: z.array(PolicyProfileSchema).min(1),
   linkedAt: z.string().min(1).nullable(),
@@ -395,6 +449,7 @@ export const AgentMessageSchema = z.strictObject({
   untrusted: z.literal(true),
   fields: UntrustedInboundFieldsSchema,
   media: AgentMessageMediaMetaSchema.optional(),
+  menuOptions: UntrustedMenuOptionsSchema.optional(),
 });
 
 export type AgentMessage = z.infer<typeof AgentMessageSchema>;
@@ -453,7 +508,7 @@ export function resolveRequestedAliasFilter(
 export const WaAccountsListInputSchema = z.strictObject({});
 export const WaAccountsListOutputSchema = z.strictObject({
   accounts: z.array(AgentAccountSummarySchema),
-  gatewayCapabilities: z.array(z.string().min(1)).optional(),
+  gatewayCapabilities: z.array(GatewayCapabilitySchema).optional(),
   readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
 });
@@ -653,6 +708,102 @@ export type WaMediaStageInput = z.infer<typeof WaMediaStageInputSchema>;
 export type WaMediaStageOutput = z.infer<typeof WaMediaStageOutputSchema>;
 export type WaMediaDownloadInput = z.infer<typeof WaMediaDownloadInputSchema>;
 export type WaMediaDownloadOutput = z.infer<typeof WaMediaDownloadOutputSchema>;
+
+// ============================================================================
+// Owner Plane V1.2 DTOs (Strictly Owner Plane — Never Exposed on Agent Plane)
+// ============================================================================
+
+export const OwnerStepUpCredentialSchema = z.strictObject({
+  challengeId: z.string().min(1),
+  code: z.string().min(1).optional(),
+  passphrase: z.string().min(1).optional(),
+});
+export type OwnerStepUpCredential = z.infer<typeof OwnerStepUpCredentialSchema>;
+
+export const OwnerAccountUpdateBodySchema = z.strictObject({
+  displayName: z.string().min(1).max(128).optional(),
+  role: AccountRoleSchema.optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerAccountUpdateBody = z.infer<typeof OwnerAccountUpdateBodySchema>;
+
+export const OwnerMandateCreateBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1),
+  aliasIds: z.array(z.string().min(1)).min(1),
+  actions: z.array(MandateActionSchema).min(1),
+  budgetTotal: z.number().int().min(0),
+  expiresAt: z.string().min(1),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerMandateCreateBody = z.infer<typeof OwnerMandateCreateBodySchema>;
+
+export const OwnerMandateRenewBodySchema = z.strictObject({
+  tokenIds: z.array(z.string().min(1)).min(1).optional(),
+  aliasIds: z.array(z.string().min(1)).min(1).optional(),
+  actions: z.array(MandateActionSchema).min(1).optional(),
+  budgetTotal: z.number().int().min(0).optional(),
+  expiresAt: z.string().min(1),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  clearRateLimit: z.boolean().optional(),
+  revokePrevious: z.boolean().optional(),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerMandateRenewBody = z.infer<typeof OwnerMandateRenewBodySchema>;
+
+export const OwnerMandateMutationResponseSchema = z.strictObject({
+  mandate: MandateSchema,
+  warnings: z.array(z.string().min(1)).optional(),
+});
+export type OwnerMandateMutationResponse = z.infer<typeof OwnerMandateMutationResponseSchema>;
+
+export const OwnerGroupCreateBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  subject: z.string().min(1).max(MAX_GROUP_SUBJECT_LENGTH),
+  participants: z.array(z.string().min(1)).max(MAX_GROUP_PARTICIPANTS_COUNT).optional(),
+  alias: z.string().min(1).max(128),
+  displayName: z.string().min(1).max(128).optional(),
+  allowlisted: z.boolean().optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerGroupCreateBody = z.infer<typeof OwnerGroupCreateBodySchema>;
+
+export const OwnerCreatedGroupSchema = z.strictObject({
+  groupJid: z.string().min(1),
+  subject: z.string().min(1).max(MAX_GROUP_SUBJECT_LENGTH),
+  participantJids: z.array(z.string().min(1)),
+  createdAt: z.string().min(1),
+});
+export type OwnerCreatedGroup = z.infer<typeof OwnerCreatedGroupSchema>;
+
+export const OwnerGroupCreateResponseSchema = z.strictObject({
+  group: OwnerCreatedGroupSchema,
+  alias: AliasSchema,
+});
+export type OwnerGroupCreateResponse = z.infer<typeof OwnerGroupCreateResponseSchema>;
+
+export const OwnerKnownChatSchema = z.strictObject({
+  jid: z.string().min(1),
+  type: AliasTypeSchema,
+  displayName: z.string().min(1).max(256),
+  lastActivityAt: z.string().min(1).nullable().optional(),
+  updatedAt: z.string().min(1).optional(),
+  registeredAliasId: z.string().min(1).nullable().optional(),
+});
+export type OwnerKnownChat = z.infer<typeof OwnerKnownChatSchema>;
+
+export const OwnerChatsListResponseSchema = z.strictObject({
+  accountId: z.string().min(1),
+  chats: z.array(OwnerKnownChatSchema),
+});
+export type OwnerChatsListResponse = z.infer<typeof OwnerChatsListResponseSchema>;
 
 // ============================================================================
 // RFC 8785 (JCS) Deterministic Canonical JSON Serialization

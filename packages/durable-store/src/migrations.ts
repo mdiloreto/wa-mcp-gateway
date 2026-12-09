@@ -578,6 +578,26 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
     `,
     upFn: migrateV2UpFn,
   },
+  {
+    version: 3,
+    name: 'v3_public_desktop_readiness',
+    upSql: `
+      ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'bot' CHECK (role IN ('bot', 'personal'));
+      ALTER TABLE messages ADD COLUMN menu_options_json TEXT NULL;
+
+      CREATE TABLE known_chats (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        jid TEXT NOT NULL,
+        chat_type TEXT NOT NULL CHECK (chat_type IN ('dm', 'group')),
+        display_name TEXT NOT NULL,
+        last_activity_at TEXT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, jid)
+      );
+      CREATE INDEX idx_known_chats_account_activity
+        ON known_chats (account_id, last_activity_at DESC, updated_at DESC);
+    `,
+  },
 ]);
 
 export function applyMigrations(

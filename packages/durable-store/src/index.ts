@@ -6,6 +6,7 @@ export * from './exif-strip.js';
 export * from './types.js';
 export * from './repositories/accounts.js';
 export * from './repositories/aliases.js';
+export * from './repositories/known-chats.js';
 export * from './repositories/policies.js';
 export * from './repositories/mandates.js';
 export * from './repositories/tokens.js';

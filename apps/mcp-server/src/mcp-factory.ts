@@ -14,13 +14,16 @@ import {
   MCP_TOOL_NAMES,
   MCP_TOOL_OUTPUT_SCHEMAS,
   resolveRequestedAliasFilter,
+  sanitizeMenuOptions,
   sanitizeUntrustedText,
   TOKEN_SCOPE_TOOL_MAP,
+  UntrustedMenuOptionsSchema,
   type AgentMessage,
   type McpToolName,
   type TokenIntrospectResponse,
   type TokenScope,
   type UntrustedInboundFields,
+  type UntrustedMenuOptions,
   type UntrustedText,
 } from '@wa-mcp-gateway/core-contracts';
 import type { BrokerAgentClient } from './broker-client.js';
@@ -42,7 +45,7 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_accounts_list: {
     title: 'List WhatsApp Accounts',
     description:
-      'List WhatsApp accounts visible to the caller capability token, along with gateway capabilities and token alias scopes.',
+      'List WhatsApp accounts (including role metadata) visible to the caller capability token, along with gateway capabilities and token alias scopes.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_aliases_list: {
@@ -238,12 +241,37 @@ function hardenUntrustedFields(fields: UntrustedInboundFields): UntrustedInbound
   return hardened;
 }
 
+function hardenMenuOptions(
+  menuOptions: UntrustedMenuOptions | undefined,
+): UntrustedMenuOptions | undefined {
+  if (menuOptions === undefined) {
+    return undefined;
+  }
+  const strictCheck = UntrustedMenuOptionsSchema.safeParse(menuOptions);
+  if (!strictCheck.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Message menuOptions failed strict untrusted schema validation',
+    );
+  }
+  return sanitizeMenuOptions(strictCheck.data);
+}
+
 function hardenMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-  return messages.slice(0, MAX_WAIT_MESSAGES).map((msg) => ({
-    ...msg,
-    untrusted: true,
-    fields: hardenUntrustedFields(msg.fields),
-  }));
+  return messages.slice(0, MAX_WAIT_MESSAGES).map((msg) => {
+    const hardenedMenuOptions = hardenMenuOptions(msg.menuOptions);
+    const hardened: AgentMessage = {
+      ...msg,
+      untrusted: true,
+      fields: hardenUntrustedFields(msg.fields),
+    };
+    if (hardenedMenuOptions !== undefined) {
+      hardened.menuOptions = hardenedMenuOptions;
+    } else {
+      delete hardened.menuOptions;
+    }
+    return hardened;
+  });
 }
 
 function estimateDecodedBase64Bytes(contentBase64: string): number {

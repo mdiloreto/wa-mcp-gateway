@@ -5,6 +5,9 @@ import {
   MAX_MANDATE_TTL_DAYS,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
   MandateRateLimitSchema,
+  PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
+  normalizeAccountRole,
+  type AccountRole,
   type AliasType,
   type ErrorCode,
   type Mandate,
@@ -33,9 +36,63 @@ import {
 
 export interface PolicyAccountRecord {
   readonly id: string;
+  readonly role?: AccountRole;
   readonly policyProfiles: readonly PolicyProfile[];
   readonly pnJid: string | null;
   readonly lidJid: string | null;
+}
+
+export const PERSONAL_ACCOUNT_WARNING_CODES = [
+  'personal_account_mandate',
+  'personal_account_auto_approval',
+  'personal_account_multi_alias_override',
+  'personal_account_unthrottled_override',
+] as const;
+
+export type PersonalAccountWarningCode = (typeof PERSONAL_ACCOUNT_WARNING_CODES)[number];
+
+export interface EvaluatePersonalMandateGuardrailsInput {
+  readonly operation: 'create' | 'renew';
+  readonly accountRole?: AccountRole | null;
+  readonly aliasIds: readonly string[];
+  readonly approvalMode?: MandateApprovalMode;
+  readonly rateLimit?: MandateRateLimit | null;
+  readonly clearRateLimit?: boolean;
+  readonly previousRateLimit?: MandateRateLimit | null;
+  readonly allowMultiAliasPersonal?: boolean;
+  readonly allowUnthrottledPersonal?: boolean;
+}
+
+export interface PersonalMandateGuardrailResult {
+  readonly accountRole: AccountRole;
+  readonly approvalMode: MandateApprovalMode;
+  readonly rateLimit: MandateRateLimit | null | undefined;
+  readonly clearRateLimit: boolean;
+  readonly defaultRateLimitApplied: boolean;
+  readonly overridesUsed: {
+    readonly allowMultiAliasPersonal: boolean;
+    readonly allowUnthrottledPersonal: boolean;
+  };
+  readonly warnings: readonly PersonalAccountWarningCode[];
+}
+
+export interface PrepareMandateMutationPolicyInput {
+  readonly operation: 'create' | 'renew';
+  readonly accountRole?: AccountRole | null;
+  readonly aliasIds: readonly string[];
+  readonly approvalMode?: MandateApprovalMode;
+  readonly expiresAt: string;
+  readonly rateLimit?: MandateRateLimitInput | null;
+  readonly clearRateLimit?: boolean;
+  readonly previousRateLimit?: MandateRateLimit | null;
+  readonly allowMultiAliasPersonal?: boolean;
+  readonly allowUnthrottledPersonal?: boolean;
+  readonly now?: Date | string;
+}
+
+export interface PreparedMandateMutationPolicy extends PersonalMandateGuardrailResult {
+  readonly expiresAt: string;
+  readonly aliasIds: readonly string[];
 }
 
 export interface PolicyAliasRecord {
@@ -361,6 +418,205 @@ export function validateMandateCreateOrRenewInput(
   return {
     expiresAt: input.expiresAt,
     rateLimit: parsed.data,
+  };
+}
+
+function normalizeMandateAliasIds(aliasIds: readonly string[]): string[] {
+  if (aliasIds.length === 0) {
+    throw new GatewayError('ERR_VALIDATION', 'Mandate must target at least one alias', {
+      field: 'aliasIds',
+    });
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const id of aliasIds) {
+    if (typeof id !== 'string' || id.trim().length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'Mandate aliasIds must be non-empty strings', {
+        field: 'aliasIds',
+      });
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Evaluates formal `bot` vs `personal` account-role guardrails for mandate creation/renewal:
+ * - `bot`: preserves existing V1.1 behavior unchanged (zero extra restrictions or warnings).
+ * - `personal`:
+ *   - Enforces single-alias scope by default (`ERR_VALIDATION` unless `allowMultiAliasPersonal === true`).
+ *   - Applies conservative default human-pacing rolling `rateLimit` (`5/3600s`) when omitted on create
+ *     (or when renewing an unthrottled mandate) unless `allowUnthrottledPersonal === true`.
+ *   - Rejects clearing `rateLimit` (`clearRateLimit: true` or `rateLimit: null` on renew) with
+ *     `ERR_VALIDATION` unless `allowUnthrottledPersonal === true`.
+ *   - Emits structured risk warnings suitable for owner responses and immutable `audit_events`.
+ */
+export function evaluatePersonalMandateGuardrails(
+  input: EvaluatePersonalMandateGuardrailsInput,
+): PersonalMandateGuardrailResult {
+  const accountRole = normalizeAccountRole(input.accountRole);
+  const approvalMode: MandateApprovalMode = input.approvalMode ?? 'required';
+  const uniqueAliasIds = normalizeMandateAliasIds(input.aliasIds);
+
+  if (accountRole === 'bot') {
+    const clearRateLimit = input.clearRateLimit === true || input.rateLimit === null;
+    return {
+      accountRole,
+      approvalMode,
+      rateLimit: input.clearRateLimit === true ? null : input.rateLimit,
+      clearRateLimit,
+      defaultRateLimitApplied: false,
+      overridesUsed: {
+        allowMultiAliasPersonal: false,
+        allowUnthrottledPersonal: false,
+      },
+      warnings: [],
+    };
+  }
+
+  const isMultiAlias = uniqueAliasIds.length > 1;
+  if (isMultiAlias && input.allowMultiAliasPersonal !== true) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Personal accounts restrict mandates to a single target alias by default; supply allowMultiAliasPersonal=true under step-up confirmation to override',
+      {
+        field: 'aliasIds',
+        accountRole: 'personal',
+        aliasCount: uniqueAliasIds.length,
+        overrideFlag: 'allowMultiAliasPersonal',
+      },
+    );
+  }
+  const multiAliasOverrideUsed = isMultiAlias && input.allowMultiAliasPersonal === true;
+
+  let effectiveRateLimit: MandateRateLimit | null | undefined;
+  let effectiveClearRateLimit = false;
+  let defaultRateLimitApplied = false;
+  let unthrottledOverrideUsed = false;
+
+  if (input.operation === 'create') {
+    if (input.clearRateLimit === true) {
+      if (input.allowUnthrottledPersonal !== true) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Cannot disable rolling rateLimit on a personal account mandate without allowUnthrottledPersonal=true under step-up confirmation',
+          {
+            field: 'clearRateLimit',
+            accountRole: 'personal',
+            overrideFlag: 'allowUnthrottledPersonal',
+          },
+        );
+      }
+      effectiveRateLimit = null;
+      effectiveClearRateLimit = true;
+      unthrottledOverrideUsed = true;
+    } else if (input.rateLimit !== undefined && input.rateLimit !== null) {
+      effectiveRateLimit = input.rateLimit;
+    } else if (input.allowUnthrottledPersonal === true) {
+      effectiveRateLimit = null;
+      unthrottledOverrideUsed = true;
+    } else {
+      effectiveRateLimit = { ...PERSONAL_DEFAULT_MANDATE_RATE_LIMIT };
+      defaultRateLimitApplied = true;
+    }
+  } else {
+    const requestingClear = input.clearRateLimit === true || input.rateLimit === null;
+    if (requestingClear) {
+      if (input.allowUnthrottledPersonal !== true) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Cannot clear rolling rateLimit on a personal account mandate without allowUnthrottledPersonal=true under step-up confirmation',
+          {
+            field: 'clearRateLimit',
+            accountRole: 'personal',
+            overrideFlag: 'allowUnthrottledPersonal',
+          },
+        );
+      }
+      effectiveRateLimit = null;
+      effectiveClearRateLimit = true;
+      unthrottledOverrideUsed = true;
+    } else if (input.rateLimit !== undefined) {
+      effectiveRateLimit = input.rateLimit;
+    } else if (input.previousRateLimit === null) {
+      if (input.allowUnthrottledPersonal === true) {
+        effectiveRateLimit = null;
+        unthrottledOverrideUsed = true;
+      } else {
+        effectiveRateLimit = { ...PERSONAL_DEFAULT_MANDATE_RATE_LIMIT };
+        defaultRateLimitApplied = true;
+      }
+    } else {
+      effectiveRateLimit = input.previousRateLimit;
+    }
+  }
+
+  const warnings: PersonalAccountWarningCode[] = ['personal_account_mandate'];
+  if (approvalMode === 'auto') {
+    warnings.push('personal_account_auto_approval');
+  }
+  if (multiAliasOverrideUsed) {
+    warnings.push('personal_account_multi_alias_override');
+  }
+  if (unthrottledOverrideUsed) {
+    warnings.push('personal_account_unthrottled_override');
+  }
+
+  return {
+    accountRole,
+    approvalMode,
+    rateLimit: effectiveRateLimit,
+    clearRateLimit: effectiveClearRateLimit,
+    defaultRateLimitApplied,
+    overridesUsed: {
+      allowMultiAliasPersonal: multiAliasOverrideUsed,
+      allowUnthrottledPersonal: unthrottledOverrideUsed,
+    },
+    warnings,
+  };
+}
+
+/**
+ * Combined mandate create/renew validation + `bot` vs `personal` account-role guardrail
+ * preparation for broker owner mutation handlers.
+ */
+export function prepareMandateMutationPolicy(
+  input: PrepareMandateMutationPolicyInput,
+): PreparedMandateMutationPolicy {
+  const uniqueAliasIds = normalizeMandateAliasIds(input.aliasIds);
+
+  const validated = validateMandateCreateOrRenewInput({
+    expiresAt: input.expiresAt,
+    ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+    ...(input.clearRateLimit !== undefined ? { clearRateLimit: input.clearRateLimit } : {}),
+    ...(input.now !== undefined ? { now: input.now } : {}),
+  });
+
+  const guardrails = evaluatePersonalMandateGuardrails({
+    operation: input.operation,
+    ...(input.accountRole !== undefined ? { accountRole: input.accountRole } : {}),
+    aliasIds: uniqueAliasIds,
+    ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+    ...(validated.rateLimit !== undefined ? { rateLimit: validated.rateLimit } : {}),
+    ...(input.clearRateLimit !== undefined ? { clearRateLimit: input.clearRateLimit } : {}),
+    ...(input.previousRateLimit !== undefined
+      ? { previousRateLimit: input.previousRateLimit }
+      : {}),
+    ...(input.allowMultiAliasPersonal !== undefined
+      ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+      : {}),
+    ...(input.allowUnthrottledPersonal !== undefined
+      ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+      : {}),
+  });
+
+  return {
+    ...guardrails,
+    expiresAt: validated.expiresAt,
+    aliasIds: uniqueAliasIds,
   };
 }
 

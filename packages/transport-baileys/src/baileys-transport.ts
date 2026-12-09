@@ -7,20 +7,29 @@ import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
   GatewayError,
+  MAX_GROUP_SUBJECT_LENGTH,
+  MAX_KNOWN_CHATS_EVENT_BATCH,
   MAX_OWNER_MEDIA_BYTES,
+  PN_JID_DOMAIN,
   RPC_BLOB_CHUNK_BYTES,
+  TransportCreateGroupInputSchema,
+  TransportCreateGroupResultSchema,
   TransportDownloadMediaInputSchema,
   TransportSendMediaPayloadSchema,
   TransportSendMenuReplyInputSchema,
   TransportSendTextInputSchema,
   classifyDisconnectCode,
+  getJidKind,
   isGatewayError,
   normalizeE164Digits,
   normalizeJid,
   type AccountTransport,
   type ErrorCode,
+  type TransportCreateGroupInput,
+  type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
   type TransportDownloadedMedia,
+  type TransportKnownChatItem,
   type TransportOutboxSeenResult,
   type TransportPushEvent,
   type TransportSendMediaInput,
@@ -40,6 +49,10 @@ import makeWASocket, {
   type AnyMessageContent,
   type BaileysEventEmitter,
   type BinaryNode,
+  type Chat,
+  type ChatUpdate,
+  type Contact,
+  type GroupMetadata,
   type MediaDownloadOptions,
   type MessageGenerationOptions,
   type MessageRelayOptions,
@@ -53,9 +66,14 @@ import { AtomicAuthStore } from './auth-store.js';
 import type { AtomicFsOps } from './fs-atomic.js';
 import {
   extractMediaDescriptor,
+  mapChatsToKnownChats,
+  mapContactsToKnownChats,
+  mapGroupsToKnownChats,
+  mapInboundMessageToKnownChat,
   mapInboundWAMessage,
   mapMessageUpdateToReceipt,
   mapUserReceiptUpdateToReceipt,
+  type KnownChatNameCache,
 } from './inbound-mapper.js';
 import {
   DEFAULT_PINNED_WA_VERSION,
@@ -91,6 +109,7 @@ export interface BaileysSocketLike {
   ): Promise<string>;
   sendNode?(frame: BinaryNode): Promise<void>;
   requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
+  groupCreate?(subject: string, participants: string[]): Promise<GroupMetadata>;
   updateMediaMessage?(message: WAMessage): Promise<WAMessage>;
   end(error: Error | undefined): Promise<void> | void;
 }
@@ -147,6 +166,8 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 45_000;
 const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
 const DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
+const DEFAULT_MAX_KNOWN_CHAT_CACHE_SIZE = 2_000;
+const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
   'ECONNRESET',
@@ -261,7 +282,12 @@ function mapSendErrorCode(error: unknown, fallback: ErrorCode): ErrorCode {
   }
   if (error instanceof Error) {
     const msg = error.message.toLowerCase();
-    if (msg.includes('unsupported')) {
+    if (
+      msg.includes('unsupported') ||
+      msg.includes('not supported') ||
+      msg.includes('not-implemented') ||
+      msg.includes('feature-not-implemented')
+    ) {
       return 'ERR_UNSUPPORTED_OPERATION';
     }
     if (msg.includes('media') && (msg.includes('invalid') || msg.includes('hash') || msg.includes('digest'))) {
@@ -269,6 +295,61 @@ function mapSendErrorCode(error: unknown, fallback: ErrorCode): ErrorCode {
     }
   }
   return fallback;
+}
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeCreateGroupParticipants(rawParticipants: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalizedList: string[] = [];
+
+  for (const rawEntry of rawParticipants) {
+    const trimmed = rawEntry.trim();
+    if (trimmed.length === 0 || hasAsciiControlChar(trimmed) || /\s/.test(trimmed)) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid group participant identifier', {
+        field: 'participants',
+      });
+    }
+
+    let jid: string;
+    if (trimmed.includes('@')) {
+      const normalized = normalizeJid(trimmed);
+      if (getJidKind(normalized) !== 'pn') {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Group participants must be E.164 phone numbers or @s.whatsapp.net PN JIDs',
+          { field: 'participants' },
+        );
+      }
+      const userPart = normalized.slice(0, normalized.indexOf('@'));
+      if (!PN_USER_DIGITS_REGEX.test(userPart)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Group participant PN JID must contain a valid E.164 phone number',
+          { field: 'participants' },
+        );
+      }
+      jid = normalized;
+    } else {
+      const digits = normalizeE164Digits(trimmed);
+      jid = `${digits}@${PN_JID_DOMAIN}`;
+    }
+
+    if (!seen.has(jid)) {
+      seen.add(jid);
+      normalizedList.push(jid);
+    }
+  }
+
+  return normalizedList;
 }
 
 function defaultExtensionForMime(mimeType: string): string {
@@ -354,7 +435,24 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private readonly eventListeners = new Set<(event: TransportPushEvent) => void>();
   private readonly inboundMessageCache = new Map<string, WAMessage>();
+  private readonly knownChatNameMap = new Map<string, string>();
   private readonly stanzaWriteHooks = new Map<string, () => void>();
+  private readonly knownChatNameCache: KnownChatNameCache = {
+    get: (jid: string): string | undefined => this.knownChatNameMap.get(jid),
+    remember: (jid: string, displayName: string): void => {
+      if (this.knownChatNameMap.has(jid)) {
+        this.knownChatNameMap.delete(jid);
+      }
+      this.knownChatNameMap.set(jid, displayName);
+      while (this.knownChatNameMap.size > DEFAULT_MAX_KNOWN_CHAT_CACHE_SIZE) {
+        const oldestKey = this.knownChatNameMap.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.knownChatNameMap.delete(oldestKey);
+      }
+    },
+  };
 
   private state: TransportConnectionState = 'idle';
   private socket: BaileysSocketLike | null = null;
@@ -638,8 +736,8 @@ export class BaileysAccountTransport implements AccountTransport {
 
   /**
    * Best-effort interactive menu reply supporting buttons, list, and native flow messages.
-   * Cleanly falls back to `{ outcome: 'failed_prewrite', errorCode: 'ERR_UNSUPPORTED_OPERATION' }`
-   * whenever the target message is absent or not a supported interactive menu.
+   * Cleanly falls back to `{ outcome: 'failed_prewrite', errorCode: 'ERR_UNSUPPORTED_OPERATION', fallback: 'wa_send_text' }`
+   * whenever the target message is absent, unsupported, or rejected by protocol.
    */
   public async sendMenuReply(input: TransportSendMenuReplyInput): Promise<TransportSendResult> {
     const parsed = TransportSendMenuReplyInputSchema.safeParse(input);
@@ -662,7 +760,11 @@ export class BaileysAccountTransport implements AccountTransport {
     );
     const protoMessage = this.buildBestEffortMenuReplyProto(targetMessage, req);
     if (protoMessage === null) {
-      return { outcome: 'failed_prewrite', errorCode: 'ERR_UNSUPPORTED_OPERATION' };
+      return {
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      };
     }
 
     let wrapped: WAMessage;
@@ -672,23 +774,37 @@ export class BaileysAccountTransport implements AccountTransport {
         messageId: req.messageId,
       });
     } catch (error) {
+      const errorCode = mapSendErrorCode(error, 'ERR_UNSUPPORTED_OPERATION');
       return {
         outcome: 'failed_prewrite',
-        errorCode: mapSendErrorCode(error, 'ERR_UNSUPPORTED_OPERATION'),
+        errorCode,
+        ...(errorCode === 'ERR_UNSUPPORTED_OPERATION' ? { fallback: 'wa_send_text' as const } : {}),
       };
     }
 
     if (wrapped.message === null || wrapped.message === undefined) {
-      return { outcome: 'failed_prewrite', errorCode: 'ERR_UNSUPPORTED_OPERATION' };
+      return {
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      };
     }
 
-    return this.persistAndRelay(
+    const result = await this.persistAndRelay(
       socket,
       req.outboxId,
       req.messageId,
       req.recipientJid,
       wrapped.message,
     );
+    if (result.outcome === 'failed_prewrite' && result.errorCode === 'ERR_UNSUPPORTED_OPERATION') {
+      return {
+        outcome: 'failed_prewrite',
+        errorCode: 'ERR_UNSUPPORTED_OPERATION',
+        fallback: 'wa_send_text',
+      };
+    }
+    return result;
   }
 
   public async downloadMedia(input: TransportDownloadMediaInput): Promise<TransportDownloadedMedia> {
@@ -776,6 +892,106 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   /**
+   * Creates a WhatsApp group via Baileys `groupCreate` over the existing egress-proxy-routed socket.
+   * Normalizes participant E.164/PN JIDs, validates the returned canonical `@g.us` group JID,
+   * and fails closed with `ERR_TRANSPORT_DISCONNECTED` when offline or unlinked.
+   */
+  public async createGroup(input: TransportCreateGroupInput): Promise<TransportCreateGroupResult> {
+    const parsed = TransportCreateGroupInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid createGroup request', {
+        field: 'createGroup',
+      });
+    }
+
+    const subject = parsed.data.subject.trim();
+    if (
+      subject.length === 0 ||
+      subject.length > MAX_GROUP_SUBJECT_LENGTH ||
+      hasAsciiControlChar(subject)
+    ) {
+      throw new GatewayError('ERR_VALIDATION', 'Group subject must be non-empty without control characters', {
+        field: 'subject',
+      });
+    }
+
+    const participantJids = normalizeCreateGroupParticipants(parsed.data.participants ?? []);
+
+    const socket = this.getReadySocketForSend();
+    if (socket === null || !this.isSessionLinked(socket)) {
+      throw new GatewayError(
+        'ERR_TRANSPORT_DISCONNECTED',
+        'Account transport must be connected and linked to create a group',
+      );
+    }
+
+    if (typeof socket.groupCreate !== 'function') {
+      throw new GatewayError(
+        'ERR_UNSUPPORTED_OPERATION',
+        'Active transport socket does not support groupCreate',
+      );
+    }
+
+    let metadata: GroupMetadata;
+    try {
+      metadata = await socket.groupCreate(subject, participantJids);
+    } catch (error) {
+      if (isGatewayError(error)) {
+        throw error;
+      }
+      throw new GatewayError(
+        mapSendErrorCode(error, 'ERR_TRANSPORT_DISCONNECTED'),
+        error instanceof Error ? error.message : 'Failed to create WhatsApp group',
+      );
+    }
+
+    const normalizedGroupJid = tryNormalizeJid(metadata.id);
+    if (normalizedGroupJid === undefined || getJidKind(normalizedGroupJid) !== 'group') {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Baileys groupCreate did not return a canonical @g.us group JID',
+      );
+    }
+
+    const rawReturnedSubject = typeof metadata.subject === 'string' ? metadata.subject.trim() : '';
+    const resolvedSubject =
+      rawReturnedSubject.length > 0 &&
+      rawReturnedSubject.length <= MAX_GROUP_SUBJECT_LENGTH &&
+      !hasAsciiControlChar(rawReturnedSubject)
+        ? rawReturnedSubject
+        : subject;
+
+    const returnedParticipants: string[] = [];
+    const seenReturned = new Set<string>();
+    if (Array.isArray(metadata.participants)) {
+      for (const participant of metadata.participants) {
+        const normalized = tryNormalizeJid(participant.id);
+        if (normalized !== undefined && !seenReturned.has(normalized)) {
+          seenReturned.add(normalized);
+          returnedParticipants.push(normalized);
+        }
+      }
+    }
+
+    const resolvedParticipants =
+      returnedParticipants.length > 0 ? returnedParticipants : participantJids;
+
+    const createdAt =
+      typeof metadata.creation === 'number' &&
+      Number.isFinite(metadata.creation) &&
+      metadata.creation > 0
+        ? new Date(metadata.creation > 1e12 ? metadata.creation : metadata.creation * 1000).toISOString()
+        : this.isoNow();
+
+    return TransportCreateGroupResultSchema.parse({
+      groupJid: normalizedGroupJid,
+      subject: resolvedSubject,
+      participantJids: resolvedParticipants,
+      createdAt,
+    });
+  }
+
+  /**
    * Disconnects active session, wipes all auth credentials + Signal keys + `seenOutboxIds`
    * on `authDir`, fsyncs the directory, and returns `{ wiped: true }`.
    */
@@ -783,6 +999,7 @@ export class BaileysAccountTransport implements AccountTransport {
     this.assertNotClosed();
     await this.disconnect();
     this.inboundMessageCache.clear();
+    this.knownChatNameMap.clear();
     await this.authStore.wipeAuth();
     await this.seenOutboxStore.wipe();
     return { wiped: true };
@@ -795,6 +1012,7 @@ export class BaileysAccountTransport implements AccountTransport {
     await this.disconnect();
     this.state = 'closed';
     this.inboundMessageCache.clear();
+    this.knownChatNameMap.clear();
     this.eventListeners.clear();
     await this.authStore.close();
     await this.proxyAgents.close();
@@ -875,6 +1093,60 @@ export class BaileysAccountTransport implements AccountTransport {
       return null;
     }
     return this.socket;
+  }
+
+  private isSessionLinked(socket: BaileysSocketLike): boolean {
+    return (
+      this.authStore.creds.registered ||
+      (typeof socket.user?.id === 'string' && socket.user.id.length > 0) ||
+      (typeof socket.user?.lid === 'string' && socket.user.lid.length > 0) ||
+      (typeof this.authStore.creds.me?.id === 'string' && this.authStore.creds.me.id.length > 0) ||
+      (typeof this.authStore.creds.me?.lid === 'string' && this.authStore.creds.me.lid.length > 0)
+    );
+  }
+
+  private emitKnownChats(items: readonly TransportKnownChatItem[]): void {
+    if (items.length === 0) {
+      return;
+    }
+
+    const deduped = new Map<string, TransportKnownChatItem>();
+    for (const item of items) {
+      const existing = deduped.get(item.jid);
+      if (existing === undefined) {
+        deduped.set(item.jid, item);
+        continue;
+      }
+      const nextDisplayName =
+        item.displayName !== item.jid ? item.displayName : existing.displayName;
+      let nextLastActivityAt = existing.lastActivityAt;
+      if (typeof item.lastActivityAt === 'string' && item.lastActivityAt.length > 0) {
+        if (
+          typeof nextLastActivityAt !== 'string' ||
+          item.lastActivityAt > nextLastActivityAt
+        ) {
+          nextLastActivityAt = item.lastActivityAt;
+        }
+      }
+      deduped.set(item.jid, {
+        jid: item.jid,
+        chatType: item.chatType,
+        displayName: nextDisplayName,
+        ...(nextLastActivityAt !== undefined ? { lastActivityAt: nextLastActivityAt } : {}),
+      });
+    }
+
+    const merged = Array.from(deduped.values());
+    for (let offset = 0; offset < merged.length; offset += MAX_KNOWN_CHATS_EVENT_BATCH) {
+      const batch = merged.slice(offset, offset + MAX_KNOWN_CHATS_EVENT_BATCH);
+      if (batch.length > 0) {
+        this.emitEvent({
+          event: 'knownChats',
+          payload: { chats: batch },
+          timestamp: this.isoNow(),
+        });
+      }
+    }
   }
 
   private getUserJid(socket: BaileysSocketLike): string {
@@ -970,6 +1242,15 @@ export class BaileysAccountTransport implements AccountTransport {
     }
 
     if (content.interactiveMessage !== null && content.interactiveMessage !== undefined) {
+      const nativeButtons = content.interactiveMessage.nativeFlowMessage?.buttons;
+      if (Array.isArray(nativeButtons) && nativeButtons.length > 0) {
+        const hasReplyableButton = nativeButtons.some(
+          (btn) => btn.name === 'quick_reply' || btn.name === 'single_select',
+        );
+        if (!hasReplyableButton) {
+          return null;
+        }
+      }
       return {
         interactiveResponseMessage: {
           body: {
@@ -1257,6 +1538,7 @@ export class BaileysAccountTransport implements AccountTransport {
       if (this.socket !== sock) {
         return;
       }
+      const discoveredChats: TransportKnownChatItem[] = [];
       for (const msg of payload.messages) {
         this.cacheInboundMessageForLookup(msg);
         const mapped = mapInboundWAMessage(msg, this.now());
@@ -1266,8 +1548,57 @@ export class BaileysAccountTransport implements AccountTransport {
             payload: mapped,
             timestamp: this.isoNow(),
           });
+          const knownChat = mapInboundMessageToKnownChat(mapped, this.knownChatNameCache);
+          if (knownChat !== null) {
+            discoveredChats.push(knownChat);
+          }
         }
       }
+      if (discoveredChats.length > 0) {
+        this.emitKnownChats(discoveredChats);
+      }
+    };
+
+    const onChatsUpsert = (chats: Chat[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapChatsToKnownChats(chats, 'upsert', this.knownChatNameCache));
+    };
+
+    const onChatsUpdate = (updates: ChatUpdate[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapChatsToKnownChats(updates, 'update', this.knownChatNameCache));
+    };
+
+    const onContactsUpsert = (contacts: Contact[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapContactsToKnownChats(contacts, this.knownChatNameCache));
+    };
+
+    const onContactsUpdate = (updates: Partial<Contact>[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapContactsToKnownChats(updates, this.knownChatNameCache));
+    };
+
+    const onGroupsUpsert = (groups: GroupMetadata[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapGroupsToKnownChats(groups, 'upsert', this.knownChatNameCache));
+    };
+
+    const onGroupsUpdate = (updates: Partial<GroupMetadata>[]): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      this.emitKnownChats(mapGroupsToKnownChats(updates, 'update', this.knownChatNameCache));
     };
 
     const onMessagesUpdate = (updates: Parameters<typeof mapMessageUpdateToReceipt>[0][]): void => {
@@ -1309,6 +1640,12 @@ export class BaileysAccountTransport implements AccountTransport {
     sock.ev.on('messages.upsert', onMessagesUpsert);
     sock.ev.on('messages.update', onMessagesUpdate);
     sock.ev.on('message-receipt.update', onMessageReceiptUpdate);
+    sock.ev.on('chats.upsert', onChatsUpsert);
+    sock.ev.on('chats.update', onChatsUpdate);
+    sock.ev.on('contacts.upsert', onContactsUpsert);
+    sock.ev.on('contacts.update', onContactsUpdate);
+    sock.ev.on('groups.upsert', onGroupsUpsert);
+    sock.ev.on('groups.update', onGroupsUpdate);
 
     this.detachSocketListeners = () => {
       sock.ev.off('creds.update', onCredsUpdate);
@@ -1316,6 +1653,12 @@ export class BaileysAccountTransport implements AccountTransport {
       sock.ev.off('messages.upsert', onMessagesUpsert);
       sock.ev.off('messages.update', onMessagesUpdate);
       sock.ev.off('message-receipt.update', onMessageReceiptUpdate);
+      sock.ev.off('chats.upsert', onChatsUpsert);
+      sock.ev.off('chats.update', onChatsUpdate);
+      sock.ev.off('contacts.upsert', onContactsUpsert);
+      sock.ev.off('contacts.update', onContactsUpdate);
+      sock.ev.off('groups.upsert', onGroupsUpsert);
+      sock.ev.off('groups.update', onGroupsUpdate);
     };
   }
 
