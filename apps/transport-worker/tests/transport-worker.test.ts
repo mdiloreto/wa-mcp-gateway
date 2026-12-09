@@ -118,6 +118,7 @@ interface FakeBrokerServer {
 async function createFakeBrokerRpcServer(
   expectedSlotId: string,
   expectedSecret: string,
+  port = 0,
 ): Promise<FakeBrokerServer> {
   const events: RpcPushEvent[] = [];
   const downloadedBlobs = new Map<string, Buffer[]>();
@@ -201,7 +202,7 @@ async function createFakeBrokerRpcServer(
   });
 
   await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', resolve);
+    server.listen(port, '127.0.0.1', resolve);
   });
   const addr = server.address() as AddressInfo;
 
@@ -788,5 +789,61 @@ describe('transport-worker authenticated slot RPC integration', () => {
         params: {},
       }),
     ).toEqual({ type: 'response', requestId: 'req-wipe', ok: true, result: { wiped: true } });
+  });
+
+  it('re-authenticates to the broker after it restarts on the same port', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-rpc-restart-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const slotSecret = 'slot-1-secret-0123456789abcdef0123456789abcdef';
+    const secretFile = join(dir, 'slot-1.secret');
+    await writeFile(secretFile, `${slotSecret}\n`, { mode: 0o400 });
+    await chmod(secretFile, 0o400);
+
+    const firstBroker = await createFakeBrokerRpcServer('slot-1', slotSecret);
+    cleanups.push(() => firstBroker.close());
+
+    const config = await loadWorkerConfigFromEnv({
+      env: {
+        SLOT_ID: 'slot-1',
+        BROKER_RPC_HOST: '127.0.0.1',
+        BROKER_RPC_PORT: String(firstBroker.port),
+        SLOT_SECRET_FILE: secretFile,
+        AUTH_DIR: join(dir, 'auth'),
+        EGRESS_PROXY_URL: 'http://127.0.0.1:3128',
+        WA_VERSION: '2.3000.1020000000',
+      },
+    });
+
+    const worker: StartedTransportWorker = await startTransportWorker(config, {
+      socketFactory: () => createFakeBaileysSocket().socket,
+    });
+    cleanups.push(() => worker.stop());
+
+    expect(worker.rpcWorker.isAuthenticated()).toBe(true);
+
+    await firstBroker.close();
+    // Let the worker observe the dropped connection before the broker comes back.
+    for (let i = 0; i < 100; i += 1) {
+      if (!worker.rpcWorker.isAuthenticated()) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const restarted = await createFakeBrokerRpcServer('slot-1', slotSecret, firstBroker.port);
+    cleanups.push(() => restarted.close());
+
+    for (let i = 0; i < 160; i += 1) {
+      if (worker.rpcWorker.isAuthenticated()) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(worker.rpcWorker.isAuthenticated()).toBe(true);
+
+    expect(
+      await restarted.sendCommand({
+        type: 'command',
+        requestId: 'req-after-restart',
+        command: 'queryOutboxSeen',
+        params: { outboxId: 'out-rpc-1' },
+      }),
+    ).toMatchObject({ type: 'response', requestId: 'req-after-restart', ok: true });
   });
 });
