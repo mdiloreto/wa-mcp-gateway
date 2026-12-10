@@ -19,6 +19,7 @@ import {
   DEFAULT_STEPUP_VERIFIED_TTL_MS,
   STEPUP_FACTOR_LOCKOUT_DECAY_MS,
   STEPUP_FACTOR_LOCKOUT_THRESHOLD,
+  computeFactorLockoutBackoffMs,
   generateBaileysMessageId,
   type DurableStore,
   type StepUpChallengeRecord,
@@ -755,11 +756,11 @@ function normalizeRpIdList(rpIds: readonly string[]): readonly string[] {
   return Object.freeze(deduped);
 }
 
-function isCryptoWebAuthnSignatureFailure(err: unknown): err is GatewayError {
+function isVerificationFailureError(err: unknown): err is GatewayError {
   return (
     isGatewayError(err) &&
     err.code === 'ERR_STEP_UP_INVALID' &&
-    err.details?.reason === 'signature_invalid'
+    err.details?.reason === 'verification_failed'
   );
 }
 
@@ -793,6 +794,9 @@ export class BrokerStepUpService {
   private readonly totpLastAcceptedStep = new Map<string, number>();
   private readonly oobChallengeTimestamps: number[] = [];
   private readonly factorChallengeTimestamps = new Map<string, number[]>();
+  private oobFailedAttempts = 0;
+  private oobLastFailedAtMs: number | null = null;
+  private oobLockedUntilMs: number | null = null;
   private startupFallbackAudited = false;
   private startupFallbackSelfChatNotified = false;
   private startupLocksResetExecuted = false;
@@ -872,6 +876,7 @@ export class BrokerStepUpService {
   public ensureBootstrapInitialized(): { readonly initializedNewSecret: boolean } {
     if (this.resetLocksOnStartup && !this.startupLocksResetExecuted) {
       this.startupLocksResetExecuted = true;
+      this.resetOobFailures();
       const resetFactorCount = this.store.stepUp.resetAllFactorLocks();
       this.store.audit.append({
         severity: 'high',
@@ -1155,13 +1160,12 @@ export class BrokerStepUpService {
     const summary = buildChallengeSummary(input.operation, displayParams);
     const nowDate = input.now ?? new Date();
 
-    // R2-1 / R3-1: Refuse challenge creation while the factor is durably locked out (with decay & audit).
-    this.assertFactorNotLocked(factor, nowDate.getTime(), {
-      operation: input.operation,
-      stage: 'create_challenge',
-    });
-
     if (mode === 'oob_self_chat') {
+      // R4-A: OOB self-chat uses its own failure bucket (never checks or locks the named factor).
+      this.assertOobNotLocked(nowDate.getTime(), {
+        operation: input.operation,
+        stage: 'create_challenge',
+      });
       this.consumeOobChallengeRateLimit(nowDate.getTime(), factor.id, input.operation);
 
       const account = this.resolveOobSelfChatAccount(input.accountId);
@@ -1245,6 +1249,12 @@ export class BrokerStepUpService {
         verifiedAcr: challenge.verifiedAcr,
       };
     }
+
+    // R2-1 / R3-1 / R4-A: Refuse factor-mode challenge creation while the factor is durably locked out (with decay & audit).
+    this.assertFactorNotLocked(factor, nowDate.getTime(), {
+      operation: input.operation,
+      stage: 'create_challenge',
+    });
 
     // R2-1 / R3-1: Rate-limit factor-mode challenge creation per factor (with audit on 429).
     this.consumeFactorChallengeRateLimit(factor.id, nowDate.getTime(), input.operation);
@@ -1477,7 +1487,7 @@ export class BrokerStepUpService {
         requireDeviceBound: this.requireDeviceBoundPasskey,
       });
     } catch (err) {
-      const countFactorFailure = isCryptoWebAuthnSignatureFailure(err);
+      // R4-A: Never count WebAuthn failures against passkey factors (per-challenge maxAttempts still applies).
       let rateLimitErr: GatewayError | null = null;
       let expiredErr: GatewayError | null = null;
       try {
@@ -1486,7 +1496,7 @@ export class BrokerStepUpService {
           expectedOpHash: challenge.opHash,
           verified: false,
           acr: 'mfa',
-          countFactorFailure,
+          countFactorFailure: false,
           now: nowDate,
         });
       } catch (markErr) {
@@ -1495,7 +1505,7 @@ export class BrokerStepUpService {
         } else if (isChallengeExpiredError(markErr)) {
           expiredErr = markErr;
         }
-        // markChallengeVerified throws ERR_STEP_UP_INVALID after committing attempts++ (and factor failure++ only for crypto signature failures);
+        // markChallengeVerified throws ERR_STEP_UP_INVALID after committing attempts++;
         // rethrow original error to preserve ERR_STEP_UP_ASSURANCE_TOO_LOW when applicable.
       }
       if (rateLimitErr !== null) {
@@ -1520,7 +1530,7 @@ export class BrokerStepUpService {
         factor,
         operation: challenge.operation,
         expectedOpHash: challenge.opHash,
-        countedFactorFailure: countFactorFailure,
+        countedFactorFailure: false,
         nowMs: nowDate.getTime(),
       });
       throw err;
@@ -1616,11 +1626,20 @@ export class BrokerStepUpService {
     if (!factor?.active || factor.revokedAt !== null) {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor is no longer active');
     }
-    this.assertFactorNotLocked(factor, nowDate.getTime(), {
-      challengeId: challenge.id,
-      operation: input.operation,
-      stage: 'verify',
-    });
+    const isOobChallenge = challenge.codeHash !== null;
+    if (isOobChallenge) {
+      this.assertOobNotLocked(nowDate.getTime(), {
+        challengeId: challenge.id,
+        operation: input.operation,
+        stage: 'verify',
+      });
+    } else {
+      this.assertFactorNotLocked(factor, nowDate.getTime(), {
+        challengeId: challenge.id,
+        operation: input.operation,
+        stage: 'verify',
+      });
+    }
 
     const hasActivePasskey = this.store.stepUp.hasActivePasskeyFactor();
 
@@ -1793,7 +1812,7 @@ export class BrokerStepUpService {
           backupState: res.backupState,
         };
       } catch (err) {
-        const countFactorFailure = isCryptoWebAuthnSignatureFailure(err);
+        // R4-A: Never count WebAuthn failures against passkey factors (per-challenge maxAttempts still applies).
         let rateLimitErr: GatewayError | null = null;
         try {
           this.recordChallengeAttemptWithAudit({
@@ -1802,7 +1821,7 @@ export class BrokerStepUpService {
             operation: input.operation,
             expectedOpHash,
             verified: false,
-            countFactorFailure,
+            countFactorFailure: false,
             now: nowDate,
           });
         } catch (recErr) {
@@ -1851,20 +1870,27 @@ export class BrokerStepUpService {
       operation: input.operation,
       expectedOpHash,
       verified,
+      countFactorFailure: !isOobChallenge && factor.factorType !== 'passkey',
+      isOobChallenge,
       now: nowDate,
       onVerified: () => {
         if (updatedPasskeyMeta !== null) {
           this.store.stepUp.updateFactorMetadata(factor.id, updatedPasskeyMeta);
         }
         if (matchedTotpStep !== null) {
+          const { lastFailedAt: _clearedLastFailedAt, ...restMeta } = factor.metadata;
           const updatedMeta = {
-            ...factor.metadata,
+            ...restMeta,
             lastAcceptedStep: matchedTotpStep,
           };
           this.store.stepUp.updateFactorMetadata(factor.id, updatedMeta);
         }
       },
     });
+
+    if (isOobChallenge) {
+      this.resetOobFailures();
+    }
 
     if (matchedTotpStep !== null) {
       this.totpLastAcceptedStep.set(factor.id, matchedTotpStep);
@@ -2397,6 +2423,128 @@ export class BrokerStepUpService {
     return params;
   }
 
+  public getOobFailureState(
+    nowMs: number = Date.now(),
+  ): { readonly failedAttempts: number; readonly lockedUntil: string | null } {
+    this.decayOobFailuresIfQuiet(nowMs);
+    return {
+      failedAttempts: this.oobFailedAttempts,
+      lockedUntil:
+        this.oobLockedUntilMs !== null ? new Date(this.oobLockedUntilMs).toISOString() : null,
+    };
+  }
+
+  private decayOobFailuresIfQuiet(nowMs: number): void {
+    if (this.oobLockedUntilMs !== null) {
+      if (this.oobLockedUntilMs > nowMs) {
+        return;
+      }
+      if (nowMs - this.oobLockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
+        this.resetOobFailures();
+      }
+      return;
+    }
+    if (
+      this.oobFailedAttempts > 0 &&
+      this.oobLastFailedAtMs !== null &&
+      nowMs - this.oobLastFailedAtMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
+    ) {
+      this.resetOobFailures();
+    }
+  }
+
+  private assertOobNotLocked(
+    nowMs: number,
+    context?: {
+      readonly challengeId?: string;
+      readonly operation?: string;
+      readonly stage?: 'create_challenge' | 'verify';
+    },
+  ): void {
+    this.decayOobFailuresIfQuiet(nowMs);
+    if (this.oobLockedUntilMs !== null && this.oobLockedUntilMs > nowMs) {
+      const lockedUntil = new Date(this.oobLockedUntilMs).toISOString();
+      this.store.audit.append({
+        severity: 'warn',
+        eventType: 'stepup_oob_locked',
+        actorType: 'owner',
+        actorId: 'owner',
+        metadata: {
+          mode: 'oob_self_chat',
+          failedAttempts: this.oobFailedAttempts,
+          lockedUntil,
+          ...(context?.challengeId !== undefined ? { challengeId: context.challengeId } : {}),
+          ...(context?.operation !== undefined ? { operation: context.operation } : {}),
+          ...(context?.stage !== undefined ? { stage: context.stage } : {}),
+        },
+      });
+      throw new GatewayError(
+        'ERR_RATE_LIMITED',
+        'Self-chat OOB step-up verification is temporarily locked due to repeated failed attempts',
+        { mode: 'oob_self_chat', lockedUntil },
+      );
+    }
+  }
+
+  private recordOobFailure(
+    nowMs: number,
+  ): { readonly failedAttempts: number; readonly lockedUntil: string | null } {
+    this.decayOobFailuresIfQuiet(nowMs);
+    this.oobFailedAttempts += 1;
+    this.oobLastFailedAtMs = nowMs;
+    const backoffMs = computeFactorLockoutBackoffMs(this.oobFailedAttempts);
+    this.oobLockedUntilMs = backoffMs !== null ? nowMs + backoffMs : null;
+    return {
+      failedAttempts: this.oobFailedAttempts,
+      lockedUntil:
+        this.oobLockedUntilMs !== null ? new Date(this.oobLockedUntilMs).toISOString() : null,
+    };
+  }
+
+  private resetOobFailures(): void {
+    this.oobFailedAttempts = 0;
+    this.oobLastFailedAtMs = null;
+    this.oobLockedUntilMs = null;
+  }
+
+  private auditOobVerificationFailure(input: {
+    readonly challengeId: string;
+    readonly factor: StepUpFactorRecord;
+    readonly operation: string;
+    readonly expectedOpHash: string;
+    readonly oobFailedAttempts: number;
+    readonly oobLockedUntil: string | null;
+    readonly nowMs: number;
+  }): void {
+    const isActiveLockout =
+      input.oobFailedAttempts >= STEPUP_FACTOR_LOCKOUT_THRESHOLD &&
+      input.oobLockedUntil !== null &&
+      Date.parse(input.oobLockedUntil) > input.nowMs;
+
+    this.store.audit.append({
+      severity: isActiveLockout ? 'high' : 'warn',
+      eventType: 'stepup_verification_failed',
+      actorType: 'owner',
+      actorId: 'owner',
+      payloadHash: input.expectedOpHash,
+      metadata: {
+        challengeId: input.challengeId,
+        factorId: input.factor.id,
+        factorType: input.factor.factorType,
+        mode: 'oob_self_chat',
+        operation: input.operation,
+        oobFailedAttempts: input.oobFailedAttempts,
+        oobLockedUntil: input.oobLockedUntil,
+      },
+    });
+
+    if (isActiveLockout) {
+      void this.sendBestEffortSelfChatNotice(
+        `[wa-mcp-gateway security] Repeated OOB self-chat step-up verification failures (${input.oobFailedAttempts}) for operation=${input.operation}. oobLockedUntil=${input.oobLockedUntil}`,
+      );
+    }
+  }
+
   private assertFactorNotLocked(
     factor: StepUpFactorRecord,
     nowMs: number,
@@ -2406,6 +2554,10 @@ export class BrokerStepUpService {
       readonly stage?: 'create_challenge' | 'assert' | 'verify';
     },
   ): void {
+    // R4-A: Passkey factors are never subject to factor-level lockout.
+    if (factor.factorType === 'passkey') {
+      return;
+    }
     if (factor.lockedUntil !== null) {
       const lockedUntilMs = Date.parse(factor.lockedUntil);
       if (Number.isFinite(lockedUntilMs)) {
@@ -2421,6 +2573,11 @@ export class BrokerStepUpService {
           this.store.stepUp.decayFactorLockIfExpired(factor.id, nowMs);
         }
       }
+      return;
+    }
+    // R4-A: Also decay below-threshold failure counts (1..4 typos) after the 1h quiet window.
+    if (factor.failedAttempts > 0) {
+      this.store.stepUp.decayFactorLockIfExpired(factor.id, nowMs);
     }
   }
 
@@ -2494,6 +2651,7 @@ export class BrokerStepUpService {
     readonly expectedOpHash: string;
     readonly verified: boolean;
     readonly countFactorFailure?: boolean;
+    readonly isOobChallenge?: boolean;
     readonly now?: Date;
     readonly onVerified?: () => void;
   }): StepUpChallengeRecord {
@@ -2524,14 +2682,27 @@ export class BrokerStepUpService {
           expectedOpHash: input.expectedOpHash,
         });
       } else if (isGatewayError(err) && err.code === 'ERR_STEP_UP_INVALID') {
-        this.auditVerificationFailure({
-          challengeId: input.challengeId,
-          factor: input.factor,
-          operation: input.operation,
-          expectedOpHash: input.expectedOpHash,
-          countedFactorFailure: input.countFactorFailure !== false,
-          nowMs,
-        });
+        if (input.isOobChallenge && isVerificationFailureError(err)) {
+          const oobState = this.recordOobFailure(nowMs);
+          this.auditOobVerificationFailure({
+            challengeId: input.challengeId,
+            factor: input.factor,
+            operation: input.operation,
+            expectedOpHash: input.expectedOpHash,
+            oobFailedAttempts: oobState.failedAttempts,
+            oobLockedUntil: oobState.lockedUntil,
+            nowMs,
+          });
+        } else {
+          this.auditVerificationFailure({
+            challengeId: input.challengeId,
+            factor: input.factor,
+            operation: input.operation,
+            expectedOpHash: input.expectedOpHash,
+            countedFactorFailure: input.countFactorFailure !== false,
+            nowMs,
+          });
+        }
       }
       throw err;
     }

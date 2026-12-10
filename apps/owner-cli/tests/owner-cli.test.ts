@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -3698,5 +3698,307 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     ]);
     expect(ppRun.result.exitCode).toBe(0);
     expect((ppRun.json as { factor: { factorType: string } }).factor.factorType).toBe('passphrase');
+  });
+
+  it('R4-B: stores two-phase TOTP seed in 0600 state file off argv, auto-loads & deletes on run 2, prints otpauth URI once, refuses locally when missing, and supports --secret-file', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'wa-cli-r4b-'));
+    const dbPath = path.join(dir, 'broker.db');
+    const blobsDir = path.join(dir, 'blobs');
+    const backupsDir = path.join(dir, 'backups');
+    const socketPath = path.join(dir, 'owner.sock');
+    const bootstrapSecretFilePath = path.join(dir, 'bootstrap-secret');
+    const stateDir = path.join(dir, 'owner-state');
+    const emptyStateDir = path.join(dir, 'empty-state');
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath,
+      agentHttpPort: 0,
+      passkeyAllowedOrigins: ['http://localhost:8795'],
+      slots: [],
+      mountGuard: { allowUnsafeMount: true },
+      runStartupRecovery: false,
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      logLevel: 'silent',
+    });
+    await broker.start();
+    cleanups.push(async () => {
+      await broker.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const client = new OwnerSocketClient({ socketPath });
+
+    // Bootstrap passphrase and enroll passkey so two-phase passkey flow is active
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFilePath,
+      '--type',
+      'passphrase',
+      '--label',
+      'r4b-init-pp',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    const passkey = createEs256PasskeyFixture('localhost', 'http://localhost:8795');
+    const popCh = await client.createPasskeyPopChallenge({
+      publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+      coseAlgorithm: passkey.coseAlgorithm,
+      rpId: passkey.rpId,
+    });
+    const pkEnrollCh = await client.createStepUpChallenge({
+      operation: 'stepup:enroll',
+      params: {
+        factorType: 'passkey',
+        label: 'r4b-passkey',
+        deactivateExisting: false,
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+      },
+    });
+    await client.enrollStepUpFactor({
+      factor: {
+        factorType: 'passkey',
+        label: 'r4b-passkey',
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+        popAssertion: {
+          popChallengeId: popCh.popChallengeId,
+          ...passkey.signAssertion(popCh.popChallenge, 1),
+        },
+      },
+      deactivateExisting: false,
+      stepUp: { challengeId: pkEnrollCh.challengeId, passphrase: PASSPHRASE },
+    });
+
+    // 1. Two-phase Run 1 (`--stepup-passkey` without `--wait-passkey`):
+    //    Persists pending seed to 0600 file in WA_OWNER_STATE_DIR, NEVER prints raw seed or `--secret` hint!
+    const run1Stdout: string[] = [];
+    const run1Stderr: string[] = [];
+    const run1 = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-two-phase-totp',
+        '--keep-existing',
+        '--stepup-passkey',
+      ],
+      {
+        stdout: (t) => run1Stdout.push(t),
+        stderr: (t) => run1Stderr.push(t),
+        env: { WA_OWNER_STATE_DIR: stateDir },
+      },
+    );
+    expect(run1.exitCode).toBe(0);
+    const run1Data = run1.data as {
+      status: string;
+      challengeId: string;
+      challenge: { webAuthnChallenge: string };
+    };
+    expect(run1Data.status).toBe('passkey_approval_required');
+    const pendingFile = path.join(stateDir, `pending-totp-${run1Data.challengeId}.secret`);
+    expect(existsSync(pendingFile)).toBe(true);
+    expect(statSync(pendingFile).mode & 0o777).toBe(0o600);
+    const storedSeed = readFileSync(pendingFile, 'utf8').trim();
+    expect(storedSeed).toMatch(/^[A-Z2-7]{32}$/);
+
+    const run1OutText = run1Stdout.join('');
+    const run1ErrText = run1Stderr.join('');
+    expect(run1OutText).not.toContain('--secret');
+    expect(run1OutText).not.toContain(storedSeed);
+    expect(run1ErrText).not.toContain('--secret');
+    expect(run1ErrText).not.toContain(storedSeed);
+    expect(run1OutText).toContain(`--stepup-challenge-id ${run1Data.challengeId}`);
+
+    // Approve the passkey challenge in the broker (simulating browser approval)
+    const chDetails = await client.getStepUpChallenge(run1Data.challengeId);
+    await client.assertStepUpChallenge(
+      run1Data.challengeId,
+      passkey.signAssertion(chDetails.webAuthnChallenge ?? '', 2),
+    );
+
+    // 2. Run 2 when pending seed is missing MUST fail closed locally with ERR_VALIDATION BEFORE contacting broker!
+    const missingStdout: string[] = [];
+    const missingRun = await runOwnerCli(
+      [
+        '--socket',
+        path.join(dir, 'nonexistent-broker.sock'),
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-two-phase-totp',
+        '--keep-existing',
+        '--stepup-challenge-id',
+        run1Data.challengeId,
+        '--json',
+      ],
+      {
+        stdout: (t) => missingStdout.push(t),
+        stderr: () => undefined,
+        env: { WA_OWNER_STATE_DIR: emptyStateDir },
+      },
+    );
+    expect(missingRun.exitCode).toBe(1);
+    const missingJson = JSON.parse(missingStdout.join('')) as {
+      error: { code: string; message: string };
+    };
+    expect(missingJson.error.code).toBe('ERR_VALIDATION');
+    expect(missingJson.error.message).toContain('--secret-file');
+    // Broker challenge MUST remain completely untouched (verified, unconsumed, not invalidated)!
+    const untouchedChallenge = await client.getStepUpChallenge(run1Data.challengeId);
+    expect(untouchedChallenge.verifiedAt).not.toBeNull();
+    expect(untouchedChallenge.consumedAt).toBeNull();
+    expect(untouchedChallenge.invalidatedAt).toBeNull();
+
+    // 3. Run 2 with WA_OWNER_STATE_DIR (NO --secret on argv!) auto-loads seed, succeeds, deletes pending file,
+    //    and prints the provisioning otpauth:// URI (and raw seed) ONCE!
+    const run2Stdout: string[] = [];
+    const run2Stderr: string[] = [];
+    const run2 = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-two-phase-totp',
+        '--keep-existing',
+        '--stepup-challenge-id',
+        run1Data.challengeId,
+      ],
+      {
+        stdout: (t) => run2Stdout.push(t),
+        stderr: (t) => run2Stderr.push(t),
+        env: { WA_OWNER_STATE_DIR: stateDir },
+      },
+    );
+    expect(run2.exitCode).toBe(0);
+    expect(existsSync(pendingFile)).toBe(false);
+    const run2Data = run2.data as {
+      factor: { id: string; factorType: string; label: string };
+      totpProvisioning: { secretBase32: string; otpauthUri: string };
+    };
+    expect(run2Data.factor.factorType).toBe('totp');
+    expect(run2Data.totpProvisioning.secretBase32).toBe(storedSeed);
+
+    const run2OutText = run2Stdout.join('');
+    expect(run2OutText).toContain(run2Data.totpProvisioning.otpauthUri);
+    // Raw seed appears EXACTLY once (solely inside the otpauth:// URI) and never on stderr!
+    expect(run2OutText.split(storedSeed).length - 1).toBe(1);
+    expect(run2Stderr.join('')).not.toContain(storedSeed);
+
+    // 4. Explicit --secret-file enforces 0600 permissions and works cleanly in two-phase flow without deleting caller's file!
+    const badPermSecretFile = path.join(dir, 'totp-bad-perm.secret');
+    writeFileSync(badPermSecretFile, 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n', { mode: 0o644 });
+    const badPermOut: string[] = [];
+    const badPermRun = await runOwnerCli(
+      [
+        '--socket',
+        path.join(dir, 'nonexistent-broker.sock'),
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-secret-file',
+        '--keep-existing',
+        '--secret-file',
+        badPermSecretFile,
+        '--json',
+      ],
+      {
+        stdout: (t) => badPermOut.push(t),
+        stderr: () => undefined,
+        env: { WA_OWNER_STATE_DIR: stateDir },
+      },
+    );
+    expect(badPermRun.exitCode).toBe(1);
+    expect((JSON.parse(badPermOut.join('')) as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    const userSecretFile = path.join(dir, 'totp-user.secret');
+    const userSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+    writeFileSync(userSecretFile, `${userSecret}\n`, { mode: 0o600 });
+
+    const sfRun1 = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-secret-file',
+        '--keep-existing',
+        '--secret-file',
+        userSecretFile,
+        '--stepup-passkey',
+        '--json',
+      ],
+      {
+        stdout: () => undefined,
+        stderr: () => undefined,
+        env: { WA_OWNER_STATE_DIR: stateDir },
+      },
+    );
+    expect(sfRun1.exitCode).toBe(0);
+    const sfChId = (sfRun1.data as { challengeId: string }).challengeId;
+    const sfDetails = await client.getStepUpChallenge(sfChId);
+    await client.assertStepUpChallenge(
+      sfChId,
+      passkey.signAssertion(sfDetails.webAuthnChallenge ?? '', 3),
+    );
+
+    const sfRun2 = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'r4b-secret-file',
+        '--keep-existing',
+        '--secret-file',
+        userSecretFile,
+        '--stepup-challenge-id',
+        sfChId,
+        '--json',
+      ],
+      {
+        stdout: () => undefined,
+        stderr: () => undefined,
+        env: { WA_OWNER_STATE_DIR: stateDir },
+      },
+    );
+    expect(sfRun2.exitCode).toBe(0);
+    expect(existsSync(userSecretFile)).toBe(true);
+    expect(
+      (sfRun2.data as { totpProvisioning: { secretBase32: string } }).totpProvisioning.secretBase32,
+    ).toBe(userSecret);
   });
 });

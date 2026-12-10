@@ -2462,9 +2462,9 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
   });
 
   // ==========================================================================
-  // R3-1: Lockout DoS Prevention, Decay, WA_STEPUP_RESET_LOCKS=1 Recovery, 429 & Expiry Audits
+  // R3-1 + R4-A: Lockout DoS Prevention, Passkey/OOB Isolation, Below-Threshold Decay, Recovery & Audits
   // ==========================================================================
-  it('R3-1: 5 opHash mismatches & malformed WebAuthn payloads do NOT lock factor; 5 wrong secrets/crypto sigs DO lock; WA_STEPUP_RESET_LOCKS=1 unlocks with high audit; 429 & expiry are audited distinctly', async () => {
+  it('R3-1 & R4-A: 5 opHash mismatches, malformed WebAuthn, and 5 wrong WebAuthn signatures do NOT lock passkey factor; 5 wrong passphrases DO lock; WA_STEPUP_RESET_LOCKS=1 unlocks with high audit; 429 & expiry are audited distinctly', async () => {
     // Env parser check for WA_STEPUP_RESET_LOCKS=1
     const envOpts = buildBrokerOptionsFromEnv({ WA_STEPUP_RESET_LOCKS: '1' });
     expect(envOpts.resetLocksOnStartup).toBe(true);
@@ -2525,7 +2525,8 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       h.broker.store.audit.list({ eventType: 'stepup_verification_failed' }).length,
     ).toBe(failCountBeforeExpiry);
 
-    // 3. Passkey: 5 malformed assertion payloads do NOT lock factor, while 5 wrong crypto signatures DO lock!
+    // 3. Passkey (R4-A): 5 malformed payloads AND 5 wrong crypto signatures do NOT lock the passkey factor!
+    // Per-challenge maxAttempts (5) still invalidates the challenge, and a fresh challenge succeeds with the real passkey.
     const pk = createEs256Passkey({ credentialId: 'cred_r3_1', origin: 'http://localhost:8790' });
     const wrongPk = createEs256Passkey({ credentialId: 'cred_r3_1', origin: 'http://localhost:8790' });
     const popRes = await ownerUnixRequest(
@@ -2591,44 +2592,94 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(0);
     expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).toBeNull();
 
-    // 5 wrong cryptographic signatures over the right challenge DO lock the passkey factor!
+    // 5 wrong cryptographic signatures on a single passkey challenge exhaust maxAttempts (5) WITHOUT locking the passkey factor!
+    const badSigChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'badsig-single.db' },
+      factorId: pkFactorId,
+    });
+    expect(badSigChRes.status).toBe(200);
+    const badSigCh = badSigChRes.body as { challengeId: string; webAuthnChallenge: string };
     for (let i = 0; i < 5; i += 1) {
-      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
-        operation: 'backup:create',
-        params: { filename: `badsig-${i}.db` },
-        factorId: pkFactorId,
-      });
-      expect(chRes.status).toBe(200);
-      const chBody = chRes.body as { challengeId: string; webAuthnChallenge: string };
-      const badCryptoAssertion = signWebAuthnAssertion(wrongPk, chBody.webAuthnChallenge, i + 10);
+      const badCryptoAssertion = signWebAuthnAssertion(wrongPk, badSigCh.webAuthnChallenge, i + 10);
       const failRes = await ownerUnixRequest(
         h.socketPath,
         'POST',
-        `/owner/stepup/challenges/${chBody.challengeId}/assert`,
+        `/owner/stepup/challenges/${badSigCh.challengeId}/assert`,
         badCryptoAssertion,
       );
       expect(failRes.status).toBe(403);
     }
-    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(5);
-    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).not.toBeNull();
+    const exhaustedPkChallenge = h.broker.store.stepUp.getChallengeById(badSigCh.challengeId);
+    expect(exhaustedPkChallenge?.attempts).toBe(5);
+    expect(exhaustedPkChallenge?.invalidatedAt).not.toBeNull();
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(0);
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).toBeNull();
 
-    // 429 factor-lock hit MUST be audited as `stepup_factor_locked` (severity 'warn')!
-    const lockedChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+    // A new passkey challenge succeeds cleanly with the real passkey right away!
+    const realPkChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
       operation: 'backup:create',
-      params: { filename: 'locked.db' },
+      params: { filename: 'pk-still-works.db' },
       factorId: pkFactorId,
     });
+    expect(realPkChRes.status).toBe(200);
+    const realPkCh = realPkChRes.body as { challengeId: string; webAuthnChallenge: string };
+    const realPkAssert = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      `/owner/stepup/challenges/${realPkCh.challengeId}/assert`,
+      signWebAuthnAssertion(pk, realPkCh.webAuthnChallenge, 2),
+    );
+    expect(realPkAssert.status).toBe(200);
+    const realPkBackup = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'pk-still-works.db',
+      stepUp: { challengeId: realPkCh.challengeId },
+    });
+    expect(realPkBackup.status).toBe(201);
+
+    // 4. Lock a passphrase factor with 5 wrong passphrases -> 429 audited as `stepup_factor_locked` -> WA_STEPUP_RESET_LOCKS=1 unlocks!
+    const hLock = await setup({ factorChallengeRateLimitMax: 50 });
+    await hLock.initPassphrase();
+    const lockFactorId = hLock.broker.store.stepUp.listActiveFactors()[0]?.id ?? '';
+    const ppLockChRes = await ownerUnixRequest(hLock.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'pp-lock.db' },
+      factorId: lockFactorId,
+    });
+    expect(ppLockChRes.status).toBe(200);
+    const ppLockChId = (ppLockChRes.body as { challengeId: string }).challengeId;
+    for (let i = 0; i < 5; i += 1) {
+      const badPpRes = await ownerUnixRequest(hLock.socketPath, 'POST', '/owner/backup', {
+        filename: 'pp-lock.db',
+        stepUp: { challengeId: ppLockChId, passphrase: `wrong-passphrase-${i}` },
+      });
+      expect(badPpRes.status).toBe(403);
+    }
+    expect(hLock.broker.store.stepUp.getFactorLockState(lockFactorId)?.failedAttempts).toBe(5);
+    expect(hLock.broker.store.stepUp.getFactorLockState(lockFactorId)?.lockedUntil).not.toBeNull();
+
+    // 429 factor-lock hit MUST be audited as `stepup_factor_locked` (severity 'warn')!
+    const lockedChRes = await ownerUnixRequest(
+      hLock.socketPath,
+      'POST',
+      '/owner/stepup/challenges',
+      {
+        operation: 'backup:create',
+        params: { filename: 'locked.db' },
+        factorId: lockFactorId,
+      },
+    );
     expect(lockedChRes.status).toBe(429);
-    const lockAudits = h.broker.store.audit.list({ eventType: 'stepup_factor_locked' });
+    const lockAudits = hLock.broker.store.audit.list({ eventType: 'stepup_factor_locked' });
     expect(lockAudits.length).toBeGreaterThanOrEqual(1);
     expect(lockAudits[0]?.severity).toBe('warn');
 
-    // 4. Restart broker on the SAME SQLite DB with resetLocksOnStartup=true (WA_STEPUP_RESET_LOCKS=1)!
-    const dbPath = h.dbPath;
-    const blobsDir = h.blobsDir;
-    const backupsDir = h.backupsDir;
-    const socketPath = path.join(h.rootDir, 'owner-recovered.sock');
-    await h.broker.stop();
+    // Restart broker on the SAME SQLite DB with resetLocksOnStartup=true (WA_STEPUP_RESET_LOCKS=1)!
+    const dbPath = hLock.dbPath;
+    const blobsDir = hLock.blobsDir;
+    const backupsDir = hLock.backupsDir;
+    const socketPath = path.join(hLock.rootDir, 'owner-recovered.sock');
+    await hLock.broker.stop();
 
     const recoveredBroker = createBrokerDaemon({
       dbPath,
@@ -2642,14 +2693,12 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       dispatchPollIntervalMs: 0,
       gcIntervalMs: 0,
       resetLocksOnStartup: true,
-      passkeyAllowedOrigins: ['http://localhost:8790'],
-      passkeyAllowedRpIds: ['localhost'],
       logger: createBrokerLogger({ level: 'silent' }),
     });
     await recoveredBroker.start();
     try {
-      expect(recoveredBroker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(0);
-      expect(recoveredBroker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).toBeNull();
+      expect(recoveredBroker.store.stepUp.getFactorLockState(lockFactorId)?.failedAttempts).toBe(0);
+      expect(recoveredBroker.store.stepUp.getFactorLockState(lockFactorId)?.lockedUntil).toBeNull();
       const resetAudits = recoveredBroker.store.audit.list({ eventType: 'stepup_locks_reset' });
       expect(resetAudits).toHaveLength(1);
       expect(resetAudits[0]?.severity).toBe('high');
@@ -2676,6 +2725,136 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     const rlAudits = hRl.broker.store.audit.list({ eventType: 'stepup_challenge_rate_limited' });
     expect(rlAudits).toHaveLength(1);
     expect(rlAudits[0]?.severity).toBe('warn');
+  });
+
+  it('R4-A: 5 wrong OOB codes do NOT lock the referenced TOTP factor (OOB bucket rate-limits independently), and below-threshold TOTP typos (4) decay to 0 after 1h quiet window', async () => {
+    const h = await setup({ factorChallengeRateLimitMax: 50 });
+    await h.initPassphrase();
+    await h.connectSlot('slot-1');
+    await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-r4a',
+      slotId: 'slot-1',
+      pnJid: '15550004101@s.whatsapp.net',
+      lidJid: '4101001@lid',
+    });
+
+    // Enroll a TOTP factor so we can verify OOB failures never lock it AND test below-threshold TOTP decay.
+    const totpSecret = generateTotpSecret().secretBase32;
+    const totpSecretSha256 = createHash('sha256').update(totpSecret, 'utf8').digest('hex');
+    const enrollTotpRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'totp',
+        label: 'r4a-totp',
+        secretBase32: totpSecret,
+      },
+      deactivateExisting: false,
+      stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', {
+        factorType: 'totp',
+        label: 'r4a-totp',
+        deactivateExisting: false,
+        secretBase32Sha256: totpSecretSha256,
+      }),
+    });
+    expect(enrollTotpRes.status).toBe(200);
+    const totpFactorId = (enrollTotpRes.body as { factor: { id: string } }).factor.id;
+
+    // 1. Create an OOB challenge explicitly referencing `factorId: totpFactorId`, then submit 5 wrong OOB codes.
+    const oobChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'oob-fail-target.db' },
+      mode: 'oob_self_chat',
+      accountId: 'acct-r4a',
+      factorId: totpFactorId,
+    });
+    expect(oobChRes.status).toBe(200);
+    const oobChId = (oobChRes.body as { challengeId: string }).challengeId;
+
+    for (let i = 0; i < 5; i += 1) {
+      const badOobRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+        filename: 'oob-fail-target.db',
+        stepUp: { challengeId: oobChId, code: `WRONG-${i}` },
+      });
+      expect(badOobRes.status).toBe(403);
+      expect((badOobRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    }
+
+    // The referenced TOTP factor MUST remain completely unlocked (failedAttempts === 0, lockedUntil === null)!
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.failedAttempts).toBe(0);
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.lockedUntil).toBeNull();
+
+    // Meanwhile the dedicated OOB bucket IS locked and rate-limits new OOB challenges with 429!
+    expect(h.broker.stepUp.getOobFailureState().failedAttempts).toBe(5);
+    expect(h.broker.stepUp.getOobFailureState().lockedUntil).not.toBeNull();
+    const oobLockedRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'oob-blocked.db' },
+      mode: 'oob_self_chat',
+      accountId: 'acct-r4a',
+      factorId: totpFactorId,
+    });
+    expect(oobLockedRes.status).toBe(429);
+    expect((oobLockedRes.body as { code: string }).code).toBe('ERR_RATE_LIMITED');
+    const oobLockAudits = h.broker.store.audit.list({ eventType: 'stepup_oob_locked' });
+    expect(oobLockAudits.length).toBeGreaterThanOrEqual(1);
+    expect(oobLockAudits[0]?.severity).toBe('warn');
+
+    // AND TOTP verification on that exact same `totpFactorId` STILL succeeds immediately!
+    const totpChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'totp-still-works.db' },
+      factorId: totpFactorId,
+    });
+    expect(totpChRes.status).toBe(200);
+    const totpChId = (totpChRes.body as { challengeId: string }).challengeId;
+    const validTotpCode = generateTotpCode(totpSecret, { timestampMs: Date.now() });
+    const totpOkRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'totp-still-works.db',
+      stepUp: { challengeId: totpChId, code: validTotpCode },
+    });
+    expect(totpOkRes.status).toBe(201);
+
+    // 2. Below-threshold TOTP typos (`failedAttempts === 4`, `lockedUntil === null`) decay to `0` after 1h quiet window!
+    const t0 = new Date('2026-12-10T10:00:00.000Z');
+    const typoCh = await h.broker.stepUp.createChallenge({
+      operation: 'backup:create',
+      params: { filename: 'typo-decay.db' },
+      factorId: totpFactorId,
+      now: t0,
+    });
+    for (let i = 0; i < 4; i += 1) {
+      expect(() =>
+        h.broker.stepUp.verifyOperationStepUp({
+          operation: 'backup:create',
+          params: { filename: 'typo-decay.db' },
+          stepUp: { challengeId: typoCh.challengeId, code: '000000' },
+          now: t0,
+        }),
+      ).toThrow(/Invalid step-up confirmation code/);
+    }
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.failedAttempts).toBe(4);
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.lockedUntil).toBeNull();
+
+    // After 1h + 1s quiet window, creating a new challenge decays failedAttempts back to 0 (and one typo yields 1, NOT a lock)!
+    const afterOneHour = new Date(t0.getTime() + 3_600_000 + 1000);
+    const postDecayCh = await h.broker.stepUp.createChallenge({
+      operation: 'backup:create',
+      params: { filename: 'post-decay.db' },
+      factorId: totpFactorId,
+      now: afterOneHour,
+    });
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.failedAttempts).toBe(0);
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.lockedUntil).toBeNull();
+
+    expect(() =>
+      h.broker.stepUp.verifyOperationStepUp({
+        operation: 'backup:create',
+        params: { filename: 'post-decay.db' },
+        stepUp: { challengeId: postDecayCh.challengeId, code: '000000' },
+        now: afterOneHour,
+      }),
+    ).toThrow(/Invalid step-up confirmation code/);
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.failedAttempts).toBe(1);
+    expect(h.broker.store.stepUp.getFactorLockState(totpFactorId)?.lockedUntil).toBeNull();
   });
 
   // ==========================================================================

@@ -327,20 +327,71 @@ export class StepUpRepository {
     factor: StepUpFactorRecord,
     nowMs: number,
   ): { readonly failedAttempts: number; readonly lockedUntil: string | null } {
+    // R4-A: Passkey assertions cannot be brute-forced; never count failures or lock passkey factors.
+    if (factor.factorType === 'passkey') {
+      return { failedAttempts: 0, lockedUntil: null };
+    }
     const nextFailedAttempts = factor.failedAttempts + 1;
     const backoffMs = computeFactorLockoutBackoffMs(nextFailedAttempts);
     const nextLockedUntil =
       backoffMs !== null ? new Date(nowMs + backoffMs).toISOString() : null;
+    const nextMetadata: Record<string, unknown> = {
+      ...factor.metadata,
+      lastFailedAt: new Date(nowMs).toISOString(),
+    };
     this.database.db
-      .prepare('UPDATE stepup_factors SET failed_attempts = ?, locked_until = ? WHERE id = ?')
-      .run(nextFailedAttempts, nextLockedUntil, factor.id);
+      .prepare(
+        'UPDATE stepup_factors SET failed_attempts = ?, locked_until = ?, metadata_json = ? WHERE id = ?',
+      )
+      .run(nextFailedAttempts, nextLockedUntil, JSON.stringify(nextMetadata), factor.id);
     return { failedAttempts: nextFailedAttempts, lockedUntil: nextLockedUntil };
   }
 
-  private resetFactorLockInTx(factorId: string): void {
+  private resetFactorLockInTx(factor: StepUpFactorRecord): void {
+    if ('lastFailedAt' in factor.metadata) {
+      const nextMetadata = { ...factor.metadata };
+      delete nextMetadata.lastFailedAt;
+      this.database.db
+        .prepare(
+          'UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL, metadata_json = ? WHERE id = ?',
+        )
+        .run(JSON.stringify(nextMetadata), factor.id);
+      return;
+    }
     this.database.db
       .prepare('UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL WHERE id = ?')
-      .run(factorId);
+      .run(factor.id);
+  }
+
+  private stripLastFailedAt(metadata: Record<string, unknown>): Record<string, unknown> {
+    if (!('lastFailedAt' in metadata)) {
+      return metadata;
+    }
+    const nextMetadata = { ...metadata };
+    delete nextMetadata.lastFailedAt;
+    return nextMetadata;
+  }
+
+  private hasQuietWindowDecayed(factor: StepUpFactorRecord, nowMs: number): boolean {
+    if (factor.lockedUntil !== null) {
+      const lockedUntilMs = Date.parse(factor.lockedUntil);
+      return (
+        Number.isFinite(lockedUntilMs) &&
+        nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
+      );
+    }
+    if (factor.failedAttempts > 0) {
+      const lastFailedAt =
+        typeof factor.metadata.lastFailedAt === 'string' ? factor.metadata.lastFailedAt : null;
+      if (lastFailedAt !== null) {
+        const lastFailedMs = Date.parse(lastFailedAt);
+        return (
+          Number.isFinite(lastFailedMs) &&
+          nowMs - lastFailedMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
+        );
+      }
+    }
+    return false;
   }
 
   private evaluateFactorLockInTx(
@@ -349,38 +400,42 @@ export class StepUpRepository {
   ):
     | { readonly locked: true; readonly error: GatewayError }
     | { readonly locked: false; readonly factor: StepUpFactorRecord } {
+    // R4-A: Passkey factors are never subject to factor-level lockout.
+    if (factor.factorType === 'passkey') {
+      return { locked: false, factor };
+    }
     if (factor.lockedUntil !== null) {
       const lockedUntilMs = Date.parse(factor.lockedUntil);
-      if (Number.isFinite(lockedUntilMs)) {
-        if (lockedUntilMs > nowMs) {
-          return {
-            locked: true,
-            error: new GatewayError(
-              'ERR_RATE_LIMITED',
-              'Step-up factor is temporarily locked due to repeated failed attempts',
-              { factorId: factor.id, lockedUntil: factor.lockedUntil },
-            ),
-          };
-        }
-        if (nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
-          this.resetFactorLockInTx(factor.id);
-          return {
-            locked: false,
-            factor: {
-              ...factor,
-              failedAttempts: 0,
-              lockedUntil: null,
-            },
-          };
-        }
+      if (Number.isFinite(lockedUntilMs) && lockedUntilMs > nowMs) {
+        return {
+          locked: true,
+          error: new GatewayError(
+            'ERR_RATE_LIMITED',
+            'Step-up factor is temporarily locked due to repeated failed attempts',
+            { factorId: factor.id, lockedUntil: factor.lockedUntil },
+          ),
+        };
       }
+    }
+    if (this.hasQuietWindowDecayed(factor, nowMs)) {
+      this.resetFactorLockInTx(factor);
+      return {
+        locked: false,
+        factor: {
+          ...factor,
+          metadata: this.stripLastFailedAt(factor.metadata),
+          failedAttempts: 0,
+          lockedUntil: null,
+        },
+      };
     }
     return { locked: false, factor };
   }
 
   /**
-   * Decays `failed_attempts` / `locked_until` when a factor's lockout window has been in the past
-   * by at least `STEPUP_FACTOR_LOCKOUT_DECAY_MS` (1 hour) (R3-1).
+   * Decays `failed_attempts` / `locked_until` when a factor's lockout window — or below-threshold
+   * `lastFailedAt` quiet window — has been in the past by at least `STEPUP_FACTOR_LOCKOUT_DECAY_MS`
+   * (1 hour) (R3-1, R4-A).
    */
   public decayFactorLockIfExpired(
     factorId: string,
@@ -388,22 +443,17 @@ export class StepUpRepository {
   ): StepUpFactorRecord | null {
     return this.database.transaction(() => {
       const factor = this.getFactorById(factorId);
-      if (factor === null) {
-        return null;
+      if (factor === null || factor.factorType === 'passkey') {
+        return factor;
       }
-      if (factor.lockedUntil !== null) {
-        const lockedUntilMs = Date.parse(factor.lockedUntil);
-        if (
-          Number.isFinite(lockedUntilMs) &&
-          nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
-        ) {
-          this.resetFactorLockInTx(factor.id);
-          return {
-            ...factor,
-            failedAttempts: 0,
-            lockedUntil: null,
-          };
-        }
+      if (this.hasQuietWindowDecayed(factor, nowMs)) {
+        this.resetFactorLockInTx(factor);
+        return {
+          ...factor,
+          metadata: this.stripLastFailedAt(factor.metadata),
+          failedAttempts: 0,
+          lockedUntil: null,
+        };
       }
       return factor;
     });
@@ -413,12 +463,17 @@ export class StepUpRepository {
    * Resets `failed_attempts = 0, locked_until = NULL` across all step-up factors (host recovery, R3-1).
    */
   public resetAllFactorLocks(): number {
-    const result = this.database.db
-      .prepare(
-        'UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL WHERE failed_attempts > 0 OR locked_until IS NOT NULL',
-      )
-      .run();
-    return Number(result.changes);
+    return this.database.transaction(() => {
+      const rows = this.database.db
+        .prepare(
+          'SELECT * FROM stepup_factors WHERE failed_attempts > 0 OR locked_until IS NOT NULL',
+        )
+        .all() as unknown as FactorRow[];
+      for (const row of rows) {
+        this.resetFactorLockInTx(mapFactorRow(row));
+      }
+      return rows.length;
+    });
   }
 
   public listActiveFactors(): StepUpFactorRecord[] {
@@ -626,11 +681,16 @@ export class StepUpRepository {
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor not found'),
           };
         }
-        const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
-        if (lockCheck.locked) {
-          return { ok: false, error: lockCheck.error };
+        // R4-A: OOB self-chat challenges use their own failure bucket and never lock or unlock stepup_factors.
+        const isOobChallenge = challenge.codeHash !== null;
+        let effectiveFactor = factor;
+        if (!isOobChallenge) {
+          const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
+          if (lockCheck.locked) {
+            return { ok: false, error: lockCheck.error };
+          }
+          effectiveFactor = lockCheck.factor;
         }
-        const effectiveFactor = lockCheck.factor;
         if (challenge.consumedAt !== null || challenge.invalidatedAt !== null) {
           return {
             ok: false,
@@ -689,12 +749,18 @@ export class StepUpRepository {
               'UPDATE stepup_challenges SET attempts = ?, invalidated_at = ? WHERE id = ?',
             )
             .run(nextAttempts, invalidatedAt, challenge.id);
-          if (input.countFactorFailure !== false) {
+          if (
+            !isOobChallenge &&
+            input.countFactorFailure !== false &&
+            effectiveFactor.factorType !== 'passkey'
+          ) {
             this.incrementFactorFailureInTx(effectiveFactor, nowMs);
           }
           return {
             ok: false,
-            error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up confirmation code'),
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up confirmation code', {
+              reason: 'verification_failed',
+            }),
           };
         }
 
@@ -703,7 +769,9 @@ export class StepUpRepository {
             'UPDATE stepup_challenges SET attempts = attempts + 1, consumed_at = ? WHERE id = ?',
           )
           .run(nowIso, challenge.id);
-        this.resetFactorLockInTx(effectiveFactor.id);
+        if (!isOobChallenge && effectiveFactor.factorType !== 'passkey') {
+          this.resetFactorLockInTx(effectiveFactor);
+        }
 
         input.onVerified?.();
 
@@ -767,11 +835,16 @@ export class StepUpRepository {
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor not found'),
           };
         }
-        const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
-        if (lockCheck.locked) {
-          return { ok: false, error: lockCheck.error };
+        // R4-A: OOB self-chat challenges use their own failure bucket and never lock or unlock stepup_factors.
+        const isOobChallenge = challenge.codeHash !== null;
+        let effectiveFactor = factor;
+        if (!isOobChallenge) {
+          const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
+          if (lockCheck.locked) {
+            return { ok: false, error: lockCheck.error };
+          }
+          effectiveFactor = lockCheck.factor;
         }
-        const effectiveFactor = lockCheck.factor;
         if (
           challenge.consumedAt !== null ||
           challenge.invalidatedAt !== null ||
@@ -830,12 +903,18 @@ export class StepUpRepository {
               'UPDATE stepup_challenges SET attempts = ?, invalidated_at = ? WHERE id = ?',
             )
             .run(nextAttempts, invalidatedAt, challenge.id);
-          if (input.countFactorFailure !== false) {
+          if (
+            !isOobChallenge &&
+            input.countFactorFailure !== false &&
+            effectiveFactor.factorType !== 'passkey'
+          ) {
             this.incrementFactorFailureInTx(effectiveFactor, nowMs);
           }
           return {
             ok: false,
-            error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up assertion'),
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up assertion', {
+              reason: 'verification_failed',
+            }),
           };
         }
 
@@ -849,7 +928,9 @@ export class StepUpRepository {
              WHERE id = ? AND verified_at IS NULL AND consumed_at IS NULL AND invalidated_at IS NULL`,
           )
           .run(nowIso, validatedAcr, verifiedExpiresAt, challenge.id);
-        this.resetFactorLockInTx(effectiveFactor.id);
+        if (!isOobChallenge && effectiveFactor.factorType !== 'passkey') {
+          this.resetFactorLockInTx(effectiveFactor);
+        }
 
         const updated = this.getChallengeById(challenge.id);
         if (updated === null) {

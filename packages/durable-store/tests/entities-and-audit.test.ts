@@ -378,6 +378,95 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
       const locked = store.stepUp.getChallengeById(c3.id);
       expect(locked?.attempts).toBe(5);
       expect(locked?.invalidatedAt).not.toBeNull();
+
+      // R4-A: Below-threshold failures (4 typos, locked_until === NULL) decay back to 0 after 1h quiet window!
+      const t0 = new Date('2026-12-10T10:00:00.000Z');
+      const totpFactor = store.stepUp.enrollFactor({
+        factorType: 'totp',
+        label: 'r4a-decay-totp',
+        metadata: { secretBase32: 'JBSWY3DPEHPK3PXP' },
+      });
+      const cTypos = store.stepUp.createChallenge({
+        factorId: totpFactor.id,
+        operation: 'backup:create',
+        opHash: opHashA,
+        maxAttempts: 5,
+        now: t0,
+      });
+      for (let i = 0; i < 4; i += 1) {
+        expect(() =>
+          store.stepUp.recordChallengeAttempt({
+            challengeId: cTypos.id,
+            expectedOpHash: opHashA,
+            verified: false,
+            now: t0,
+          }),
+        ).toThrow();
+      }
+      expect(store.stepUp.getFactorLockState(totpFactor.id)?.failedAttempts).toBe(4);
+      expect(store.stepUp.getFactorLockState(totpFactor.id)?.lockedUntil).toBeNull();
+
+      // Still 4 before 1h quiet window expires
+      const beforeHour = t0.getTime() + 3_599_000;
+      expect(store.stepUp.decayFactorLockIfExpired(totpFactor.id, beforeHour)?.failedAttempts).toBe(
+        4,
+      );
+
+      // Decays cleanly to 0 after 1h quiet window
+      const afterHour = t0.getTime() + 3_600_000;
+      expect(store.stepUp.decayFactorLockIfExpired(totpFactor.id, afterHour)?.failedAttempts).toBe(
+        0,
+      );
+      expect(store.stepUp.getFactorLockState(totpFactor.id)?.failedAttempts).toBe(0);
+
+      // R4-A: Passkey factor NEVER increments failed_attempts or sets locked_until (per-challenge maxAttempts still holds).
+      const pkFactor = store.stepUp.enrollFactor({
+        factorType: 'passkey',
+        label: 'r4a-passkey',
+        metadata: { credentialId: 'cred_r4a_repo' },
+      });
+      const cPk = store.stepUp.createChallenge({
+        factorId: pkFactor.id,
+        operation: 'backup:create',
+        opHash: opHashA,
+        maxAttempts: 5,
+      });
+      for (let i = 0; i < 5; i += 1) {
+        expect(() =>
+          store.stepUp.markChallengeVerified({
+            challengeId: cPk.id,
+            expectedOpHash: opHashA,
+            verified: false,
+            acr: 'phishing_resistant',
+          }),
+        ).toThrow();
+      }
+      expect(store.stepUp.getChallengeById(cPk.id)?.attempts).toBe(5);
+      expect(store.stepUp.getChallengeById(cPk.id)?.invalidatedAt).not.toBeNull();
+      expect(store.stepUp.getFactorLockState(pkFactor.id)?.failedAttempts).toBe(0);
+      expect(store.stepUp.getFactorLockState(pkFactor.id)?.lockedUntil).toBeNull();
+
+      // R4-A: OOB challenge (codeHash !== null) NEVER increments failed_attempts on the referenced factor.
+      const cOob = store.stepUp.createChallenge({
+        factorId: totpFactor.id,
+        operation: 'backup:create',
+        opHash: opHashA,
+        codeHash: sha256('oob-code-hash'),
+        maxAttempts: 5,
+      });
+      for (let i = 0; i < 5; i += 1) {
+        expect(() =>
+          store.stepUp.recordChallengeAttempt({
+            challengeId: cOob.id,
+            expectedOpHash: opHashA,
+            verified: false,
+          }),
+        ).toThrow();
+      }
+      expect(store.stepUp.getChallengeById(cOob.id)?.attempts).toBe(5);
+      expect(store.stepUp.getChallengeById(cOob.id)?.invalidatedAt).not.toBeNull();
+      expect(store.stepUp.getFactorLockState(totpFactor.id)?.failedAttempts).toBe(0);
+      expect(store.stepUp.getFactorLockState(totpFactor.id)?.lockedUntil).toBeNull();
     } finally {
       store.close();
     }

@@ -1,5 +1,14 @@
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_MEDIA_MIME_TYPES,
@@ -236,6 +245,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'confirm-deactivate-passkey',
     'passphrase',
     'secret',
+    'secret-file',
   ]),
   'stepup revoke': new Set([...STEPUP_FLAGS, 'id']),
   'account add': new Set(['id', 'name', 'role', 'slot', 'pn-jid', 'lid-jid']),
@@ -925,6 +935,93 @@ function createLocalEnrollPassphraseCommitment(passphrase: string): {
     saltHex: saltBuf.toString('hex'),
     commitmentHex: derived.toString('hex'),
   };
+}
+
+const SAFE_PENDING_CHALLENGE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+
+function resolveOwnerStateDir(env: Readonly<Record<string, string | undefined>>): string {
+  const explicit = env.WA_OWNER_STATE_DIR?.trim();
+  if (explicit !== undefined && explicit.length > 0) {
+    return path.resolve(explicit);
+  }
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome !== undefined && xdgStateHome.length > 0) {
+    return path.join(path.resolve(xdgStateHome), 'wa-mcp-gateway');
+  }
+  const home = env.HOME?.trim();
+  const resolvedHome = home !== undefined && home.length > 0 ? home : os.homedir();
+  return path.join(resolvedHome, '.local', 'state', 'wa-mcp-gateway');
+}
+
+function resolvePendingTotpSecretPath(
+  env: Readonly<Record<string, string | undefined>>,
+  challengeId: string,
+): string {
+  const trimmed = challengeId.trim();
+  if (!SAFE_PENDING_CHALLENGE_ID_REGEX.test(trimmed)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Invalid --stepup-challenge-id format for pending TOTP seed lookup',
+      { field: 'stepup-challenge-id' },
+    );
+  }
+  return path.join(resolveOwnerStateDir(env), `pending-totp-${trimmed}.secret`);
+}
+
+function readStrictTotpSecretFile(filePath: string, sourceName: string): string {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Failed to read TOTP secret file from ${sourceName}: ${err instanceof Error ? err.message : 'read error'}`,
+      { field: 'secret-file' },
+    );
+  }
+  if (!stat.isFile()) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret path from ${sourceName} must be a regular file`,
+      { field: 'secret-file' },
+    );
+  }
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret file from ${sourceName} must have 0600 permissions (no group or world access)`,
+      { field: 'secret-file' },
+    );
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8').trim();
+  } catch (err) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Failed to read TOTP secret file from ${sourceName}: ${err instanceof Error ? err.message : 'read error'}`,
+      { field: 'secret-file' },
+    );
+  }
+  if (raw.length === 0 || /\s/.test(raw)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret file from ${sourceName} is empty or contains whitespace`,
+      { field: 'secret-file' },
+    );
+  }
+  return raw;
+}
+
+function writePendingTotpSecretFile(filePath: string, secretBase32: string): void {
+  const dir = path.dirname(filePath);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  writeFileSync(filePath, `${secretBase32}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    chmodSync(filePath, 0o600);
+  }
 }
 
 function generateLocalTotpSecretBase32(): string {
@@ -1837,6 +1934,7 @@ export async function runOwnerCli(
               readonly passphrase: string;
             };
         let generatedLocalTotpSecret = false;
+        let pendingTotpSecretFileToDelete: string | undefined;
         let passphraseSaltHexForRequest: string | undefined;
         let canonicalParams: Record<string, unknown>;
         const existingChallengeId = getOptionalAliasFlag(
@@ -1847,14 +1945,42 @@ export async function runOwnerCli(
 
         if (factorType === 'totp') {
           const providedSecret = getFlag(parsed, 'secret');
-          const secretBase32 =
-            providedSecret !== undefined ? providedSecret.trim() : generateLocalTotpSecretBase32();
-          if (secretBase32.length === 0) {
-            throw new GatewayError('ERR_VALIDATION', 'Flag --secret must not be empty', {
-              field: 'secret',
-            });
+          const secretFileFlag = getFlag(parsed, 'secret-file');
+          if (providedSecret !== undefined && secretFileFlag !== undefined) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Cannot specify both --secret and --secret-file',
+              { fields: ['secret', 'secret-file'] },
+            );
           }
-          generatedLocalTotpSecret = providedSecret === undefined;
+
+          let secretBase32: string;
+          if (secretFileFlag !== undefined) {
+            secretBase32 = readStrictTotpSecretFile(secretFileFlag, '--secret-file');
+          } else if (providedSecret !== undefined) {
+            secretBase32 = providedSecret.trim();
+            if (secretBase32.length === 0) {
+              throw new GatewayError('ERR_VALIDATION', 'Flag --secret must not be empty', {
+                field: 'secret',
+              });
+            }
+          } else if (existingChallengeId !== undefined) {
+            // R4-B: In two-phase run 2, load the locally stored pending seed or fail closed BEFORE contacting the broker.
+            const pendingPath = resolvePendingTotpSecretPath(env, existingChallengeId);
+            if (!existsSync(pendingPath)) {
+              throw new GatewayError(
+                'ERR_VALIDATION',
+                `No pending TOTP seed found locally for challenge '${existingChallengeId}' (expected ${pendingPath}). Re-run enrollment to start a new challenge or pass --secret-file <path>.`,
+                { field: 'secret-file', challengeId: existingChallengeId },
+              );
+            }
+            secretBase32 = readStrictTotpSecretFile(pendingPath, pendingPath);
+            pendingTotpSecretFileToDelete = pendingPath;
+          } else {
+            secretBase32 = generateLocalTotpSecretBase32();
+            generatedLocalTotpSecret = true;
+          }
+
           factor = { factorType: 'totp', label, secretBase32 };
           canonicalParams = {
             factorType: 'totp',
@@ -1907,8 +2033,11 @@ export async function runOwnerCli(
         );
         if (stepUpRes.kind !== 'credential') {
           if (factor.factorType === 'totp' && generatedLocalTotpSecret) {
+            // R4-B: Persist locally generated TOTP seed to a 0600 state file keyed by challengeId (never print seed or --secret on argv!).
+            const pendingPath = resolvePendingTotpSecretPath(env, stepUpRes.challenge.challengeId);
+            writePendingTotpSecretFile(pendingPath, factor.secretBase32);
             stderr(
-              `Generated local TOTP secret (save securely and pass via --secret when completing enrollment): ${factor.secretBase32}\n`,
+              `Saved pending TOTP seed (0600) to ${pendingPath}; it will be loaded automatically and deleted when you complete enrollment with --stepup-challenge-id ${stepUpRes.challenge.challengeId}.\n`,
             );
           }
           return emitStepUpPending(stepUpRes);
@@ -1922,12 +2051,18 @@ export async function runOwnerCli(
             : {}),
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
+        if (pendingTotpSecretFileToDelete !== undefined) {
+          try {
+            unlinkSync(pendingTotpSecretFileToDelete);
+          } catch {
+            // Ignore if already removed.
+          }
+        }
         const humanText =
           data.totpProvisioning !== undefined
             ? [
                 `Enrolled TOTP step-up factor '${data.factor.label}' (${data.factor.id})`,
-                `  Secret (Base32): ${data.totpProvisioning.secretBase32}`,
-                `  otpauth URI:     ${data.totpProvisioning.otpauthUri}`,
+                `  otpauth URI: ${data.totpProvisioning.otpauthUri}`,
               ].join('\n') + '\n'
             : undefined;
         return emitSuccess(data, humanText);
