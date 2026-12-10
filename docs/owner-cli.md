@@ -60,20 +60,22 @@ Once consumed, the bootstrap secret hash is invalidated in SQLite and the secret
 
 ## 3. Operation-Bound Step-Up Confirmation & Two-Phase Passkey Approval
 
-All **22** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
+All **23** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
 
-Once at least one active WebAuthn **passkey** factor is enrolled, **all** 22 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
+Once at least one active WebAuthn **passkey** factor is enrolled, **all** 23 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
+
+> **Companion Control Center UI Requirement for Browser Passkeys**: `wa-mcp-gateway` implements the complete Passkey WebAuthn backend verification protocol and `wa-owner` two-phase hand-off, while browser WebAuthn enrollment and approval UI pages are hosted by the companion `control-center` Web UI (or another explicitly configured origin). `wa-mcp-gateway` does **not** serve port `8795` itself and trusts **zero** implicit passkey origins by default — explicitly allowlist your UI origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (e.g. `http://localhost:8795` or `https://<machine>.<tailnet>.ts.net`) before enrolling or verifying passkeys.
 
 ### Factor Modes
 
-1. **Two-Phase Passkey Approval (`ACR-3`, Recommended)**:
-   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, prints the `challengeId`, server-computed `summary`, and approval URL (`http://localhost:8795/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` until verified in your browser, and submits `{ challengeId }` to consume it atomically:
+1. **Two-Phase Passkey Approval (`ACR-3`, Recommended when Control Center Web UI is configured)**:
+   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically:
      ```bash
      wa-owner account update work --read-mode all_except_blacklist --wait-passkey --json
      ```
    - **Manual two-step (`--stepup-passkey` -> `--stepup-challenge-id <id>`)**:
      ```bash
-     # Step 1: Create challenge and print approval URL + server-computed summary
+     # Step 1: Create challenge and print approval URL + server-computed summary & params
      wa-owner blacklist remove <blacklistId> --stepup-passkey --approval-url-base http://localhost:8795 --json
 
      # Step 2: After approving with your passkey in the browser, consume the challenge atomically
@@ -93,7 +95,8 @@ Once at least one active WebAuthn **passkey** factor is enrolled, **all** 22 gat
 wa-owner stepup factors --json
 wa-owner stepup factors --include-revoked --json
 
-# Rotate or add a factor (passes explicit deactivateExisting boolean; --keep-existing sets false)
+# Add or rotate a factor: MUST explicitly specify --keep-existing OR --deactivate-existing (no implicit default).
+# If --deactivate-existing would deactivate an active passkey, --confirm-deactivate-passkey is also required.
 wa-owner stepup enroll \
   --type totp \
   --label rotated-totp \
@@ -296,20 +299,20 @@ wa-owner batch status setup_2026_12_10 --json
 | --- | --- | --- |
 | *(all gated ops)* | `--stepup-challenge-id <id>` | Consume a pre-verified two-phase passkey challenge (or pre-created challenge; alias `--stepup-challenge`). |
 | *(all gated ops)* | `--stepup-passkey` / `--wait-passkey` | Initiate a two-phase passkey challenge and print the approval URL; `--wait-passkey` polls until verified and submits atomically. |
-| *(all gated ops)* | `--approval-url-base <url>` | Base URL for passkey approval links (default: `http://localhost:8795`, or `WA_APPROVAL_URL_BASE`). |
-| `stepup enroll` | `--keep-existing` / `--deactivate-existing <true\|false>` | Explicitly sets `deactivateExisting` boolean (`true` by default unless `--keep-existing` or `--deactivate-existing false`). |
+| *(all gated ops)* | `--approval-url-base <url>` | Companion Control Center Web UI base URL for passkey approval links (default: `http://localhost:8795`, or `WA_APPROVAL_URL_BASE`; origin must be explicitly allowlisted in `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`). |
+| `stepup enroll` | `--keep-existing` / `--deactivate-existing <true\|false>`, `--confirm-deactivate-passkey` | **Required** explicit choice (`--keep-existing` or `--deactivate-existing`; no implicit default). Deactivating an active passkey also requires `--confirm-deactivate-passkey`. |
 | `stepup factors` | `--include-revoked` | Include revoked factors alongside active factors. |
 | `account update` | `--read-mode <whitelist\|all_except_blacklist>` | Switch account read mode (widening gated; narrowing to `whitelist` ungated). |
 | `account update` | `--allow-unresolved-lid-auto-alias <true\|false>` | Allow auto-aliasing unresolved `@lid` chats without paired PN (enabling gated; disabling ungated). |
 | `account update` | `--purge-auto-aliases` | Atomically delete all `source=auto` aliases and their stored messages (step-up gated). |
-| `blacklist add` | `--jid <jid>` / `--alias <aliasId>`, `--scope`, `--token`, `--reason`, `--purge` | Add account-wide or token-specific hard-deny blacklist (`--purge` hard-deletes stored messages and requires step-up). |
+| `blacklist add` | `--jid <jid>` / `--alias <aliasId>`, `--scope`, `--token`, `--reason`, `--purge` | Add account-wide or token-specific hard-deny blacklist (`--purge` hard-deletes chat & participant group messages under `blacklist:purge` step-up and cannot be combined with `--token`). |
 | `alias add` / `alias update` | `--alt-jid <jid>` | Secondary DM JID(s), repeatable or comma-separated (`dm` aliases only; rejected on `group` aliases; normalized via `normalizeJid`; bound into step-up). |
 | `token issue` | `--tier <L0\|L1\|L2\|L3\|L4>`, `--reveal-tokens` | Assign declarative permission ceiling tier; `--reveal-tokens` reveals plaintext token over `OwnerHttpBridge` (bound in `opHash`). |
-| `token issue` | `--read-aliases <id1,id2>`, `--identity-aliases <id1,id2>`, `--replaces <tokenId>` | Alias-scoped read/identity grants and token rotation preserving `principalId` idempotency lineage. |
+| `token issue` | `--read-aliases <id1,id2>`, `--identity-aliases <id1,id2>`, `--replaces <tokenId>` | Alias-scoped read/identity grants and token rotation preserving `principalId` idempotency lineage and token-scoped blacklists. |
 | `token tier` | `--tier <L0\|L1\|L2\|L3\|L4>` | Adjust token permission ceiling (downgrades ungated; upgrades step-up gated). |
 | `mandate create` / `mandate renew` | `--rate-count <n>`, `--rate-period-seconds <s>`, `--clear-rate-limit` | Rolling rate limit (`1..10000` / `60..7776000s`); `--clear-rate-limit` on renew removes inherited rate limit. |
 | `mandate list` | `--active-only`, `--expiring-within-days <n>` | Exclude inactive mandates or filter active mandates expiring within `N` days. |
-| `elevation grant` | `--actions`, `--ttl`, `--budget`, `--reason`, `--target-mode`, `--aliases`, `--approval`, `--rate-limit` | Grant short-lived (`5m..60m`), bounded (`1..100`) elevation to an `L4` token (`--rate-limit <count>/<period>` or `none`). |
+| `elevation grant` | `--actions`, `--ttl` / `--expires-at`, `--budget`, `--reason`, `--target-mode`, `--aliases`, `--approval`, `--rate-limit` | Grant short-lived (`5m..60m`), bounded (`1..100`) elevation to an `L4` token (`--rate-limit <count>/<period>` or `none`). Manual two-phase passkey flows print `--expires-at <iso>` and automatically reuse the challenge's bound `expiresAt` when `--stepup-challenge-id` is supplied. |
 | `batch` | `--file <path>` / `--json <raw>`, `--batch-id <id>`, `--reveal-tokens` | Execute `1..8` operations atomically under one step-up confirmation. |
 
 ### Outbox Approvals, Media Staging, Audit & Backups

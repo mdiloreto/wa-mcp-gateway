@@ -55,16 +55,12 @@ import {
 import type { Logger } from 'pino';
 import type { SlotRpcServer } from './slot-rpc-server.js';
 
-export const DEFAULT_PASSKEY_ALLOWED_ORIGINS: readonly string[] = Object.freeze([
-  'http://localhost:8790',
-  'http://localhost:8795',
-]);
-
 export const DEFAULT_PASSKEY_ALLOWED_RP_IDS: readonly string[] = Object.freeze(['localhost']);
 
 const OOB_CHALLENGE_RATE_LIMIT_MAX = 5;
 const OOB_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_SUMMARY_LENGTH = 160;
+const MAX_SUMMARY_LENGTH = 512;
+const MAX_BATCH_SUMMARY_LENGTH = 1024;
 
 export interface StepUpCredentialInput {
   readonly challengeId: string;
@@ -209,14 +205,32 @@ interface PasskeyStoredMetadata {
   readonly allowedOrigins: readonly string[];
 }
 
-function sanitizeSummaryText(raw: string, maxLen: number = MAX_SUMMARY_LENGTH): string {
+function isStrippedSummaryCodePoint(code: number): boolean {
+  // C0 controls (0x00..0x1F), DEL (0x7F), C1 controls (0x80..0x9F)
+  if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+    return true;
+  }
+  // Bidi marks/overrides/isolates & zero-width characters (#35)
+  if (
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeSummaryText(raw: string, maxLen: number = MAX_SUMMARY_LENGTH): string {
   let cleaned = '';
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      cleaned += raw[i] ?? '';
-    } else if (code === 0x0a || code === 0x0d || code === 0x09) {
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
       cleaned += ' ';
+    } else if (!isStrippedSummaryCodePoint(code)) {
+      cleaned += raw[i] ?? '';
     }
   }
   const collapsed = cleaned.replace(/\s+/g, ' ').trim();
@@ -226,46 +240,198 @@ function sanitizeSummaryText(raw: string, maxLen: number = MAX_SUMMARY_LENGTH): 
   return `${collapsed.slice(0, maxLen - 3)}...`;
 }
 
-function buildChallengeSummary(operation: StepUpGatedOp, params: unknown): string {
+function formatSummaryScalarOrCompound(key: string, val: unknown): string | null {
+  if (val === undefined) {
+    return null;
+  }
+  if (val === null) {
+    return 'null';
+  }
+  if (typeof val === 'string') {
+    if (val.length === 0) {
+      return null;
+    }
+    if (
+      (key === 'payloadSha256' ||
+        key === 'publicKeySpkiSha256' ||
+        key === 'secretBase32Sha256') &&
+      val.length > 16
+    ) {
+      return val.slice(0, 16);
+    }
+    return val;
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') {
+    return String(val);
+  }
+  if (Array.isArray(val)) {
+    const items = val
+      .map((item) => {
+        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+          return String(item);
+        }
+        return null;
+      })
+      .filter((item): item is string => item !== null);
+    return `[${items.join(',')}]`;
+  }
+  if (typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => {
+        const rendered =
+          v === null
+            ? 'null'
+            : typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
+              ? String(v)
+              : JSON.stringify(v);
+        return `${k}:${rendered}`;
+      });
+    return `{${entries.join(',')}}`;
+  }
+  return null;
+}
+
+const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  'elevation:grant': [
+    'accountId',
+    'tokenId',
+    'targetMode',
+    'actions',
+    'aliasIds',
+    'budgetTotal',
+    'approvalMode',
+    'expiresAt',
+    'rateLimit',
+    'allowMultiAliasPersonal',
+    'allowUnthrottledPersonal',
+    'reason',
+  ],
+  'mandate:create': [
+    'accountId',
+    'tokenIds',
+    'aliasIds',
+    'actions',
+    'budgetTotal',
+    'approvalMode',
+    'expiresAt',
+    'rateLimit',
+    'allowMultiAliasPersonal',
+    'allowUnthrottledPersonal',
+  ],
+  'mandate:renew': [
+    'previousMandateId',
+    'tokenIds',
+    'aliasIds',
+    'actions',
+    'budgetTotal',
+    'approvalMode',
+    'expiresAt',
+    'rateLimit',
+    'clearRateLimit',
+    'revokePrevious',
+    'allowMultiAliasPersonal',
+    'allowUnthrottledPersonal',
+  ],
+  'token:issue': [
+    'name',
+    'accountIds',
+    'scopes',
+    'permissionTier',
+    'revealTokens',
+    'readAliasIds',
+    'identityAliasIds',
+    'replacesTokenId',
+    'expiresAt',
+  ],
+  'token:update_tier': ['tokenId', 'permissionTier'],
+  'stepup:enroll': [
+    'factorType',
+    'label',
+    'deactivateExisting',
+    'rpId',
+    'credentialId',
+    'publicKeySpkiSha256',
+    'allowedOrigins',
+    'transports',
+    'issuer',
+    'accountName',
+    'secretBase32Sha256',
+  ],
+  'stepup:revoke': ['factorId'],
+  'account:update': [
+    'accountId',
+    'role',
+    'readMode',
+    'allowUnresolvedLidAutoAlias',
+    'purgeAutoAliases',
+    'displayName',
+  ],
+  'account:identity': ['accountId', 'pnJid', 'lidJid', 'status'],
+  'account:link': ['accountId', 'mode', 'phoneNumberE164'],
+  'account:unlink': ['accountId'],
+  'policy:set': ['accountId', 'aliasId', 'profiles', 'approvalDefault', 'quotas'],
+  'alias:add': ['accountId', 'alias', 'jid', 'altJids', 'type', 'allowlisted'],
+  'alias:update': ['aliasId', 'alias', 'jid', 'altJids', 'type', 'allowlisted'],
+  'alias:remove': ['aliasId'],
+  'group:create': ['accountId', 'subject', 'alias', 'participants', 'allowlisted'],
+  'outbox:approve': ['outboxId', 'aliasId', 'action', 'payloadSha256'],
+  'outbox:resolve': ['outboxId', 'status'],
+  'blacklist:add': ['accountId', 'tokenId', 'aliasId', 'jids', 'scope', 'purge'],
+  'blacklist:purge': ['accountId', 'tokenId', 'aliasId', 'jids', 'scope', 'purge'],
+  'blacklist:remove': ['blacklistId', 'accountId', 'aliasId', 'jids', 'scope', 'purge'],
+  'media:stage': ['accountId', 'tokenId', 'mimeType', 'fileName', 'sha256', 'sizeBytes'],
+  'backup:create': ['filename'],
+};
+
+function renderOpFields(op: string, rec: Record<string, unknown>): string[] {
+  const fields = OP_SUMMARY_FIELDS[op] ?? Object.keys(rec);
+  const parts: string[] = [op];
+  for (const key of fields) {
+    if (!(key in rec)) {
+      continue;
+    }
+    const formatted = formatSummaryScalarOrCompound(key, rec[key]);
+    if (formatted !== null) {
+      parts.push(`${key}=${formatted}`);
+    }
+  }
+  return parts;
+}
+
+export function buildChallengeSummary(operation: StepUpGatedOp, params: unknown): string {
   if (typeof params !== 'object' || params === null || Array.isArray(params)) {
     return sanitizeSummaryText(operation);
   }
   const rec = params as Record<string, unknown>;
-  const parts: string[] = [operation];
-  const pickKeys = [
-    'accountId',
-    'aliasId',
-    'alias',
-    'outboxId',
-    'tokenId',
-    'name',
-    'permissionTier',
-    'action',
-    'status',
-    'readMode',
-    'role',
-    'factorType',
-    'label',
-    'factorId',
-    'blacklistId',
-    'batchId',
-    'filename',
-  ];
-  for (const key of pickKeys) {
-    const val = rec[key];
-    if (typeof val === 'string' && val.length > 0) {
-      parts.push(`${key}=${val}`);
-    } else if (typeof val === 'number' || typeof val === 'boolean') {
-      parts.push(`${key}=${String(val)}`);
+  if (operation === 'stepup:batch') {
+    const parts: string[] = ['stepup:batch'];
+    if (typeof rec.batchId === 'string' && rec.batchId.length > 0) {
+      parts.push(`batchId=${rec.batchId}`);
     }
+    if (typeof rec.revealTokens === 'boolean') {
+      parts.push(`revealTokens=${String(rec.revealTokens)}`);
+    }
+    if (Array.isArray(rec.operations)) {
+      parts.push(`ops=${rec.operations.length}`);
+      for (let i = 0; i < rec.operations.length; i += 1) {
+        const entry = rec.operations[i] as Record<string, unknown> | null | undefined;
+        if (entry && typeof entry.op === 'string') {
+          const opRec =
+            typeof entry.params === 'object' &&
+            entry.params !== null &&
+            !Array.isArray(entry.params)
+              ? (entry.params as Record<string, unknown>)
+              : {};
+          const opParts = renderOpFields(entry.op, opRec);
+          parts.push(`[${i}:${opParts.join(' ')}]`);
+        }
+      }
+    }
+    return sanitizeSummaryText(parts.join(' '), MAX_BATCH_SUMMARY_LENGTH);
   }
-  if (Array.isArray(rec.operations)) {
-    parts.push(`ops=${rec.operations.length}`);
-  }
-  if (typeof rec.payloadSha256 === 'string' && rec.payloadSha256.length >= 12) {
-    parts.push(`sha256=${rec.payloadSha256.slice(0, 12)}`);
-  }
-  return sanitizeSummaryText(parts.join(' '));
+
+  return sanitizeSummaryText(renderOpFields(operation, rec).join(' '), MAX_SUMMARY_LENGTH);
 }
 
 function parsePasskeyMetadata(metadata: Record<string, unknown>): PasskeyStoredMetadata {
@@ -491,6 +657,7 @@ export class BrokerStepUpService {
   private readonly totpLastAcceptedStep = new Map<string, number>();
   private readonly oobChallengeTimestamps: number[] = [];
   private startupFallbackAudited = false;
+  private startupFallbackSelfChatNotified = false;
 
   public constructor(options: BrokerStepUpServiceOptions) {
     this.store = options.store;
@@ -501,14 +668,57 @@ export class BrokerStepUpService {
     this.challengeTtlMs = options.challengeTtlMs ?? STEP_UP_CHALLENGE_TTL_MS;
     this.allowAcrFallback = options.allowAcrFallback ?? false;
     this.requireDeviceBoundPasskey = options.requireDeviceBoundPasskey ?? false;
+    // #13: Require explicit passkeyAllowedOrigins configuration — never trust implicit localhost defaults.
     this.passkeyAllowedOrigins =
       options.passkeyAllowedOrigins !== undefined
         ? normalizeExactOriginList(options.passkeyAllowedOrigins)
-        : DEFAULT_PASSKEY_ALLOWED_ORIGINS;
+        : Object.freeze([]);
     this.passkeyAllowedRpIds =
       options.passkeyAllowedRpIds !== undefined
         ? normalizeRpIdList(options.passkeyAllowedRpIds)
         : DEFAULT_PASSKEY_ALLOWED_RP_IDS;
+  }
+
+  /**
+   * Delivers the startup `WA_ALLOW_ACR_FALLBACK=1` critical OOB self-chat notice
+   * on the first online linked account event (once per process boot, #28).
+   */
+  public notifyAcrFallbackOnFirstOnlineSlot(account: Account | null): void {
+    if (!this.allowAcrFallback || this.startupFallbackSelfChatNotified) {
+      return;
+    }
+    if (
+      account?.slotId === null ||
+      account === null ||
+      !this.slotRpc.isSlotOnline(account.slotId) ||
+      (account.pnJid === null && account.lidJid === null)
+    ) {
+      return;
+    }
+    const selfJid = account.pnJid ?? account.lidJid;
+    if (selfJid === null) {
+      return;
+    }
+    this.startupFallbackSelfChatNotified = true;
+    void this.slotRpc
+      .sendText(account.slotId, {
+        outboxId: `oob_notice_${randomBytes(8).toString('hex')}`,
+        messageId: generateBaileysMessageId(),
+        recipientJid: selfJid,
+        text: '[wa-mcp-gateway CRITICAL] WA_ALLOW_ACR_FALLBACK=1 is enabled at broker startup. ACR-2 fallback is active.',
+      })
+      .then((res) => {
+        if (res.outcome !== 'written') {
+          this.startupFallbackSelfChatNotified = false;
+        }
+      })
+      .catch((err: unknown) => {
+        this.startupFallbackSelfChatNotified = false;
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown' },
+          'Best-effort OOB self-chat ACR fallback notice failed',
+        );
+      });
   }
 
   /**
@@ -532,9 +742,17 @@ export class BrokerStepUpService {
         { event: 'stepup_acr_fallback_enabled' },
         'CRITICAL: WA_ALLOW_ACR_FALLBACK=1 enabled at broker startup (ACR-2 fallback permitted)',
       );
-      void this.sendBestEffortSelfChatNotice(
-        '[wa-mcp-gateway CRITICAL] WA_ALLOW_ACR_FALLBACK=1 is enabled at broker startup. ACR-2 fallback is active.',
-      );
+      const alreadyOnlineLinked = this.store.accounts
+        .list()
+        .find(
+          (a) =>
+            a.slotId !== null &&
+            this.slotRpc.isSlotOnline(a.slotId) &&
+            (a.pnJid !== null || a.lidJid !== null),
+        );
+      if (alreadyOnlineLinked !== undefined) {
+        this.notifyAcrFallbackOnFirstOnlineSlot(alreadyOnlineLinked);
+      }
     }
 
     const existing = this.store.stepUp.getBootstrapState();
@@ -1028,8 +1246,7 @@ export class BrokerStepUpService {
     }
 
     const meta = parsePasskeyMetadata(factor.metadata);
-    const allowedOrigins =
-      meta.allowedOrigins.length > 0 ? meta.allowedOrigins : this.passkeyAllowedOrigins;
+    const allowedOrigins = this.resolveEffectivePasskeyAllowedOrigins(meta);
     const expectedChallenge = computeWebAuthnStepUpChallenge(
       challenge.id,
       challenge.challengeNonce,
@@ -1038,6 +1255,12 @@ export class BrokerStepUpService {
 
     let assertionResult;
     try {
+      if (allowedOrigins.length === 0) {
+        throw new GatewayError(
+          'ERR_STEP_UP_INVALID',
+          'No passkey allowed origin remains permitted by current broker configuration',
+        );
+      }
       assertionResult = verifyWebAuthnAssertion({
         assertion,
         expectedCredentialId: meta.credentialId,
@@ -1265,14 +1488,19 @@ export class BrokerStepUpService {
         throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge is missing challengeNonce');
       }
       const meta = parsePasskeyMetadata(factor.metadata);
-      const allowedOrigins =
-        meta.allowedOrigins.length > 0 ? meta.allowedOrigins : this.passkeyAllowedOrigins;
+      const allowedOrigins = this.resolveEffectivePasskeyAllowedOrigins(meta);
       const expectedWebAuthnChallenge = computeWebAuthnStepUpChallenge(
         challenge.id,
         challenge.challengeNonce,
         challenge.opHash,
       );
       try {
+        if (allowedOrigins.length === 0) {
+          throw new GatewayError(
+            'ERR_STEP_UP_INVALID',
+            'No passkey allowed origin remains permitted by current broker configuration',
+          );
+        }
         const res = verifyWebAuthnAssertion({
           assertion: input.stepUp.webAuthnAssertion,
           expectedCredentialId: meta.credentialId,
@@ -1329,30 +1557,32 @@ export class BrokerStepUpService {
       achievedAcr = deriveStepUpAcr('passphrase');
     }
 
-    // Commit attempt/consumption + signCount/TOTP step atomically in its own transaction (H6).
-    const updated = this.store.database.transaction(() => {
-      const attemptRecord = this.store.stepUp.recordChallengeAttempt({
-        challengeId: challenge.id,
-        expectedOpHash,
-        verified,
-        now: nowDate,
-      });
-
-      if (updatedPasskeyMeta !== null) {
-        this.store.stepUp.updateFactorMetadata(factor.id, updatedPasskeyMeta);
-      }
-
-      if (matchedTotpStep !== null) {
-        this.totpLastAcceptedStep.set(factor.id, matchedTotpStep);
-        const updatedMeta = {
-          ...factor.metadata,
-          lastAcceptedStep: matchedTotpStep,
-        };
-        this.store.stepUp.updateFactorMetadata(factor.id, updatedMeta);
-      }
-
-      return attemptRecord;
+    // #1 CRITICAL: Call `recordChallengeAttempt` strictly at top level (NEVER inside an outer
+    // transaction!) so failed attempts (`verified === false` or opHash mismatch) commit
+    // `attempts++` / `invalidated_at` cleanly BEFORE throwing `ERR_STEP_UP_INVALID`, while
+    // `onVerified` atomically persists passkey signCount / TOTP lastAcceptedStep on success.
+    const updated = this.store.stepUp.recordChallengeAttempt({
+      challengeId: challenge.id,
+      expectedOpHash,
+      verified,
+      now: nowDate,
+      onVerified: () => {
+        if (updatedPasskeyMeta !== null) {
+          this.store.stepUp.updateFactorMetadata(factor.id, updatedPasskeyMeta);
+        }
+        if (matchedTotpStep !== null) {
+          const updatedMeta = {
+            ...factor.metadata,
+            lastAcceptedStep: matchedTotpStep,
+          };
+          this.store.stepUp.updateFactorMetadata(factor.id, updatedMeta);
+        }
+      },
     });
+
+    if (matchedTotpStep !== null) {
+      this.totpLastAcceptedStep.set(factor.id, matchedTotpStep);
+    }
 
     assertStepUpAssuranceSatisfied({
       hasActivePasskey,
@@ -1426,6 +1656,29 @@ export class BrokerStepUpService {
           coseAlgorithm: input.factor.coseAlgorithm,
           publicKeySpkiSha256: parsedSpki.spkiSha256Hex,
         }),
+        ...(input.factor.allowedOrigins !== undefined
+          ? { allowedOrigins: [...normalizeExactOriginList(input.factor.allowedOrigins)] }
+          : {}),
+        ...(input.factor.transports !== undefined
+          ? { transports: [...input.factor.transports] }
+          : {}),
+      };
+    } else if (input.factor.factorType === 'totp') {
+      canonicalParams = {
+        factorType: 'totp',
+        label: trimmedLabel,
+        deactivateExisting: input.deactivateExisting,
+        ...(input.factor.secretBase32 !== undefined
+          ? {
+              secretBase32Sha256: createHash('sha256')
+                .update(input.factor.secretBase32, 'utf8')
+                .digest('hex'),
+            }
+          : {}),
+        ...(input.factor.issuer !== undefined ? { issuer: input.factor.issuer } : {}),
+        ...(input.factor.accountName !== undefined
+          ? { accountName: input.factor.accountName }
+          : {}),
       };
     } else {
       canonicalParams = {
@@ -1558,6 +1811,14 @@ export class BrokerStepUpService {
     const parsedSpki = parseAndValidatePasskeySpki(input.publicKeySpkiBase64, input.coseAlgorithm);
     const normalizedRpId = validatePasskeyRpId(input.rpId, this.passkeyAllowedRpIds);
 
+    if (this.passkeyAllowedOrigins.length === 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Broker passkeyAllowedOrigins is empty; explicitly configure WA_OWNER_BRIDGE_ALLOWED_ORIGINS before enrolling passkeys',
+        { field: 'allowedOrigins' },
+      );
+    }
+
     let effectiveAllowedOrigins: readonly string[] = this.passkeyAllowedOrigins;
     if (input.allowedOrigins !== undefined && input.allowedOrigins.length > 0) {
       const requested = normalizeExactOriginList(input.allowedOrigins);
@@ -1622,32 +1883,98 @@ export class BrokerStepUpService {
     };
   }
 
-  private resolveCanonicalOperationParams(operation: StepUpGatedOp, params: unknown): unknown {
+  private resolveEffectivePasskeyAllowedOrigins(meta: PasskeyStoredMetadata): readonly string[] {
+    // #13: Intersect factor-stored allowedOrigins with current broker passkeyAllowedOrigins
+    // so removing a compromised origin from broker config immediately revokes it for
+    // already-enrolled passkeys.
+    const factorOrigins =
+      meta.allowedOrigins.length > 0 ? meta.allowedOrigins : this.passkeyAllowedOrigins;
+    return factorOrigins.filter((origin) => this.passkeyAllowedOrigins.includes(origin));
+  }
+
+  private enrichOutboxApproveParams(rec: Record<string, unknown>): Record<string, unknown> {
     if (
-      operation === 'outbox:approve' &&
-      typeof params === 'object' &&
-      params !== null &&
-      !Array.isArray(params)
+      typeof rec.outboxId === 'string' &&
+      rec.outboxId.length > 0 &&
+      rec.aliasId === undefined &&
+      rec.action === undefined &&
+      rec.payloadSha256 === undefined
     ) {
-      const rec = params as Record<string, unknown>;
-      if (
-        typeof rec.outboxId === 'string' &&
-        rec.outboxId.length > 0 &&
-        rec.aliasId === undefined &&
-        rec.action === undefined &&
-        rec.payloadSha256 === undefined
-      ) {
-        const outbox = this.store.outbox.getById(rec.outboxId);
-        if (outbox !== null) {
-          return {
-            outboxId: outbox.id,
-            aliasId: outbox.aliasId,
-            action: outbox.action,
-            payloadSha256: canonicalSha256Hex(outbox.payload),
-          };
-        }
+      const outbox = this.store.outbox.getById(rec.outboxId);
+      if (outbox !== null) {
+        return {
+          outboxId: outbox.id,
+          aliasId: outbox.aliasId,
+          action: outbox.action,
+          payloadSha256: canonicalSha256Hex(outbox.payload),
+        };
       }
     }
+    return rec;
+  }
+
+  private resolveCanonicalOperationParams(operation: StepUpGatedOp, params: unknown): unknown {
+    if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+      return params;
+    }
+    const rec = params as Record<string, unknown>;
+
+    if (operation === 'outbox:approve') {
+      return this.enrichOutboxApproveParams(rec);
+    }
+
+    if (operation === 'stepup:batch' && Array.isArray(rec.operations)) {
+      // #4: Enrich batch `outbox:approve` entries with `{ outboxId, aliasId, action, payloadSha256 }`
+      // before computing opHash and summary so batch approvals are never blind.
+      const enrichedOps: unknown[] = rec.operations.map((entry: unknown): unknown => {
+        if (
+          typeof entry === 'object' &&
+          entry !== null &&
+          !Array.isArray(entry) &&
+          (entry as Record<string, unknown>).op === 'outbox:approve'
+        ) {
+          const entryRec = entry as Record<string, unknown>;
+          const rawOpParams = entryRec.params;
+          if (
+            typeof rawOpParams === 'object' &&
+            rawOpParams !== null &&
+            !Array.isArray(rawOpParams)
+          ) {
+            return {
+              ...entryRec,
+              params: this.enrichOutboxApproveParams(rawOpParams as Record<string, unknown>),
+            };
+          }
+        }
+        return entry;
+      });
+      return {
+        ...rec,
+        operations: enrichedOps,
+      };
+    }
+
+    if (operation === 'stepup:enroll') {
+      const next: Record<string, unknown> = { ...rec };
+      if (typeof next.label === 'string') {
+        next.label = next.label.trim();
+      }
+      // #27: Never store plaintext secretBase32 in challenge params_json; bind its SHA-256 digest.
+      if (next.factorType === 'totp' && typeof next.secretBase32 === 'string') {
+        next.secretBase32Sha256 = createHash('sha256')
+          .update(next.secretBase32, 'utf8')
+          .digest('hex');
+        delete next.secretBase32;
+      }
+      if (next.factorType === 'passkey' && Array.isArray(next.allowedOrigins)) {
+        const stringOrigins = next.allowedOrigins.filter(
+          (v): v is string => typeof v === 'string',
+        );
+        next.allowedOrigins = [...normalizeExactOriginList(stringOrigins)];
+      }
+      return next;
+    }
+
     return params;
   }
 

@@ -337,6 +337,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Tiers (L0-L4), Passkey ACR-3, J
       bootstrapSecretFilePath: bootstrapSecretPath,
       agentHttpHost: '127.0.0.1',
       agentHttpPort: 0,
+      passkeyAllowedOrigins: [PASSKEY_ORIGIN],
       slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: SLOT_1_SECRET }],
       mountGuard: { allowUnsafeMount: true },
       dispatchPollIntervalMs: 30,
@@ -987,6 +988,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Tiers (L0-L4), Passkey ACR-3, J
         rpId: passkey.rpId,
         coseAlgorithm: passkey.coseAlgorithm,
         publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+        transports: ['usb'],
       },
     });
     const enrolled = await ownerClient.enrollStepUpFactor({

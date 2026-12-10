@@ -66,6 +66,8 @@ import {
 } from './doctor.js';
 
 export const DEFAULT_APPROVAL_URL_BASE = 'http://localhost:8795';
+const MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS = 6 * 60 * 1000;
+const PASSKEY_EXPIRY_GRACE_MS = 5 * 1000;
 
 export interface OwnerCliIo {
   readonly stdout: (text: string) => void;
@@ -74,6 +76,7 @@ export interface OwnerCliIo {
   readonly doctorProbes?: Partial<DoctorProbes>;
   readonly renderQr?: (qr: string) => string;
   readonly passkeyPollIntervalMs?: number;
+  readonly passkeyMaxWaitMs?: number;
 }
 
 export interface OwnerCliResult {
@@ -113,6 +116,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'help',
   'keep-existing',
+  'confirm-deactivate-passkey',
   'revoke-previous',
   'active-only',
   'clear-rate-limit',
@@ -181,6 +185,7 @@ const VALUE_FLAGS = new Set([
   'actions',
   'budget',
   'expires',
+  'expires-at',
   'ttl',
   'reason',
   'target-mode',
@@ -228,6 +233,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'label',
     'keep-existing',
     'deactivate-existing',
+    'confirm-deactivate-passkey',
     'passphrase',
   ]),
   'stepup revoke': new Set([...STEPUP_FLAGS, 'id']),
@@ -333,6 +339,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'actions',
     'ttl',
     'expires',
+    'expires-at',
     'budget',
     'reason',
     'target-mode',
@@ -896,12 +903,31 @@ function delayMs(ms: number): Promise<void> {
   });
 }
 
+function formatSanitizedServerDisplay(text: string, maxLen = 512): string {
+  return stripAsciiControls(sanitizeUntrustedText(text, maxLen).value).trim();
+}
+
+function formatSanitizedChallengeParams(params: unknown): string | null {
+  if (params === undefined || params === null) {
+    return null;
+  }
+  try {
+    return formatSanitizedServerDisplay(JSON.stringify(params), 512);
+  } catch {
+    return null;
+  }
+}
+
 async function waitForPasskeyVerification(
   client: OwnerSocketClient,
   challengeId: string,
   pollIntervalMs: number,
+  maxWaitMs: number = MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
 ): Promise<void> {
   const interval = Math.max(10, pollIntervalMs);
+  // #34: Enforce a hard client-side polling deadline so missing/unparsable expiresAt never loops forever.
+  const hardDeadlineMs = Date.now() + Math.max(50, maxWaitMs);
+  let effectiveDeadlineMs = hardDeadlineMs;
   for (;;) {
     const details = await client.getStepUpChallenge(challengeId);
     if (details.verifiedAt !== null) {
@@ -919,14 +945,25 @@ async function waitForPasskeyVerification(
         'Passkey step-up challenge was already consumed',
       );
     }
+    const nowMs = Date.now();
     const expiresMs = Date.parse(details.expiresAt);
-    if (Number.isFinite(expiresMs) && Date.now() >= expiresMs) {
+    if (Number.isFinite(expiresMs)) {
+      effectiveDeadlineMs = Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS);
+      if (nowMs >= expiresMs) {
+        throw new GatewayError(
+          'ERR_STEP_UP_INVALID',
+          'Passkey step-up challenge expired before verification',
+        );
+      }
+    }
+    if (nowMs >= effectiveDeadlineMs) {
       throw new GatewayError(
         'ERR_STEP_UP_INVALID',
-        'Passkey step-up challenge expired before verification',
+        'Timed out waiting for passkey step-up verification',
       );
     }
-    await delayMs(interval);
+    const remainingMs = effectiveDeadlineMs - nowMs;
+    await delayMs(Math.min(interval, Math.max(1, remainingMs)));
   }
 }
 
@@ -934,6 +971,7 @@ interface StepUpResolveContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly stderr: (text: string) => void;
   readonly passkeyPollIntervalMs: number;
+  readonly passkeyMaxWaitMs: number;
 }
 
 type StepUpResolution =
@@ -943,6 +981,8 @@ type StepUpResolution =
       readonly kind: 'passkey_pending';
       readonly challenge: OwnerStepUpChallengeResponse;
       readonly approvalUrl: string;
+      readonly serverSummary: string;
+      readonly serverParams: unknown;
     };
 
 async function resolveStepUpCredential(
@@ -963,7 +1003,12 @@ async function resolveStepUpCredential(
 
   if (challengeIdFlag !== undefined) {
     if (waitPasskey && codeFlag === undefined && passphraseFlag === undefined) {
-      await waitForPasskeyVerification(client, challengeIdFlag, ctx.passkeyPollIntervalMs);
+      await waitForPasskeyVerification(
+        client,
+        challengeIdFlag,
+        ctx.passkeyPollIntervalMs,
+        ctx.passkeyMaxWaitMs,
+      );
     }
     return {
       kind: 'credential',
@@ -1006,19 +1051,36 @@ async function resolveStepUpCredential(
         resolveApprovalUrlBase(parsed, ctx.env),
         challenge.challengeId,
       );
+      // #5: Fetch authoritative server-stored summary & bound params via GET /owner/stepup/challenges/:id.
+      let serverSummary = challenge.summary ?? operation;
+      let serverParams: unknown = challenge.params ?? null;
+      try {
+        const details = await client.getStepUpChallenge(challenge.challengeId);
+        serverSummary = details.summary;
+        serverParams = details.params;
+      } catch {
+        // Fall back to createStepUpChallenge response fields if GET is unavailable.
+      }
+      const safeSummary = formatSanitizedServerDisplay(serverSummary, 1024);
+      const safeParamsText = formatSanitizedChallengeParams(serverParams);
+
       if (waitPasskey) {
-        const summary = challenge.summary ?? operation;
-        ctx.stderr(
-          [
-            `Passkey approval required for '${operation}':`,
-            `  Challenge ID: ${challenge.challengeId}`,
-            `  Summary: ${summary}`,
-            `  Approval URL: ${approvalUrl}`,
-            `  Expires: ${challenge.expiresAt}`,
-            'Waiting for passkey verification...',
-          ].join('\n') + '\n',
+        const lines = [
+          `Passkey approval required for '${operation}':`,
+          `  Challenge ID: ${challenge.challengeId}`,
+          `  Summary: ${safeSummary}`,
+          ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
+          `  Approval URL: ${approvalUrl}`,
+          `  Expires: ${challenge.expiresAt}`,
+          'Waiting for passkey verification...',
+        ];
+        ctx.stderr(`${lines.join('\n')}\n`);
+        await waitForPasskeyVerification(
+          client,
+          challenge.challengeId,
+          ctx.passkeyPollIntervalMs,
+          ctx.passkeyMaxWaitMs,
         );
-        await waitForPasskeyVerification(client, challenge.challengeId, ctx.passkeyPollIntervalMs);
         return {
           kind: 'credential',
           stepUp: { challengeId: challenge.challengeId },
@@ -1028,6 +1090,8 @@ async function resolveStepUpCredential(
         kind: 'passkey_pending',
         challenge,
         approvalUrl,
+        serverSummary: safeSummary,
+        serverParams,
       };
     }
 
@@ -1319,6 +1383,7 @@ export async function runOwnerCli(
     env,
     stderr,
     passkeyPollIntervalMs: io?.passkeyPollIntervalMs ?? 250,
+    passkeyMaxWaitMs: io?.passkeyMaxWaitMs ?? MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
   };
 
   let jsonMode = argv.includes('--json');
@@ -1334,15 +1399,23 @@ export async function runOwnerCli(
 
   const emitStepUpPending = (
     stepUpRes: Extract<StepUpResolution, { readonly kind: 'oob_sent' | 'passkey_pending' }>,
+    extra?: { readonly extraRerunFlags?: readonly string[]; readonly boundExpiresAt?: string },
   ): OwnerCliResult => {
     if (stepUpRes.kind === 'passkey_pending') {
-      const summary = stepUpRes.challenge.summary ?? stepUpRes.challenge.operation;
+      const summary = stepUpRes.serverSummary;
+      const safeParamsText = formatSanitizedChallengeParams(stepUpRes.serverParams);
+      const rerunSuffix =
+        extra?.extraRerunFlags !== undefined && extra.extraRerunFlags.length > 0
+          ? ` ${extra.extraRerunFlags.join(' ')}`
+          : '';
       const payload = {
         status: 'passkey_approval_required',
         challengeId: stepUpRes.challenge.challengeId,
         summary,
+        params: stepUpRes.serverParams,
         approvalUrl: stepUpRes.approvalUrl,
         expiresAt: stepUpRes.challenge.expiresAt,
+        ...(extra?.boundExpiresAt !== undefined ? { boundExpiresAt: extra.boundExpiresAt } : {}),
         challenge: stepUpRes.challenge,
       };
       const human =
@@ -1350,9 +1423,10 @@ export async function runOwnerCli(
           'Passkey approval required:',
           `  Challenge ID: ${payload.challengeId}`,
           `  Summary: ${payload.summary}`,
+          ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${payload.approvalUrl}`,
           `  Expires: ${payload.expiresAt}`,
-          `Re-run with: --stepup-challenge-id ${payload.challengeId}`,
+          `Re-run with: --stepup-challenge-id ${payload.challengeId}${rerunSuffix}`,
         ].join('\n') + '\n';
       return emitSuccess(payload, human);
     }
@@ -1409,7 +1483,7 @@ export async function runOwnerCli(
         '  --stepup-challenge-id <id>             Pre-verified passkey or pre-created step-up challenge ID (alias: --stepup-challenge)',
         '  --stepup-passkey                       Create a two-phase passkey challenge and print the approval URL',
         '  --wait-passkey                         Poll GET /owner/stepup/challenges/:id until passkey verified, then submit atomically',
-        '  --approval-url-base <url>              Base URL for two-phase passkey approval links (default: http://localhost:8795)',
+        '  --approval-url-base <url>              Companion Control Center UI base URL for two-phase passkey approval links (default: http://localhost:8795; must be explicitly allowlisted in WA_OWNER_BRIDGE_ALLOWED_ORIGINS)',
         '  --stepup-oob-account <accountId>       Send an OOB self-chat challenge code on linked account',
         '  --factor-id <factorId>                 Explicitly select an enrolled step-up factor',
         '',
@@ -1452,6 +1526,7 @@ export async function runOwnerCli(
         '    --account <id> --token <id>          Target account and L4 capability token',
         '    --actions <csv>                      Subset of send:text,send:menu,send:media',
         '    --ttl <seconds|5m..60m>              Grant TTL between 300s (5m) and 3600s (60m)',
+        '    --expires-at <iso>                   Explicit ISO-8601 expiry timestamp (alternative to --ttl; printed for manual two-phase passkey reuse)',
         '    --budget <1..100>                    Maximum outbound sends for this grant',
         '    --reason <text>                      Operator justification (1..256 chars)',
         '    --target-mode <whitelist|all_except_blacklist> Target alias mode (default: whitelist)',
@@ -1587,12 +1662,24 @@ export async function runOwnerCli(
             resolveApprovalUrlBase(parsed, env),
             data.challengeId,
           );
-          const enriched = { ...data, approvalUrl };
+          let serverSummary = data.summary ?? data.operation;
+          let serverParams: unknown = data.params ?? null;
+          try {
+            const details = await client.getStepUpChallenge(data.challengeId);
+            serverSummary = details.summary;
+            serverParams = details.params;
+          } catch {
+            // Fall back to creation response fields.
+          }
+          const safeSummary = formatSanitizedServerDisplay(serverSummary, 1024);
+          const safeParamsText = formatSanitizedChallengeParams(serverParams);
+          const enriched = { ...data, summary: safeSummary, params: serverParams, approvalUrl };
           const human =
             [
               'Passkey step-up challenge created:',
               `  Challenge ID: ${data.challengeId}`,
-              `  Summary: ${data.summary ?? data.operation}`,
+              `  Summary: ${safeSummary}`,
+              ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
               `  Approval URL: ${approvalUrl}`,
               `  Expires: ${data.expiresAt}`,
               `Re-run with: --stepup-challenge-id ${data.challengeId}`,
@@ -1612,7 +1699,13 @@ export async function runOwnerCli(
       if (action === 'enroll') {
         assertAllowedFlags(parsed, 'stepup enroll');
         const factorType = requireFlag(parsed, 'type');
-        const label = getFlag(parsed, 'label') ?? 'rotated';
+        // #33: Trim label before building canonicalParams so CLI matches broker hashing.
+        const label = (getFlag(parsed, 'label') ?? 'rotated').trim();
+        if (label.length === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --label must not be empty', {
+            field: 'label',
+          });
+        }
         const keepExisting = parsed.booleans.has('keep-existing');
         const deactivateExplicit = parseOptionalBoolFlag(parsed, 'deactivate-existing');
         if (keepExisting && deactivateExplicit !== undefined) {
@@ -1622,7 +1715,15 @@ export async function runOwnerCli(
             { fields: ['keep-existing', 'deactivate-existing'] },
           );
         }
-        const deactivateExisting: boolean = deactivateExplicit ?? !keepExisting;
+        // #14: Require explicit --keep-existing or --deactivate-existing (no implicit default).
+        if (!keepExisting && deactivateExplicit === undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Explicitly specify either --keep-existing or --deactivate-existing (no implicit default)',
+            { fields: ['keep-existing', 'deactivate-existing'] },
+          );
+        }
+        const deactivateExisting: boolean = deactivateExplicit ?? false;
 
         let factor:
           | { readonly factorType: 'totp'; readonly label: string }
@@ -1634,6 +1735,18 @@ export async function runOwnerCli(
           factor = { factorType: 'passphrase', label, passphrase };
         } else {
           throw new GatewayError('ERR_VALIDATION', `Invalid factor --type '${factorType}'`);
+        }
+
+        // #14: Refuse deactivating an active passkey without explicit --confirm-deactivate-passkey.
+        if (deactivateExisting && !parsed.booleans.has('confirm-deactivate-passkey')) {
+          const { factors } = await client.listStepUpFactors(false);
+          if (factors.some((f) => f.active && f.factorType === 'passkey')) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Deactivating an active passkey factor lowers step-up assurance; re-run with --confirm-deactivate-passkey to acknowledge',
+              { fields: ['deactivate-existing', 'confirm-deactivate-passkey'] },
+            );
+          }
         }
 
         const canonicalParams = { factorType, label, deactivateExisting };
@@ -1991,6 +2104,13 @@ export async function runOwnerCli(
           });
         }
         const purge = parsed.booleans.has('purge');
+        if (purge && tokenId !== undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Cannot purge account history for a token-scoped blacklist',
+            { fields: ['purge', 'token'] },
+          );
+        }
 
         let stepUp: OwnerStepUpCredential | undefined;
         if (purge) {
@@ -1999,9 +2119,6 @@ export async function runOwnerCli(
             scope,
             purge: true,
           };
-          if (tokenId !== undefined) {
-            canonicalParams.tokenId = tokenId;
-          }
           if (aliasId !== undefined) {
             canonicalParams.aliasId = aliasId;
           }
@@ -2014,7 +2131,7 @@ export async function runOwnerCli(
           const stepUpRes = await resolveStepUpCredential(
             client,
             parsed,
-            'blacklist:remove',
+            'blacklist:purge',
             canonicalParams,
             stepUpCtx,
           );
@@ -2622,21 +2739,64 @@ export async function runOwnerCli(
         });
 
         const ttlRaw = getFlag(parsed, 'ttl');
-        const expiresRaw = getFlag(parsed, 'expires');
+        const expiresRaw = getOptionalAliasFlag(parsed, 'expires-at', 'expires');
+        const challengeIdFlag = getOptionalAliasFlag(
+          parsed,
+          'stepup-challenge-id',
+          'stepup-challenge',
+        );
         if (ttlRaw !== undefined && expiresRaw !== undefined) {
-          throw new GatewayError('ERR_VALIDATION', 'Cannot combine --ttl and --expires', {
-            fields: ['ttl', 'expires'],
+          throw new GatewayError('ERR_VALIDATION', 'Cannot combine --ttl and --expires-at', {
+            fields: ['ttl', 'expires-at'],
           });
         }
-        if (ttlRaw === undefined && expiresRaw === undefined) {
-          throw new GatewayError('ERR_VALIDATION', 'Missing required flag --ttl (5m..60m)', {
-            field: 'ttl',
-          });
+        let expiresAt: string;
+        if (expiresRaw !== undefined) {
+          expiresAt = expiresRaw.trim();
+        } else if (challengeIdFlag !== undefined) {
+          if (ttlRaw !== undefined) {
+            // Still validate --ttl syntax if provided on phase-2 replay.
+            parseElevationTtlSeconds(ttlRaw);
+          }
+          // #15: In manual phase 2, fetch GET /owner/stepup/challenges/:id and reuse the
+          // challenge's bound params.expiresAt so re-running with --ttl always matches opHash.
+          let boundExpiresAt: string | undefined;
+          try {
+            const challengeDetails = await client.getStepUpChallenge(challengeIdFlag);
+            if (
+              challengeDetails.operation === 'elevation:grant' &&
+              typeof challengeDetails.params === 'object' &&
+              challengeDetails.params !== null &&
+              !Array.isArray(challengeDetails.params)
+            ) {
+              const rawBound = (challengeDetails.params as Record<string, unknown>).expiresAt;
+              if (typeof rawBound === 'string' && rawBound.trim().length > 0) {
+                boundExpiresAt = rawBound.trim();
+              }
+            }
+          } catch {
+            // Fall through to TTL computation or validation error if challenge lookup fails.
+          }
+          if (boundExpiresAt !== undefined) {
+            expiresAt = boundExpiresAt;
+          } else if (ttlRaw !== undefined) {
+            expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
+          } else {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Missing required flag --ttl (5m..60m) or --expires-at <iso>',
+              { field: 'ttl' },
+            );
+          }
+        } else if (ttlRaw !== undefined) {
+          expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
+        } else {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Missing required flag --ttl (5m..60m) or --expires-at <iso>',
+            { field: 'ttl' },
+          );
         }
-        const expiresAt =
-          ttlRaw !== undefined
-            ? new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString()
-            : (expiresRaw ?? '').trim();
 
         const budgetTotal = parseIntFlag(parsed, 'budget');
         if (budgetTotal === undefined || budgetTotal < 1 || budgetTotal > MAX_ELEVATION_BUDGET) {
@@ -2714,7 +2874,12 @@ export async function runOwnerCli(
           stepUpCtx,
         );
         if (stepUpRes.kind !== 'credential') {
-          return emitStepUpPending(stepUpRes);
+          return emitStepUpPending(
+            stepUpRes,
+            stepUpRes.kind === 'passkey_pending'
+              ? { extraRerunFlags: ['--expires-at', expiresAt], boundExpiresAt: expiresAt }
+              : undefined,
+          );
         }
 
         const data = await client.grantElevation({

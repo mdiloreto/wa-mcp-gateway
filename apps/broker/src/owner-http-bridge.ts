@@ -1,8 +1,16 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type OutgoingHttpHeader,
+  type OutgoingHttpHeaders,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -15,6 +23,7 @@ export const DEFAULT_OWNER_BRIDGE_SESSION_TTL_MS = 15 * 60 * 1_000; // 15 minute
 export const MIN_OWNER_BRIDGE_SECRET_LENGTH = 32;
 
 const MAX_PAIR_BODY_BYTES = 4 * 1024;
+const MAX_REDACTION_GATE_BODY_BYTES = 1024 * 1024; // 1 MiB
 const MAX_ACTIVE_SESSIONS = 16;
 const BEARER_HEADER_REGEX = /^Bearer\s+(\S+)$/i;
 const ALLOWED_LOOPBACK_HOST_HEADER_REGEX = /^(127\.0\.0\.1|localhost):(\d{1,5})$/i;
@@ -333,6 +342,222 @@ function extractBridgeHeaderCredential(req: IncomingMessage): {
     return { present: false, secret: null, malformed: false };
   }
   return { present: true, secret: chosen, malformed: false };
+}
+
+async function readRawBodyBuffer(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        req.pause();
+        fail(
+          new GatewayError(
+            'ERR_PAYLOAD_TOO_LARGE',
+            `Request body exceeds maximum allowed size of ${maxBytes} bytes`,
+            { maxBytes },
+          ),
+        );
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    });
+
+    req.on('error', (err) => {
+      fail(err);
+    });
+
+    req.on('aborted', () => {
+      fail(new GatewayError('ERR_VALIDATION', 'Request body aborted by client'));
+    });
+  });
+
+  return Buffer.concat(chunks, totalBytes);
+}
+
+function createReplayableRequest(
+  originalReq: IncomingMessage,
+  bodyBuffer: Buffer,
+): IncomingMessage {
+  const stream = new PassThrough();
+  stream.end(bodyBuffer);
+
+  const proxy = new Proxy(stream, {
+    get(target, prop) {
+      if (prop in target) {
+        const value: unknown = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      }
+      const origValue: unknown = Reflect.get(originalReq, prop, originalReq);
+      return typeof origValue === 'function'
+        ? (origValue as (...args: unknown[]) => unknown).bind(originalReq)
+        : origValue;
+    },
+    has(target, prop) {
+      return prop in target || prop in originalReq;
+    },
+  });
+
+  return proxy as unknown as IncomingMessage;
+}
+
+function redactPlaintextTokensInJson(value: unknown): {
+  readonly value: unknown;
+  readonly redactedCount: number;
+} {
+  if (Array.isArray(value)) {
+    let totalRedacted = 0;
+    const mapped = value.map((item) => {
+      const res = redactPlaintextTokensInJson(item);
+      totalRedacted += res.redactedCount;
+      return res.value;
+    });
+    return { value: mapped, redactedCount: totalRedacted };
+  }
+  if (typeof value === 'object' && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    let totalRedacted = 0;
+    let redactedTokenKey = false;
+    for (const [k, v] of Object.entries(rec)) {
+      if (typeof v === 'string' && v.startsWith(AGENT_TOKEN_PREFIX)) {
+        out[k] = null;
+        totalRedacted += 1;
+        if (k === 'token') {
+          redactedTokenKey = true;
+        }
+      } else {
+        const nested = redactPlaintextTokensInJson(v);
+        out[k] = nested.value;
+        totalRedacted += nested.redactedCount;
+      }
+    }
+    if (redactedTokenKey) {
+      out.tokenRedacted = true;
+    }
+    return { value: out, redactedCount: totalRedacted };
+  }
+  return { value, redactedCount: 0 };
+}
+
+class ResponseCaptureStream extends Writable {
+  public statusCode = 200;
+  public statusMessage = '';
+  public headersSent = false;
+  public readonly capturedHeaders = new Map<string, OutgoingHttpHeader>();
+  public readonly chunks: Buffer[] = [];
+  private readonly finishPromise: Promise<void>;
+
+  public constructor() {
+    super();
+    this.finishPromise = new Promise<void>((resolve) => {
+      this.once('finish', () => {
+        resolve();
+      });
+    });
+  }
+
+  public override _write(
+    chunk: Buffer | string,
+    encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ): void {
+    this.headersSent = true;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+    this.chunks.push(buf);
+    callback();
+  }
+
+  public setHeader(name: string, value: number | string | readonly string[]): this {
+    this.capturedHeaders.set(
+      name.toLowerCase(),
+      Array.isArray(value) ? (value as readonly string[]).slice() : (value as number | string),
+    );
+    return this;
+  }
+
+  public getHeader(name: string): OutgoingHttpHeader | undefined {
+    return this.capturedHeaders.get(name.toLowerCase());
+  }
+
+  public getHeaders(): OutgoingHttpHeaders {
+    const out: OutgoingHttpHeaders = {};
+    for (const [k, v] of this.capturedHeaders.entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
+
+  public hasHeader(name: string): boolean {
+    return this.capturedHeaders.has(name.toLowerCase());
+  }
+
+  public removeHeader(name: string): void {
+    this.capturedHeaders.delete(name.toLowerCase());
+  }
+
+  public writeHead(
+    statusCode: number,
+    statusMessageOrHeaders?: string | OutgoingHttpHeaders | OutgoingHttpHeader[],
+    maybeHeaders?: OutgoingHttpHeaders | OutgoingHttpHeader[],
+  ): this {
+    this.statusCode = statusCode;
+    this.headersSent = true;
+    let headersArg: OutgoingHttpHeaders | OutgoingHttpHeader[] | undefined;
+    if (typeof statusMessageOrHeaders === 'string') {
+      this.statusMessage = statusMessageOrHeaders;
+      headersArg = maybeHeaders;
+    } else {
+      headersArg = statusMessageOrHeaders;
+    }
+    if (headersArg !== undefined) {
+      if (Array.isArray(headersArg)) {
+        for (let i = 0; i + 1 < headersArg.length; i += 2) {
+          const name = String(headersArg[i]);
+          const val = headersArg[i + 1];
+          if (val !== undefined) {
+            this.capturedHeaders.set(name.toLowerCase(), val);
+          }
+        }
+      } else {
+        for (const [k, v] of Object.entries(headersArg)) {
+          if (v !== undefined) {
+            this.capturedHeaders.set(k.toLowerCase(), v);
+          }
+        }
+      }
+    }
+    return this;
+  }
+
+  public flushHeaders(): void {
+    this.headersSent = true;
+  }
+
+  public async waitForFinish(): Promise<void> {
+    if (this.writableFinished) {
+      return;
+    }
+    await this.finishPromise;
+  }
 }
 
 /**
@@ -815,9 +1040,123 @@ export class OwnerHttpBridge {
         return;
       }
 
-      // 5. Full Owner Plane parity: dispatch directly into OwnerSocketServer's exact handler.
-      ownerBridgeRequests.add(req);
-      await this.ownerHandler(req, res);
+      // 5. Full Owner Plane parity: dispatch into OwnerSocketServer (or sidecar proxy) with
+      //    response-layer token redaction for `POST /owner/tokens` and `POST /owner/batch` (#3).
+      const isTokenIssuingEndpoint =
+        method === 'POST' && (pathname === '/owner/tokens' || pathname === '/owner/batch');
+
+      if (!isTokenIssuingEndpoint) {
+        ownerBridgeRequests.add(req);
+        await this.ownerHandler(req, res);
+        return;
+      }
+
+      const rawReqBody = await readRawBodyBuffer(req, MAX_REDACTION_GATE_BODY_BYTES);
+      let revealTokensRequested = false;
+      if (rawReqBody.byteLength > 0) {
+        try {
+          const parsedBody: unknown = JSON.parse(rawReqBody.toString('utf8'));
+          if (
+            typeof parsedBody === 'object' &&
+            parsedBody !== null &&
+            !Array.isArray(parsedBody) &&
+            (parsedBody as Record<string, unknown>).revealTokens === true
+          ) {
+            revealTokensRequested = true;
+          }
+        } catch {
+          // Let upstream handler return its exact validation error on malformed JSON.
+        }
+      }
+
+      const forwardedReq = createReplayableRequest(req, rawReqBody);
+      ownerBridgeRequests.add(forwardedReq);
+
+      if (revealTokensRequested) {
+        await this.ownerHandler(forwardedReq, res);
+        return;
+      }
+
+      const captureRes = new ResponseCaptureStream();
+      await this.ownerHandler(forwardedReq, captureRes as unknown as ServerResponse);
+      if (captureRes.writableEnded) {
+        await captureRes.waitForFinish();
+      }
+      if (!captureRes.headersSent && !captureRes.writableEnded) {
+        return;
+      }
+
+      const rawRespBuffer = Buffer.concat(captureRes.chunks);
+      let finalBodyBuffer = rawRespBuffer;
+
+      const rawContentType = captureRes.getHeader('content-type');
+      const contentTypeStr = Array.isArray(rawContentType)
+        ? rawContentType.join('; ')
+        : typeof rawContentType === 'string'
+          ? rawContentType
+          : '';
+
+      if (
+        captureRes.statusCode >= 200 &&
+        captureRes.statusCode < 300 &&
+        contentTypeStr.toLowerCase().includes('application/json') &&
+        rawRespBuffer.byteLength > 0
+      ) {
+        try {
+          const parsedResp: unknown = JSON.parse(rawRespBuffer.toString('utf8'));
+          const redacted = redactPlaintextTokensInJson(parsedResp);
+          let payloadToEncode = redacted.value;
+          let modified = redacted.redactedCount > 0;
+
+          if (
+            pathname === '/owner/batch' &&
+            typeof payloadToEncode === 'object' &&
+            payloadToEncode !== null &&
+            !Array.isArray(payloadToEncode)
+          ) {
+            const batchObj = payloadToEncode as Record<string, unknown>;
+            const hasAlreadyRedactedItem =
+              Array.isArray(batchObj.results) &&
+              batchObj.results.some((item) => {
+                if (typeof item !== 'object' || item === null) {
+                  return false;
+                }
+                const result = (item as Record<string, unknown>).result;
+                return (
+                  typeof result === 'object' &&
+                  result !== null &&
+                  (result as Record<string, unknown>).tokenRedacted === true
+                );
+              });
+            if (redacted.redactedCount > 0 || hasAlreadyRedactedItem) {
+              payloadToEncode = { ...batchObj, tokensRedacted: true };
+              modified = true;
+            }
+          }
+
+          if (modified) {
+            finalBodyBuffer = Buffer.from(JSON.stringify(payloadToEncode), 'utf8');
+          }
+        } catch {
+          // Never corrupt non-JSON or malformed payloads.
+        }
+      }
+
+      const finalHeaders: OutgoingHttpHeaders = {};
+      for (const [k, v] of captureRes.capturedHeaders.entries()) {
+        if (k === 'content-length' || k === 'transfer-encoding') {
+          continue;
+        }
+        finalHeaders[k] = v;
+      }
+      // Preserve bridge hardening headers even when proxying upstream Unix socket responses.
+      finalHeaders['content-security-policy'] = "default-src 'self'; script-src 'self'";
+      finalHeaders['x-content-type-options'] = 'nosniff';
+      finalHeaders['referrer-policy'] = 'no-referrer';
+      finalHeaders['content-length'] = finalBodyBuffer.byteLength;
+
+      res.writeHead(captureRes.statusCode, finalHeaders);
+      res.end(finalBodyBuffer);
     } catch (err) {
       sendErrorResponse(res, err);
     }

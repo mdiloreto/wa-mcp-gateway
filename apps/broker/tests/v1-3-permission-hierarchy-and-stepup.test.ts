@@ -6,16 +6,23 @@ import {
   type WebAuthnAssertion,
 } from '@wa-mcp-gateway/core-contracts';
 import {
+  STEP_UP_GATED_OPS,
   WEBAUTHN_FLAG_BE,
   WEBAUTHN_FLAG_UP,
   WEBAUTHN_FLAG_UV,
   computePasskeyEnrollCanonicalParams,
+  computeStepUpOpHash,
+  generateTotpCode,
+  type StepUpGatedOp,
 } from '@wa-mcp-gateway/policy-guard';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   OwnerHttpBridge,
   buildBrokerOptionsFromEnv,
+  buildChallengeSummary,
+  createBrokerDaemon,
   createBrokerLogger,
+  sanitizeSummaryText,
 } from '../src/index.js';
 import {
   TEST_PASSPHRASE,
@@ -158,14 +165,17 @@ async function enrollTestPasskey(
     nextSignCount: 1,
   });
 
-  const canonicalParams = computePasskeyEnrollCanonicalParams({
-    label,
-    deactivateExisting,
-    credentialId: passkey.credentialId,
-    rpId: passkey.rpId,
-    coseAlgorithm: -7,
-    publicKeySpkiSha256: passkey.publicKeySpkiSha256,
-  });
+  const canonicalParams = {
+    ...computePasskeyEnrollCanonicalParams({
+      label,
+      deactivateExisting,
+      credentialId: passkey.credentialId,
+      rpId: passkey.rpId,
+      coseAlgorithm: -7,
+      publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+    }),
+    transports: ['usb'],
+  };
   const stepUp = await createStepUpCred(socketPath, 'stepup:enroll', canonicalParams);
 
   const enrollRes = await ownerUnixRequest(socketPath, 'POST', '/owner/stepup/enroll', {
@@ -314,7 +324,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
   });
 
   it('enforces Passkey PoP enrollment, two-phase assertion (R2), uniform ACR-3 (H1/H2/H8), factor revocation (M9), and startup-only WA_ALLOW_ACR_FALLBACK audit', async () => {
-    const h = await setup();
+    const h = await setup({ passkeyAllowedOrigins: ['http://localhost:8790'] });
     await h.initPassphrase();
     const slot1 = await h.connectSlot('slot-1');
 
@@ -498,7 +508,10 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     expect((revokeLastRes.body as { code: string }).code).toBe('ERR_VALIDATION');
 
     // Startup-only WA_ALLOW_ACR_FALLBACK=1 emits critical audit at boot and permits ACR-2 fallback
-    const hFallback = await setup({ allowAcrFallback: true });
+    const hFallback = await setup({
+      allowAcrFallback: true,
+      passkeyAllowedOrigins: ['http://localhost:8790'],
+    });
     await hFallback.initPassphrase();
     const fallbackAudits = hFallback.broker.store.audit.list({
       eventType: 'stepup_acr_fallback_enabled',
@@ -533,7 +546,10 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     expect(fbBackup.status).toBe(201);
 
     // requireDeviceBoundPasskey rejects synced passkeys (BE=1) on enrollment PoP
-    const hDeviceBound = await setup({ requireDeviceBoundPasskey: true });
+    const hDeviceBound = await setup({
+      requireDeviceBoundPasskey: true,
+      passkeyAllowedOrigins: ['http://localhost:8790'],
+    });
     await hDeviceBound.initPassphrase();
     const syncedPk = createTestEs256Passkey({ credentialId: 'cred_synced_001' });
     const syncedPop = (
@@ -1634,6 +1650,11 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
 
   it('enforces atomic POST /owner/batch (H6 step-up commit before batch tx, rollback on failure, R11 TOTP restrictions, R10 bridge token redaction via WeakSet, idempotent GET /owner/batch/:id) and OwnerHttpBridge H9/R5 hardening', async () => {
     const h = await setup({
+      passkeyAllowedOrigins: [
+        'http://localhost:8790',
+        'http://localhost:8795',
+        'https://mybox.tail1234.ts.net',
+      ],
       ownerHttpBridge: {
         enabled: true,
         host: '127.0.0.1',
@@ -1952,10 +1973,1439 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     expect(envOpts.requireDeviceBoundPasskey).toBe(true);
     expect(envOpts.passkeyAllowedRpIds).toContain('localhost');
     expect(envOpts.passkeyAllowedRpIds).toContain('mybox.tail1234.ts.net');
-    expect(envOpts.passkeyAllowedOrigins).toContain('http://localhost:8790');
-    expect(envOpts.passkeyAllowedOrigins).toContain('https://mybox.tail1234.ts.net');
+    // #13: No implicit localhost origins (8790/8795) are auto-trusted; only explicitly configured origins!
+    expect(envOpts.passkeyAllowedOrigins).toEqual(['https://mybox.tail1234.ts.net']);
+    const defaultEnvOpts = buildBrokerOptionsFromEnv({});
+    expect(defaultEnvOpts.passkeyAllowedOrigins).toBeUndefined();
 
     // Verify no non-notice outbox messages were dispatched during rolled-back batch
     expect(slot1.sentTexts.filter((t) => !t.outboxId.startsWith('oob_notice_'))).toHaveLength(0);
+
+    // #29: Failed batch with batchId recorded sanitized `status: 'failed'` outside rolled-back tx!
+    const failedBatchRecord = await ownerUnixRequest(
+      h.socketPath,
+      'GET',
+      '/owner/batch/batch-rollback-01',
+    );
+    expect(failedBatchRecord.status).toBe(200);
+    expect(
+      (failedBatchRecord.body as { batch: { batchId: string; status: string; summary: Record<string, unknown> } }).batch,
+    ).toMatchObject({
+      batchId: 'batch-rollback-01',
+      status: 'failed',
+      summary: {
+        errorCode: 'ERR_VALIDATION',
+        failedStepIndex: 1,
+      },
+    });
+  });
+
+  it('commits failed TOTP, passphrase, and OOB opHash-mismatch attempts so 5-attempt lockout holds (#1 CRITICAL)', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    const slot1 = await h.connectSlot('slot-1');
+
+    await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-lockout',
+      slotId: 'slot-1',
+      pnJid: '15550007701@s.whatsapp.net',
+      lidJid: '77010000001@lid',
+    });
+
+    // 1. Passphrase lockout: 5 wrong passphrases lock out the challenge; 6th valid passphrase is REJECTED
+    const pwChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'pw-lockout.db' },
+    });
+    expect(pwChRes.status).toBe(200);
+    const pwChallengeId = (pwChRes.body as { challengeId: string }).challengeId;
+
+    for (let i = 1; i <= 5; i += 1) {
+      const badRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+        filename: 'pw-lockout.db',
+        stepUp: { challengeId: pwChallengeId, passphrase: `wrong-passphrase-${i}` },
+      });
+      expect(badRes.status).toBe(403);
+      expect((badRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+      const row = h.broker.store.stepUp.getChallengeById(pwChallengeId);
+      expect(row?.attempts).toBe(i);
+      if (i < 5) {
+        expect(row?.invalidatedAt).toBeNull();
+      } else {
+        expect(row?.invalidatedAt).not.toBeNull();
+      }
+    }
+
+    // 6th attempt with the REAL passphrase MUST be rejected!
+    const validAfterPwLockout = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'pw-lockout.db',
+      stepUp: { challengeId: pwChallengeId, passphrase: TEST_PASSPHRASE },
+    });
+    expect(validAfterPwLockout.status).toBe(403);
+    expect((validAfterPwLockout.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // 2. Enroll TOTP factor and verify 5 wrong TOTP codes lock out even before a valid 6th code
+    const totpEnrollParams = {
+      factorType: 'totp',
+      label: 'lockout-totp',
+      deactivateExisting: true,
+    };
+    const totpEnrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: { factorType: 'totp', label: 'lockout-totp' },
+      deactivateExisting: true,
+      stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', totpEnrollParams),
+    });
+    expect(totpEnrollRes.status).toBe(200);
+    const totpSecret = (
+      totpEnrollRes.body as { totpProvisioning: { secretBase32: string } }
+    ).totpProvisioning.secretBase32;
+
+    const totpChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'totp-lockout.db' },
+    });
+    expect(totpChRes.status).toBe(200);
+    const totpChallengeId = (totpChRes.body as { challengeId: string }).challengeId;
+
+    const realTotpCode = generateTotpCode(totpSecret, { timestampMs: Date.now() });
+    const badTotpCode = realTotpCode === '000000' ? '111111' : '000000';
+
+    for (let i = 1; i <= 5; i += 1) {
+      const badRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+        filename: 'totp-lockout.db',
+        stepUp: { challengeId: totpChallengeId, code: badTotpCode },
+      });
+      expect(badRes.status).toBe(403);
+      expect((badRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    }
+    const lockedTotpRow = h.broker.store.stepUp.getChallengeById(totpChallengeId);
+    expect(lockedTotpRow?.attempts).toBe(5);
+    expect(lockedTotpRow?.invalidatedAt).not.toBeNull();
+
+    const validAfterTotpLockout = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'totp-lockout.db',
+      stepUp: { challengeId: totpChallengeId, code: realTotpCode },
+    });
+    expect(validAfterTotpLockout.status).toBe(403);
+    expect((validAfterTotpLockout.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // 3. OOB self-chat challenge with mismatched opHash is immediately invalidated and cannot be reused with valid params
+    const oobChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'oob-original.db' },
+      mode: 'oob_self_chat',
+      accountId: 'acct-lockout',
+    });
+    expect(oobChRes.status).toBe(200);
+    const oobChallengeId = (oobChRes.body as { challengeId: string }).challengeId;
+    await waitUntil(() => slot1.sentTexts.some((t) => t.outboxId === `oob_stepup_${oobChallengeId}`));
+    const oobMsg = slot1.sentTexts.find((t) => t.outboxId === `oob_stepup_${oobChallengeId}`);
+    const codeMatch = /Code:\s+([A-Z0-9-]+)/.exec(oobMsg?.text ?? '');
+    expect(codeMatch?.[1]).toBeTruthy();
+    const oobCode = codeMatch?.[1] ?? '';
+
+    // Attempt with tampered filename (opHash mismatch) -> immediately invalidated!
+    const oobMismatch = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'oob-tampered.db',
+      stepUp: { challengeId: oobChallengeId, code: oobCode },
+    });
+    expect(oobMismatch.status).toBe(403);
+    expect((oobMismatch.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    expect(h.broker.store.stepUp.getChallengeById(oobChallengeId)?.invalidatedAt).not.toBeNull();
+
+    // Subsequent retry with the ORIGINAL valid filename and REAL OOB code MUST be rejected!
+    const oobRetryValid = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'oob-original.db',
+      stepUp: { challengeId: oobChallengeId, code: oobCode },
+    });
+    expect(oobRetryValid.status).toBe(403);
+    expect((oobRetryValid.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+  });
+
+  it('enforces blacklist purge without un-hiding group messages (#2/#8/#11/#26), sidecar bridge token redaction (#3), R11 batch checks (#4/#6), M4 parity (#9/#30), rotation (#10/#22), origin revocation (#13), and ingest guards (#24/#25/#28/#35)', async () => {
+    const h = await setup({
+      allowAcrFallback: true,
+      passkeyAllowedOrigins: ['http://localhost:8790', 'http://localhost:8795'],
+    });
+    await h.initPassphrase();
+
+    // #28: Connect slot, bind account, and emit transport `connected` -> WA_ALLOW_ACR_FALLBACK critical notice delivered once!
+    const slot1 = await h.connectSlot('slot-1');
+    const addAcctRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-reg',
+      role: 'personal',
+      slotId: 'slot-1',
+    });
+    expect(addAcctRes.status).toBe(201);
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'connected',
+      timestamp: new Date().toISOString(),
+      payload: {
+        pnJid: '15550008801@s.whatsapp.net',
+        lidJid: '88010000001@lid',
+      },
+    });
+    await waitUntil(() =>
+      slot1.sentTexts.some((t) => t.text.includes('WA_ALLOW_ACR_FALLBACK=1')),
+    );
+    expect(
+      slot1.sentTexts.filter((t) => t.text.includes('WA_ALLOW_ACR_FALLBACK=1')),
+    ).toHaveLength(1);
+
+    // Enable all_except_blacklist so we can also verify #24 (fromMe on auto-alias) and #25 (LID+LID quarantine)
+    const widenBody = { readMode: 'all_except_blacklist' as const };
+    const widenRes = await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct-reg', {
+      ...widenBody,
+      stepUp: await createStepUpCred(h.socketPath, 'account:update', {
+        accountId: 'acct-reg',
+        ...widenBody,
+      }),
+    });
+    expect(widenRes.status).toBe(200);
+
+    const untrustedTextFields = (text: string) => ({
+      untrusted: true as const,
+      truncated: false,
+      text: { untrusted: true as const, value: text, truncated: false },
+    });
+
+    // #25: LID + LID remoteJidAlt pair MUST stay quarantined (not auto-aliased)
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_lid_lid_quarantine',
+        remoteJid: '99111111@lid',
+        remoteJidAlt: '99222222@lid',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('lid-lid should be dropped'),
+        hasMedia: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.broker.store.aliases.getByJid('acct-reg', '99111111@lid')).toBeNull();
+
+    // #24: Inbound creates an auto-alias, then `fromMe: true` on that auto-alias MUST be dropped!
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_auto_inbound_1',
+        remoteJid: '15557770001@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('hello from stranger'),
+        hasMedia: false,
+      },
+    });
+    await waitUntil(() => h.broker.store.aliases.getByJid('acct-reg', '15557770001@s.whatsapp.net') !== null);
+    const autoAlias = h.broker.store.aliases.getByJid('acct-reg', '15557770001@s.whatsapp.net');
+    expect(autoAlias?.source).toBe('auto');
+
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_auto_fromme_dropped',
+        remoteJid: '15557770001@s.whatsapp.net',
+        fromMe: true,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('owner phone typed secret'),
+        hasMedia: false,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.broker.store.messages.getByMessageId('acct-reg', 'msg_auto_fromme_dropped')).toBeNull();
+
+    // Register group G, alias A (control), alias Q (aliased participant), and leave participant P unaliased
+    const addAlias = async (params: {
+      alias: string;
+      jid: string;
+      type: 'dm' | 'group';
+      displayName: string;
+      allowlisted?: boolean;
+    }): Promise<string> => {
+      const body = { accountId: 'acct-reg', ...params, allowlisted: params.allowlisted ?? false };
+      const res = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+        ...body,
+        stepUp: await createStepUpCred(h.socketPath, 'alias:add', body),
+      });
+      expect(res.status).toBe(201);
+      return (res.body as { alias: { id: string } }).alias.id;
+    };
+
+    const groupGId = await addAlias({
+      alias: 'group_g',
+      jid: '120363999000111@g.us',
+      type: 'group',
+      displayName: 'Group G',
+      allowlisted: true,
+    });
+    const aliasAId = await addAlias({
+      alias: 'alias_a',
+      jid: '15557771001@s.whatsapp.net',
+      type: 'dm',
+      displayName: 'Alias A',
+      allowlisted: true,
+    });
+    const aliasQId = await addAlias({
+      alias: 'alias_q',
+      jid: '15557772002@s.whatsapp.net',
+      type: 'dm',
+      displayName: 'Participant Q',
+    });
+    const unaliasedPJid = '15557773003@s.whatsapp.net';
+
+    // Issue unscoped L1 observer token & L2 operator-gated token
+    const issueToken = async (params: {
+      name: string;
+      scopes: string[];
+      permissionTier: 'L1' | 'L2' | 'L3' | 'L4';
+      replacesTokenId?: string;
+    }): Promise<{ token: string; id: string; permissionTier: string | null }> => {
+      const body = {
+        name: params.name,
+        accountIds: ['acct-reg'],
+        scopes: params.scopes,
+        expiresAt: null,
+        permissionTier: params.permissionTier,
+        ...(params.replacesTokenId !== undefined ? { replacesTokenId: params.replacesTokenId } : {}),
+      };
+      const res = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+        ...body,
+        stepUp: await createStepUpCred(h.socketPath, 'token:issue', body),
+      });
+      expect(res.status).toBe(201);
+      const b = res.body as { token: string; record: { id: string; permissionTier: string | null } };
+      return { token: b.token, id: b.record.id, permissionTier: b.record.permissionTier };
+    };
+
+    const unscopedL1 = await issueToken({
+      name: 'unscoped-l1',
+      scopes: ['read', 'media:download'],
+      permissionTier: 'L1',
+    });
+    const unscopedL2 = await issueToken({
+      name: 'unscoped-l2',
+      scopes: ['read', 'send:text', 'outbox:cancel'],
+      permissionTier: 'L2',
+    });
+    const otherL2 = await issueToken({
+      name: 'other-l2',
+      scopes: ['read', 'send:text', 'outbox:cancel'],
+      permissionTier: 'L2',
+    });
+
+    // Ingest: messages in A (control), DM from Q, group message from unaliased P, group message from Q, and quote of P
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_a_1',
+        remoteJid: '15557771001@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('control A message 1'),
+        hasMedia: false,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_a_2',
+        remoteJid: '15557771001@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('control A message 2'),
+        hasMedia: false,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_q_dm',
+        remoteJid: '15557772002@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('DM from Q'),
+        hasMedia: false,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_g_from_p',
+        remoteJid: '120363999000111@g.us',
+        participantJid: unaliasedPJid,
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('group msg from unaliased P'),
+        hasMedia: true,
+        mediaMimeType: 'image/png',
+        mediaSizeBytes: 128,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_g_from_q',
+        remoteJid: '120363999000111@g.us',
+        participantJid: '15557772002@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('group msg from aliased Q'),
+        hasMedia: false,
+      },
+    });
+    slot1.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'msg_g_reply_to_p',
+        remoteJid: '120363999000111@g.us',
+        participantJid: '15557771001@s.whatsapp.net',
+        quotedMessageId: 'msg_g_from_p',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: untrustedTextFields('reply quoting P'),
+        hasMedia: false,
+      },
+    });
+    await waitUntil(() => h.broker.store.messages.getByMessageId('acct-reg', 'msg_g_reply_to_p') !== null);
+
+    // Capture cursor after msg_a_1 so we can verify blacklist purge does NOT expire A's cursor (#11)!
+    const listAFirst = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(aliasAId)}&limit=1`,
+      unscopedL1.token,
+    );
+    expect(listAFirst.status).toBe(200);
+    const cursorAfterA1 = (listAFirst.body as { nextCursor: string }).nextCursor;
+    expect(cursorAfterA1).toBeTruthy();
+
+    // #8: Tombstone blacklist unaliased participant P by JID -> hides P's historical group message immediately
+    // across wa_messages_list, wa_media_download, and strips quotedMessageId on msg_g_reply_to_p!
+    const blkP = await ownerUnixRequest(h.socketPath, 'POST', '/owner/blacklists', {
+      accountId: 'acct-reg',
+      jids: [unaliasedPJid],
+      scope: 'read',
+      reason: 'hide unaliased P',
+    });
+    expect(blkP.status).toBe(201);
+
+    const listGroupAfterP = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(groupGId)}`,
+      unscopedL1.token,
+    );
+    expect(listGroupAfterP.status).toBe(200);
+    const gMsgsAfterP = (listGroupAfterP.body as { messages: { messageId: string; quotedMessageId?: string }[] }).messages;
+    expect(gMsgsAfterP.map((m) => m.messageId)).toEqual(['msg_g_from_q', 'msg_g_reply_to_p']);
+    // Quote pointing to blacklisted unaliased P is stripped!
+    expect(gMsgsAfterP.find((m) => m.messageId === 'msg_g_reply_to_p')?.quotedMessageId).toBeUndefined();
+
+    // Media download of P's group message is hidden with oracle-free 404 for unscoped token
+    const dlP = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      '/v1/media/download',
+      unscopedL1.token,
+      { accountId: 'acct-reg', messageId: 'msg_g_from_p' },
+    );
+    expect(dlP.status).toBe(404);
+
+    // #26: Token-scoped blacklist with purge: true MUST be rejected with ERR_VALIDATION!
+    const badTokenPurge = await ownerUnixRequest(h.socketPath, 'POST', '/owner/blacklists', {
+      accountId: 'acct-reg',
+      tokenId: unscopedL1.id,
+      aliasId: aliasQId,
+      scope: 'read',
+      purge: true,
+    });
+    expect(badTokenPurge.status).toBe(400);
+    expect((badTokenPurge.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // #5: Hard purge MUST use dedicated 'blacklist:purge' op (NOT 'blacklist:remove')
+    const purgeQParams = {
+      accountId: 'acct-reg',
+      aliasId: aliasQId,
+      scope: 'read' as const,
+      purge: true,
+    };
+    const wrongOpPurge = await ownerUnixRequest(h.socketPath, 'POST', '/owner/blacklists', {
+      ...purgeQParams,
+      stepUp: await createStepUpCred(h.socketPath, 'blacklist:remove', purgeQParams),
+    });
+    expect(wrongOpPurge.status).toBe(403);
+    expect((wrongOpPurge.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // #2 & #11: Hard purge Q with 'blacklist:purge' deletes BOTH Q's DM AND Q's group message (never un-hiding it!)
+    // AND leaves account min_retained_seq untouched so alias A's cursor does NOT expire!
+    const purgeQRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/blacklists', {
+      ...purgeQParams,
+      stepUp: await createStepUpCred(h.socketPath, 'blacklist:purge', purgeQParams),
+    });
+    expect(purgeQRes.status).toBe(201);
+    expect((purgeQRes.body as { purgedMessagesCount: number }).purgedMessagesCount).toBe(2);
+    expect(h.broker.store.messages.getByMessageId('acct-reg', 'msg_q_dm')).toBeNull();
+    expect(h.broker.store.messages.getByMessageId('acct-reg', 'msg_g_from_q')).toBeNull();
+
+    const listGroupAfterPurgeQ = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(groupGId)}`,
+      unscopedL1.token,
+    );
+    expect(
+      (listGroupAfterPurgeQ.body as { messages: { messageId: string }[] }).messages.map(
+        (m) => m.messageId,
+      ),
+    ).toEqual(['msg_g_reply_to_p']);
+
+    // Verify alias A cursor after msg_a_1 is NOT expired and still delivers msg_a_2!
+    const listANext = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(aliasAId)}&cursor=${encodeURIComponent(cursorAfterA1)}`,
+      unscopedL1.token,
+    );
+    expect(listANext.status).toBe(200);
+    expect(listANext.body).toMatchObject({ cursorExpired: false });
+    expect(
+      (listANext.body as { messages: { messageId: string }[] }).messages.map((m) => m.messageId),
+    ).toEqual(['msg_a_2']);
+
+    // #9: M4 unscoped token byte-identical parity between blacklisted alias (aliasQId) and nonexistent alias!
+    const listBlacklistedQ = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(aliasQId)}`,
+      unscopedL1.token,
+    );
+    const listNonexistent = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      '/v1/messages?accountId=acct-reg&aliasId=als_does_not_exist_999',
+      unscopedL1.token,
+    );
+    expect(listBlacklistedQ.status).toBe(200);
+    expect(listNonexistent.status).toBe(200);
+    expect(JSON.stringify(listBlacklistedQ.body)).toBe(JSON.stringify(listNonexistent.body));
+
+    const waitBlacklistedQ = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      '/v1/messages/wait',
+      unscopedL1.token,
+      { accountId: 'acct-reg', aliasId: aliasQId, timeoutSeconds: 1 },
+    );
+    const waitNonexistent = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      '/v1/messages/wait',
+      unscopedL1.token,
+      { accountId: 'acct-reg', aliasId: 'als_does_not_exist_999', timeoutSeconds: 1 },
+    );
+    expect(waitBlacklistedQ.status).toBe(200);
+    expect(waitNonexistent.status).toBe(200);
+    expect(JSON.stringify(waitBlacklistedQ.body)).toBe(JSON.stringify(waitNonexistent.body));
+
+    // #30: wa_outbox_cancel parity: cross-principal and blacklisted alias return byte-identical 404 to nonexistent outboxId
+    const polBody = {
+      accountId: 'acct-reg',
+      aliasId: null,
+      profiles: ['group-allowlist'],
+      approvalDefault: 'required',
+      quotas: {},
+    };
+    const polRes = await ownerUnixRequest(h.socketPath, 'PUT', '/owner/policies/acct-reg', {
+      profiles: polBody.profiles,
+      approvalDefault: polBody.approvalDefault,
+      stepUp: await createStepUpCred(h.socketPath, 'policy:set', polBody),
+    });
+    expect(polRes.status).toBe(200);
+    const sendRes = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      '/v1/send/text',
+      unscopedL2.token,
+      {
+        accountId: 'acct-reg',
+        aliasId: groupGId,
+        text: 'pending approval text',
+        idempotencyKey: 'idem_cancel_parity_1',
+      },
+    );
+    expect(sendRes.status).toBe(200);
+    const pendingOutboxId = (sendRes.body as { outboxId: string }).outboxId;
+
+    // Different principal cannot cancel unscopedL2's outbox item (byte-identical to nonexistent)
+    const cancelOtherPrincipal = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      `/v1/outbox/${encodeURIComponent(pendingOutboxId)}/cancel`,
+      otherL2.token,
+      { accountId: 'acct-reg' },
+    );
+    const cancelNonexistent = await agentHttpRequest(
+      h.baseUrl,
+      'POST',
+      '/v1/outbox/out_does_not_exist_999/cancel',
+      otherL2.token,
+      { accountId: 'acct-reg' },
+    );
+    expect(cancelOtherPrincipal.status).toBe(404);
+    expect(JSON.stringify(cancelOtherPrincipal.body)).toBe(JSON.stringify(cancelNonexistent.body));
+
+    // #4: Batch outbox:approve binds `{ outboxId, aliasId, action, payloadSha256 }` and renders it in summary!
+    const pendingRow = h.broker.store.outbox.getById(pendingOutboxId);
+    expect(pendingRow).not.toBeNull();
+    const expectedPayloadHash = canonicalSha256Hex(pendingRow?.payload);
+    const batchApproveChallenge = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      '/owner/stepup/challenges',
+      {
+        operation: 'stepup:batch',
+        params: {
+          operations: [{ op: 'outbox:approve', params: { outboxId: pendingOutboxId } }],
+        },
+      },
+    );
+    expect(batchApproveChallenge.status).toBe(200);
+    const batchApproveChBody = batchApproveChallenge.body as {
+      challengeId: string;
+      summary: string;
+      params: { operations: { op: string; params: Record<string, unknown> }[] };
+    };
+    expect(batchApproveChBody.params.operations[0]?.params).toEqual({
+      outboxId: pendingOutboxId,
+      aliasId: groupGId,
+      action: 'send:text',
+      payloadSha256: expectedPayloadHash,
+    });
+    expect(batchApproveChBody.summary).toContain(pendingOutboxId);
+    expect(batchApproveChBody.summary).toContain(expectedPayloadHash.slice(0, 16));
+
+    // Tampered payloadSha256 challenge fails batch outbox:approve with ERR_STEP_UP_INVALID!
+    const badBatchApproveCh = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      '/owner/stepup/challenges',
+      {
+        operation: 'stepup:batch',
+        params: {
+          operations: [
+            {
+              op: 'outbox:approve',
+              params: {
+                outboxId: pendingOutboxId,
+                aliasId: groupGId,
+                action: 'send:text',
+                payloadSha256: '0'.repeat(64),
+              },
+            },
+          ],
+        },
+      },
+    );
+    const tamperedBatchApprove = await ownerUnixRequest(h.socketPath, 'POST', '/owner/batch', {
+      operations: [{ op: 'outbox:approve', params: { outboxId: pendingOutboxId } }],
+      stepUp: {
+        challengeId: (badBatchApproveCh.body as { challengeId: string }).challengeId,
+        passphrase: TEST_PASSPHRASE,
+      },
+    });
+    expect(tamperedBatchApprove.status).toBe(403);
+    expect((tamperedBatchApprove.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // #6: TOTP/MFA-only batch `mandate:renew` on an existing `auto` mandate omitting `approvalMode` is REJECTED!
+    const autoMandateBody = {
+      accountId: 'acct-reg',
+      tokenIds: [unscopedL2.id],
+      aliasIds: [aliasAId],
+      actions: ['send:text'],
+      budgetTotal: 5,
+      approvalMode: 'auto',
+      rateLimit: { count: 2, periodSeconds: 3600 },
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
+    const autoMandateRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/mandates', {
+      ...autoMandateBody,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', autoMandateBody),
+    });
+    expect(autoMandateRes.status).toBe(201);
+    const autoMandateId = (autoMandateRes.body as { mandate: { id: string } }).mandate.id;
+
+    const mfaRenewBatch = {
+      operations: [
+        {
+          op: 'mandate:renew',
+          params: {
+            previousMandateId: autoMandateId,
+            expiresAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+          },
+        },
+      ],
+    };
+    const mfaRenewRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/batch', {
+      ...mfaRenewBatch,
+      stepUp: await createStepUpCred(h.socketPath, 'stepup:batch', mfaRenewBatch),
+    });
+    expect(mfaRenewRes.status).toBe(403);
+    expect((mfaRenewRes.body as { code: string }).code).toBe('ERR_STEP_UP_ASSURANCE_TOO_LOW');
+
+    // #10 & #22: Token rotation preserves token-scoped blacklists AND preserves narrowing L1 permissionTier!
+    const tokBlkRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/blacklists', {
+      accountId: 'acct-reg',
+      tokenId: unscopedL1.id,
+      aliasId: aliasAId,
+      scope: 'read',
+      reason: 'token-scoped hide A',
+    });
+    expect(tokBlkRes.status).toBe(201);
+
+    const rotateBody = {
+      name: 'unscoped-l1-rotated',
+      accountIds: ['acct-reg'],
+      scopes: ['read'],
+      expiresAt: null,
+      replacesTokenId: unscopedL1.id,
+    };
+    const rotatedRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...rotateBody,
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', rotateBody),
+    });
+    expect(rotatedRes.status).toBe(201);
+    const rotated = rotatedRes.body as { token: string; record: { id: string; permissionTier: string | null } };
+    expect(rotated.record.permissionTier).toBe('L1');
+
+    // Rotated token STILL has aliasAId hidden by the carried-over token-scoped blacklist!
+    const rotatedListA = await agentHttpRequest(
+      h.baseUrl,
+      'GET',
+      `/v1/messages?accountId=acct-reg&aliasId=${encodeURIComponent(aliasAId)}`,
+      rotated.token,
+    );
+    expect(rotatedListA.status).toBe(200);
+    expect((rotatedListA.body as { messages: unknown[] }).messages).toHaveLength(0);
+
+    // #3 HIGH: Sidecar OwnerHttpBridge proxying over Unix socket `owner.sock` (compose.desktop.yaml topology)
+    // MUST redact plaintext `wag_*` tokens on POST /owner/tokens and POST /owner/batch unless revealTokens === true!
+    const sidecarBridge = new OwnerHttpBridge({
+      host: '127.0.0.1',
+      port: 0,
+      pairingSecret: 'obp_sidecar_test_pairing_secret_0123456789abcdef',
+      logger: createBrokerLogger({ level: 'silent' }),
+      ownerHandler: (req, res) =>
+        new Promise<void>((resolve) => {
+          const headers: Record<string, string | string[]> = {};
+          if (req.headers['content-type'] !== undefined) {
+            headers['content-type'] = req.headers['content-type'];
+          }
+          if (req.headers['content-length'] !== undefined) {
+            headers['content-length'] = req.headers['content-length'];
+          }
+          if (req.headers.accept !== undefined) {
+            headers.accept = req.headers.accept;
+          }
+          const up = httpRequest(
+            {
+              socketPath: h.socketPath,
+              method: req.method ?? 'GET',
+              path: req.url ?? '/',
+              headers,
+            },
+            (upRes) => {
+              res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+              upRes.pipe(res);
+              upRes.on('end', resolve);
+              upRes.on('error', () => {
+                res.end();
+                resolve();
+              });
+            },
+          );
+          up.on('error', () => {
+            if (!res.headersSent) {
+              res.writeHead(502, { 'content-type': 'application/json' });
+            }
+            res.end(JSON.stringify({ code: 'ERR_TRANSPORT_DISCONNECTED' }));
+            resolve();
+          });
+          req.pipe(up);
+        }),
+    });
+    const sidecarStarted = await sidecarBridge.start();
+    try {
+      const pairRes = await fetch(`${sidecarStarted.baseUrl}/owner-bridge/pair`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer obp_sidecar_test_pairing_secret_0123456789abcdef',
+        },
+        body: '{}',
+      });
+      expect(pairRes.status).toBe(200);
+      const { sessionSecret } = (await pairRes.json()) as { sessionSecret: string };
+
+      // 3a. POST /owner/tokens without revealTokens -> REDACTED in sidecar!
+      const sidecarTokBody = {
+        name: 'sidecar-redacted-tok',
+        accountIds: ['acct-reg'],
+        scopes: ['read'],
+        expiresAt: null,
+        permissionTier: 'L1',
+      };
+      const sidecarTokRes = await fetch(`${sidecarStarted.baseUrl}/owner/tokens`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionSecret}`,
+        },
+        body: JSON.stringify({
+          ...sidecarTokBody,
+          stepUp: await createStepUpCred(h.socketPath, 'token:issue', sidecarTokBody),
+        }),
+      });
+      expect(sidecarTokRes.status).toBe(201);
+      const sidecarTokText = await sidecarTokRes.text();
+      expect(sidecarTokText).not.toContain('wag_');
+      const sidecarTokJson = JSON.parse(sidecarTokText) as {
+        token: string | null;
+        tokenRedacted?: boolean;
+      };
+      expect(sidecarTokJson.token).toBeNull();
+      expect(sidecarTokJson.tokenRedacted).toBe(true);
+
+      // 3b. POST /owner/tokens WITH revealTokens: true -> plaintext returned!
+      const sidecarRevealBody = {
+        name: 'sidecar-revealed-tok',
+        accountIds: ['acct-reg'],
+        scopes: ['read'],
+        expiresAt: null,
+        permissionTier: 'L1',
+        revealTokens: true,
+      };
+      const sidecarRevealRes = await fetch(`${sidecarStarted.baseUrl}/owner/tokens`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionSecret}`,
+        },
+        body: JSON.stringify({
+          ...sidecarRevealBody,
+          stepUp: await createStepUpCred(h.socketPath, 'token:issue', sidecarRevealBody),
+        }),
+      });
+      expect(sidecarRevealRes.status).toBe(201);
+      const sidecarRevealJson = (await sidecarRevealRes.json()) as { token: string | null };
+      expect(sidecarRevealJson.token).toMatch(/^wag_/);
+
+      // 3c. POST /owner/batch without revealTokens -> REDACTED in sidecar!
+      const sidecarBatchBody = {
+        operations: [
+          {
+            op: 'token:issue',
+            params: {
+              id: 'tok_sidecar_batch_1',
+              name: 'sidecar-batch-tok',
+              accountIds: ['acct-reg'],
+              scopes: ['read'],
+              permissionTier: 'L1',
+            },
+          },
+        ],
+      };
+      const sidecarBatchRes = await fetch(`${sidecarStarted.baseUrl}/owner/batch`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionSecret}`,
+        },
+        body: JSON.stringify({
+          ...sidecarBatchBody,
+          stepUp: await createStepUpCred(h.socketPath, 'stepup:batch', sidecarBatchBody),
+        }),
+      });
+      expect(sidecarBatchRes.status).toBe(200);
+      const sidecarBatchText = await sidecarBatchRes.text();
+      expect(sidecarBatchText).not.toContain('wag_');
+      const sidecarBatchJson = JSON.parse(sidecarBatchText) as {
+        tokensRedacted?: boolean;
+        results: { result: { token: string | null; tokenRedacted?: boolean } }[];
+      };
+      expect(sidecarBatchJson.tokensRedacted).toBe(true);
+      expect(sidecarBatchJson.results[0]?.result.token).toBeNull();
+      expect(sidecarBatchJson.results[0]?.result.tokenRedacted).toBe(true);
+    } finally {
+      await sidecarBridge.stop();
+    }
+
+    // #5 & #35: Summary sanitizer strips C1, bidi overrides/isolates, zero-width chars, and renders security-relevant fields!
+    const dirtySummary = sanitizeSummaryText(
+      'label=\u202Eevil\u2066\u200F\u200B\uFEFF\u0085safe',
+    );
+    expect(dirtySummary).toBe('label=evilsafe');
+
+    const elevSummary = buildChallengeSummary('elevation:grant', {
+      accountId: 'acct-reg',
+      tokenId: 'tok_1',
+      targetMode: 'all_except_blacklist',
+      actions: ['send:text'],
+      aliasIds: [],
+      budgetTotal: 100,
+      approvalMode: 'required',
+      expiresAt: '2026-12-10T12:00:00.000Z',
+      reason: 'urgent',
+    });
+    expect(elevSummary).toContain('targetMode=all_except_blacklist');
+    expect(elevSummary).toContain('budgetTotal=100');
+    expect(elevSummary).toContain('approvalMode=required');
+    expect(elevSummary).toContain('reason=urgent');
+
+    const enrollSummary = buildChallengeSummary('stepup:enroll', {
+      factorType: 'totp',
+      label: 'backup',
+      deactivateExisting: true,
+    });
+    expect(enrollSummary).toContain('deactivateExisting=true');
+
+    // #13: Unconfigured passkeyAllowedOrigins rejects http://localhost:8795 by default,
+    // AND removing an origin from broker config immediately revokes it for already-enrolled passkeys!
+    const hNoOrigins = await setup();
+    await hNoOrigins.initPassphrase();
+    const unconfPk = createTestEs256Passkey({
+      credentialId: 'cred_no_origin',
+      origin: 'http://localhost:8795',
+    });
+    const unconfPop = (
+      await ownerUnixRequest(hNoOrigins.socketPath, 'POST', '/owner/stepup/passkey/enroll-challenge', {
+        publicKeySpkiBase64: unconfPk.publicKeySpkiBase64,
+        coseAlgorithm: -7,
+        rpId: unconfPk.rpId,
+      })
+    ).body as { popChallengeId: string; popChallenge: string };
+    const unconfEnrollParams = computePasskeyEnrollCanonicalParams({
+      label: 'unconf',
+      deactivateExisting: false,
+      credentialId: unconfPk.credentialId,
+      rpId: unconfPk.rpId,
+      coseAlgorithm: -7,
+      publicKeySpkiSha256: unconfPk.publicKeySpkiSha256,
+    });
+    const unconfEnrollRes = await ownerUnixRequest(hNoOrigins.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'passkey',
+        label: 'unconf',
+        credentialId: unconfPk.credentialId,
+        rpId: unconfPk.rpId,
+        coseAlgorithm: -7,
+        publicKeySpkiBase64: unconfPk.publicKeySpkiBase64,
+        popAssertion: {
+          popChallengeId: unconfPop.popChallengeId,
+          ...signTestWebAuthnAssertion(unconfPk, unconfPop.popChallenge, { nextSignCount: 1 }),
+        },
+      },
+      deactivateExisting: false,
+      stepUp: await createStepUpCred(hNoOrigins.socketPath, 'stepup:enroll', unconfEnrollParams),
+    });
+    expect(unconfEnrollRes.status).toBe(400);
+    expect((unconfEnrollRes.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // Enroll passkey on h with origin http://localhost:8795, then restart broker with ONLY http://localhost:8790
+    const revokablePk = createTestEs256Passkey({
+      credentialId: 'cred_origin_revoke',
+      origin: 'http://localhost:8795',
+    });
+    await enrollTestPasskey(h.socketPath, revokablePk, {
+      label: 'origin-revokable',
+      deactivateExisting: false,
+    });
+    await h.broker.stop();
+
+    const restartedBroker = createBrokerDaemon({
+      dbPath: h.dbPath,
+      blobsDir: h.blobsDir,
+      backupsDir: h.backupsDir,
+      ownerSocketPath: h.socketPath,
+      bootstrapSecretFilePath: h.bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      passkeyAllowedOrigins: ['http://localhost:8790'],
+      slots: [],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await restartedBroker.start();
+    try {
+      const revokedOriginCh = await ownerUnixRequest(
+        h.socketPath,
+        'POST',
+        '/owner/stepup/challenges',
+        {
+          operation: 'backup:create',
+          params: { filename: 'revoked-origin.db' },
+        },
+      );
+      expect(revokedOriginCh.status).toBe(200);
+      const revokedChBody = revokedOriginCh.body as {
+        challengeId: string;
+        webAuthnChallenge: string;
+      };
+      const revokedAssertRes = await ownerUnixRequest(
+        h.socketPath,
+        'POST',
+        `/owner/stepup/challenges/${revokedChBody.challengeId}/assert`,
+        signTestWebAuthnAssertion(revokablePk, revokedChBody.webAuthnChallenge),
+      );
+      expect(revokedAssertRes.status).toBe(403);
+      expect((revokedAssertRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    } finally {
+      await restartedBroker.stop();
+    }
+  });
+
+  it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 23 STEP_UP_GATED_OPS (#17)', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    interface OpTamperCase {
+      readonly op: StepUpGatedOp;
+      readonly baseParams: Record<string, unknown>;
+      readonly mutations: readonly { readonly field: string; readonly value: unknown }[];
+    }
+
+    const cases: readonly OpTamperCase[] = [
+      {
+        op: 'mandate:create',
+        baseParams: {
+          accountId: 'acct1',
+          tokenIds: ['tok_1'],
+          aliasIds: ['als_1'],
+          actions: ['send:text'],
+          budgetTotal: 5,
+          approvalMode: 'required',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          rateLimit: { count: 2, periodSeconds: 3600 },
+          allowMultiAliasPersonal: false,
+          allowUnthrottledPersonal: false,
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'tokenIds', value: ['tok_1', 'tok_2'] },
+          { field: 'aliasIds', value: ['als_1', 'als_2'] },
+          { field: 'actions', value: ['send:text', 'send:media'] },
+          { field: 'budgetTotal', value: 50 },
+          { field: 'approvalMode', value: 'auto' },
+          { field: 'expiresAt', value: '2027-02-01T00:00:00.000Z' },
+          { field: 'rateLimit', value: { count: 99, periodSeconds: 3600 } },
+          { field: 'allowMultiAliasPersonal', value: true },
+          { field: 'allowUnthrottledPersonal', value: true },
+        ],
+      },
+      {
+        op: 'mandate:renew',
+        baseParams: {
+          previousMandateId: 'mnd_1',
+          tokenIds: ['tok_1'],
+          aliasIds: ['als_1'],
+          actions: ['send:text'],
+          budgetTotal: 5,
+          approvalMode: 'required',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          clearRateLimit: false,
+          revokePrevious: true,
+        },
+        mutations: [
+          { field: 'previousMandateId', value: 'mnd_2' },
+          { field: 'tokenIds', value: ['tok_2'] },
+          { field: 'aliasIds', value: ['als_2'] },
+          { field: 'actions', value: ['send:media'] },
+          { field: 'budgetTotal', value: 10 },
+          { field: 'approvalMode', value: 'auto' },
+          { field: 'expiresAt', value: '2027-03-01T00:00:00.000Z' },
+          { field: 'clearRateLimit', value: true },
+          { field: 'revokePrevious', value: false },
+        ],
+      },
+      {
+        op: 'policy:set',
+        baseParams: {
+          accountId: 'acct1',
+          aliasId: null,
+          profiles: ['read-only'],
+          approvalDefault: 'required',
+          quotas: { maxMessagesPerMinute: 10 },
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'aliasId', value: 'als_1' },
+          { field: 'profiles', value: ['mandate-scoped'] },
+          { field: 'approvalDefault', value: 'auto' },
+          { field: 'quotas', value: { maxMessagesPerMinute: 100 } },
+        ],
+      },
+      {
+        op: 'token:issue',
+        baseParams: {
+          name: 'agent-1',
+          accountIds: ['acct1'],
+          scopes: ['read'],
+          permissionTier: 'L1',
+          revealTokens: false,
+          readAliasIds: ['als_1'],
+          identityAliasIds: ['als_1'],
+          replacesTokenId: 'tok_old',
+          expiresAt: null,
+        },
+        mutations: [
+          { field: 'name', value: 'agent-2' },
+          { field: 'accountIds', value: ['acct1', 'acct2'] },
+          { field: 'scopes', value: ['read', 'send:text'] },
+          { field: 'permissionTier', value: 'L4' },
+          { field: 'revealTokens', value: true },
+          { field: 'readAliasIds', value: null },
+          { field: 'identityAliasIds', value: null },
+          { field: 'replacesTokenId', value: 'tok_other' },
+          { field: 'expiresAt', value: '2027-01-01T00:00:00.000Z' },
+        ],
+      },
+      {
+        op: 'outbox:approve',
+        baseParams: {
+          outboxId: 'out_1',
+          aliasId: 'als_1',
+          action: 'send:text',
+          payloadSha256: 'a'.repeat(64),
+        },
+        mutations: [
+          { field: 'outboxId', value: 'out_2' },
+          { field: 'aliasId', value: 'als_2' },
+          { field: 'action', value: 'send:media' },
+          { field: 'payloadSha256', value: 'b'.repeat(64) },
+        ],
+      },
+      {
+        op: 'account:link',
+        baseParams: { accountId: 'acct1', mode: 'qr', phoneNumberE164: null },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'mode', value: 'pairing_code' },
+          { field: 'phoneNumberE164', value: '+15551234567' },
+        ],
+      },
+      {
+        op: 'alias:add',
+        baseParams: {
+          accountId: 'acct1',
+          alias: 'alice',
+          jid: '15551110001@s.whatsapp.net',
+          altJids: ['1110001@lid'],
+          type: 'dm',
+          displayName: 'Alice',
+          allowlisted: false,
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'alias', value: 'bob' },
+          { field: 'jid', value: '15551110002@s.whatsapp.net' },
+          { field: 'altJids', value: ['2220002@lid'] },
+          { field: 'type', value: 'group' },
+          { field: 'displayName', value: 'Bob' },
+          { field: 'allowlisted', value: true },
+        ],
+      },
+      {
+        op: 'alias:update',
+        baseParams: {
+          aliasId: 'als_1',
+          alias: 'alice',
+          jid: '15551110001@s.whatsapp.net',
+          altJids: ['1110001@lid'],
+          type: 'dm',
+          displayName: 'Alice',
+          allowlisted: false,
+        },
+        mutations: [
+          { field: 'aliasId', value: 'als_2' },
+          { field: 'alias', value: 'mallory' },
+          { field: 'jid', value: '15551110099@s.whatsapp.net' },
+          { field: 'altJids', value: ['9990001@lid'] },
+          { field: 'type', value: 'group' },
+          { field: 'displayName', value: 'Mallory' },
+          { field: 'allowlisted', value: true },
+        ],
+      },
+      {
+        op: 'alias:remove',
+        baseParams: { aliasId: 'als_1' },
+        mutations: [{ field: 'aliasId', value: 'als_2' }],
+      },
+      {
+        op: 'account:unlink',
+        baseParams: { accountId: 'acct1' },
+        mutations: [{ field: 'accountId', value: 'acct2' }],
+      },
+      {
+        op: 'media:stage',
+        baseParams: {
+          accountId: 'acct1',
+          tokenId: 'tok_1',
+          mimeType: 'image/png',
+          fileName: 'a.png',
+          sha256: 'c'.repeat(64),
+          sizeBytes: 123,
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'tokenId', value: 'tok_2' },
+          { field: 'mimeType', value: 'application/pdf' },
+          { field: 'fileName', value: 'b.pdf' },
+          { field: 'sha256', value: 'd'.repeat(64) },
+          { field: 'sizeBytes', value: 456 },
+        ],
+      },
+      {
+        op: 'backup:create',
+        baseParams: { filename: 'backup-1.db' },
+        mutations: [{ field: 'filename', value: 'backup-2.db' }],
+      },
+      {
+        op: 'outbox:resolve',
+        baseParams: { outboxId: 'out_1', status: 'delivered' },
+        mutations: [
+          { field: 'outboxId', value: 'out_2' },
+          { field: 'status', value: 'failed' },
+        ],
+      },
+      {
+        op: 'stepup:enroll',
+        baseParams: {
+          factorType: 'passkey',
+          label: 'pk-1',
+          deactivateExisting: false,
+          credentialId: 'cred_1',
+          rpId: 'localhost',
+          coseAlgorithm: -7,
+          publicKeySpkiSha256: 'e'.repeat(64),
+          allowedOrigins: ['http://localhost:8790'],
+          transports: ['usb'],
+        },
+        mutations: [
+          { field: 'label', value: 'pk-2' },
+          { field: 'deactivateExisting', value: true },
+          { field: 'credentialId', value: 'cred_2' },
+          { field: 'rpId', value: 'example.com' },
+          { field: 'coseAlgorithm', value: -8 },
+          { field: 'publicKeySpkiSha256', value: 'f'.repeat(64) },
+          { field: 'allowedOrigins', value: ['http://localhost:8795'] },
+          { field: 'transports', value: ['internal'] },
+        ],
+      },
+      {
+        op: 'group:create',
+        baseParams: {
+          accountId: 'acct1',
+          subject: 'Team',
+          alias: 'team',
+          participants: ['15551110001@s.whatsapp.net'],
+          allowlisted: false,
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'subject', value: 'Other' },
+          { field: 'alias', value: 'other' },
+          { field: 'participants', value: ['15551110002@s.whatsapp.net'] },
+          { field: 'allowlisted', value: true },
+        ],
+      },
+      {
+        op: 'account:update',
+        baseParams: {
+          accountId: 'acct1',
+          role: 'bot',
+          readMode: 'whitelist',
+          allowUnresolvedLidAutoAlias: false,
+          purgeAutoAliases: false,
+          displayName: 'Work',
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'role', value: 'personal' },
+          { field: 'readMode', value: 'all_except_blacklist' },
+          { field: 'allowUnresolvedLidAutoAlias', value: true },
+          { field: 'purgeAutoAliases', value: true },
+          { field: 'displayName', value: 'Personal' },
+        ],
+      },
+      {
+        op: 'blacklist:remove',
+        baseParams: { blacklistId: 'blk_1' },
+        mutations: [{ field: 'blacklistId', value: 'blk_2' }],
+      },
+      {
+        op: 'blacklist:purge',
+        baseParams: {
+          accountId: 'acct1',
+          aliasId: 'als_1',
+          jids: ['15551110001@s.whatsapp.net'],
+          scope: 'read',
+          purge: true,
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'aliasId', value: 'als_2' },
+          { field: 'jids', value: ['15551110002@s.whatsapp.net'] },
+          { field: 'scope', value: 'both' },
+        ],
+      },
+      {
+        op: 'elevation:grant',
+        baseParams: {
+          accountId: 'acct1',
+          tokenId: 'tok_1',
+          actions: ['send:text'],
+          targetMode: 'whitelist',
+          aliasIds: ['als_1'],
+          budgetTotal: 5,
+          approvalMode: 'required',
+          rateLimit: { count: 2, periodSeconds: 3600 },
+          expiresAt: '2026-12-10T12:00:00.000Z',
+          reason: 'ops',
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'tokenId', value: 'tok_2' },
+          { field: 'actions', value: ['send:text', 'send:media'] },
+          { field: 'targetMode', value: 'all_except_blacklist' },
+          { field: 'aliasIds', value: ['als_1', 'als_2'] },
+          { field: 'budgetTotal', value: 50 },
+          { field: 'approvalMode', value: 'auto' },
+          { field: 'rateLimit', value: null },
+          { field: 'expiresAt', value: '2026-12-10T13:00:00.000Z' },
+          { field: 'reason', value: 'tampered' },
+        ],
+      },
+      {
+        op: 'stepup:batch',
+        baseParams: {
+          batchId: 'batch_1',
+          revealTokens: false,
+          operations: [
+            {
+              op: 'outbox:approve',
+              params: {
+                outboxId: 'out_1',
+                aliasId: 'als_1',
+                action: 'send:text',
+                payloadSha256: 'a'.repeat(64),
+              },
+            },
+          ],
+        },
+        mutations: [
+          { field: 'batchId', value: 'batch_2' },
+          { field: 'revealTokens', value: true },
+          {
+            field: 'operations',
+            value: [
+              {
+                op: 'outbox:approve',
+                params: {
+                  outboxId: 'out_1',
+                  aliasId: 'als_1',
+                  action: 'send:text',
+                  payloadSha256: 'b'.repeat(64),
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        op: 'stepup:revoke',
+        baseParams: { factorId: 'fac_1' },
+        mutations: [{ field: 'factorId', value: 'fac_2' }],
+      },
+      {
+        op: 'token:update_tier',
+        baseParams: { tokenId: 'tok_1', permissionTier: 'L3' },
+        mutations: [
+          { field: 'tokenId', value: 'tok_2' },
+          { field: 'permissionTier', value: 'L4' },
+        ],
+      },
+      {
+        op: 'account:identity',
+        baseParams: {
+          accountId: 'acct1',
+          pnJid: '15550001111@s.whatsapp.net',
+          lidJid: '1110001@lid',
+          status: 'connected',
+        },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'pnJid', value: '15550002222@s.whatsapp.net' },
+          { field: 'lidJid', value: '2220002@lid' },
+          { field: 'status', value: 'disconnected' },
+        ],
+      },
+    ];
+
+    // Assert complete coverage of ALL 23 STEP_UP_GATED_OPS!
+    expect(cases.map((c) => c.op).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
+    expect(STEP_UP_GATED_OPS).toHaveLength(23);
+
+    for (const tc of cases) {
+      const baseHash = computeStepUpOpHash(tc.op, tc.baseParams);
+      for (const mut of tc.mutations) {
+        const tamperedParams = { ...tc.baseParams, [mut.field]: mut.value };
+        const tamperedHash = computeStepUpOpHash(tc.op, tamperedParams);
+        expect(tamperedHash).not.toBe(baseHash);
+
+        const ch = await h.broker.stepUp.createChallenge({
+          operation: tc.op,
+          params: tc.baseParams,
+        });
+        expect(() =>
+          h.broker.stepUp.verifyOperationStepUp({
+            operation: tc.op,
+            params: tamperedParams,
+            stepUp: { challengeId: ch.challengeId, passphrase: TEST_PASSPHRASE },
+          }),
+        ).toThrow(/different operation or parameters|ERR_STEP_UP_INVALID/i);
+      }
+    }
   });
 });

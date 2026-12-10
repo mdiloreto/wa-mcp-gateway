@@ -15,10 +15,7 @@ import {
 } from './owner-http-bridge.js';
 import { DEFAULT_OWNER_SOCKET_PATH } from './owner-socket-server.js';
 import type { SlotListenerConfig } from './slot-rpc-server.js';
-import {
-  DEFAULT_PASSKEY_ALLOWED_ORIGINS,
-  DEFAULT_PASSKEY_ALLOWED_RP_IDS,
-} from './stepup-service.js';
+import { DEFAULT_PASSKEY_ALLOWED_RP_IDS } from './stepup-service.js';
 
 const SlotEnvEntrySchema = z.strictObject({
   slotId: z.string().min(1),
@@ -251,8 +248,8 @@ export function buildBrokerOptionsFromEnv(
     false,
     'WA_PASSKEY_REQUIRE_DEVICE_BOUND',
   );
+  // #13: Never merge implicit localhost origins into passkeyAllowedOrigins; require explicit config.
   const configuredPasskeyOrigins = mergeStringLists(
-    DEFAULT_PASSKEY_ALLOWED_ORIGINS,
     parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS),
     parseCommaListEnv(env.WA_OWNER_BRIDGE_ALLOWED_ORIGINS),
   );

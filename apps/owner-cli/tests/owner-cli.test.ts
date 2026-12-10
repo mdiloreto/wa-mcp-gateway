@@ -2836,7 +2836,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
             jid: '15559990001@s.whatsapp.net',
             type: 'dm',
             displayName: 'Carol',
-            allowlisted: true,
+            allowlisted: false,
           },
         },
         {
@@ -2922,6 +2922,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       bootstrapSecretFilePath: bootstrapSecretFile,
       agentHttpHost: '127.0.0.1',
       agentHttpPort: 0,
+      passkeyAllowedOrigins: ['http://localhost:8795'],
       slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
       mountGuard: { allowUnsafeMount: true },
       dispatchPollIntervalMs: 0,
@@ -2978,6 +2979,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
         rpId: passkey.rpId,
         coseAlgorithm: passkey.coseAlgorithm,
         publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+        transports: ['usb'],
       },
     });
     const enrolled = await client.enrollStepUpFactor({
@@ -3128,5 +3130,359 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(waitResult.exitCode).toBe(0);
     const waitJson = JSON.parse(waitStdout.join('')) as { account: { readMode: string } };
     expect(waitJson.account.readMode).toBe('all_except_blacklist');
+  });
+
+  it('enforces CLI safety contracts: explicit stepup enroll flags (#14/#33), blacklist:purge (#5/#26), manual two-phase elevation grant --ttl (#15), and --wait-passkey client deadline (#34)', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-opus-reg-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const slotSecret = 'cli-opus-reg-slot-secret-0123456789ab';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      passkeyAllowedOrigins: ['http://localhost:8795'],
+      slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep = broker.slotRpc.getSlotEndpoint('slot-1');
+    if (ep === null) {
+      throw new Error('slot-1 missing');
+    }
+    const slot = await connectFakeSlot(ep.host, ep.port, 'slot-1', slotSecret);
+
+    cleanups.push(async () => {
+      await slot.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    const client = new OwnerSocketClient({ socketPath });
+
+    // Bootstrap with passphrase
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'bootstrap-pp',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    // #14: `stepup enroll` MUST fail with ERR_VALIDATION when neither --keep-existing nor --deactivate-existing is given!
+    const enrollMissingFlag = await execCli(socketPath, [
+      'stepup',
+      'enroll',
+      '--type',
+      'totp',
+      '--label',
+      'missing-choice',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(enrollMissingFlag.result.exitCode).toBe(1);
+    expect((enrollMissingFlag.json as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    // #33: `stepup enroll` with padded label trims before hashing and succeeds cleanly!
+    const enrollPaddedLabel = await execCli(socketPath, [
+      'stepup',
+      'enroll',
+      '--type',
+      'totp',
+      '--label',
+      '  padded-totp-label  ',
+      '--keep-existing',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(enrollPaddedLabel.result.exitCode).toBe(0);
+    expect((enrollPaddedLabel.json as { factor: { label: string } }).factor.label).toBe(
+      'padded-totp-label',
+    );
+
+    // Add account, alias, and L4 token for blacklist:purge + elevation grant tests
+    const acctRes = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550006666@s.whatsapp.net',
+      '--lid-jid',
+      '666600001@lid',
+      '--json',
+    ]);
+    expect(acctRes.result.exitCode).toBe(0);
+
+    const aliasRes = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      'target1',
+      '--jid',
+      '15556661111@s.whatsapp.net',
+      '--type',
+      'dm',
+      '--name',
+      'Target One',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(aliasRes.result.exitCode).toBe(0);
+    const aliasId = (aliasRes.json as { alias: { id: string } }).alias.id;
+
+    const tokRes = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'elev-l4',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--tier',
+      'L4',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tokRes.result.exitCode).toBe(0);
+    const l4TokenId = (tokRes.json as { record: { id: string } }).record.id;
+
+    const polRes = await execCli(socketPath, [
+      'policy',
+      'set',
+      '--account',
+      'work',
+      '--profiles',
+      'mandate-scoped',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(polRes.result.exitCode).toBe(0);
+
+    // #26: `blacklist add --purge --token <id>` rejected with ERR_VALIDATION!
+    const badPurgeTok = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      aliasId,
+      '--token',
+      l4TokenId,
+      '--scope',
+      'read',
+      '--purge',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(badPurgeTok.result.exitCode).toBe(1);
+    expect((badPurgeTok.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // #5: `blacklist add --purge` uses dedicated 'blacklist:purge' op and succeeds!
+    const okPurge = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--jid',
+      '15556669999@s.whatsapp.net',
+      '--scope',
+      'read',
+      '--purge',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(okPurge.result.exitCode).toBe(0);
+
+    // Enroll passkey to test #14 passkey-deactivation guard, #15 two-phase elevation grant --ttl 5m, and #34 wait deadline
+    const passkey = createEs256PasskeyFixture('localhost', 'http://localhost:8795');
+    const popCh = await client.createPasskeyPopChallenge({
+      publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+      coseAlgorithm: passkey.coseAlgorithm,
+      rpId: passkey.rpId,
+    });
+    const popSig = passkey.signAssertion(popCh.popChallenge, 1);
+    const enrollCh = await client.createStepUpChallenge({
+      operation: 'stepup:enroll',
+      params: {
+        factorType: 'passkey',
+        label: 'yubikey-reg',
+        deactivateExisting: false,
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+        transports: ['usb'],
+      },
+    });
+    await client.enrollStepUpFactor({
+      factor: {
+        factorType: 'passkey',
+        label: 'yubikey-reg',
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+        transports: ['usb'],
+        popAssertion: {
+          popChallengeId: popCh.popChallengeId,
+          ...popSig,
+        },
+      },
+      deactivateExisting: false,
+      stepUp: { challengeId: enrollCh.challengeId, passphrase: PASSPHRASE },
+    });
+
+    // #14: With active passkey, `--deactivate-existing` without `--confirm-deactivate-passkey` MUST fail!
+    const deactivatePkRefused = await execCli(socketPath, [
+      'stepup',
+      'enroll',
+      '--type',
+      'totp',
+      '--label',
+      'would-downgrade',
+      '--deactivate-existing',
+      '--stepup-passkey',
+      '--json',
+    ]);
+    expect(deactivatePkRefused.result.exitCode).toBe(1);
+    expect((deactivatePkRefused.json as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    // #15: Manual two-phase `elevation grant --ttl 5m --stepup-passkey` prints `--expires-at` and
+    // re-running phase 2 with `--ttl 5m --stepup-challenge-id <id>` reuses bound expiresAt and SUCCEEDS!
+    const elevPhase1HumanOut: string[] = [];
+    const elevPhase1Res = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'elevation',
+        'grant',
+        '--account',
+        'work',
+        '--token',
+        l4TokenId,
+        '--actions',
+        'send:text',
+        '--ttl',
+        '5m',
+        '--budget',
+        '3',
+        '--reason',
+        'manual two-phase ttl test',
+        '--aliases',
+        aliasId,
+        '--stepup-passkey',
+      ],
+      {
+        stdout: (t) => elevPhase1HumanOut.push(t),
+        stderr: () => undefined,
+        env: {},
+      },
+    );
+    expect(elevPhase1Res.exitCode).toBe(0);
+    const phase1Text = elevPhase1HumanOut.join('');
+    expect(phase1Text).toContain('Summary:');
+    expect(phase1Text).toContain('Params:');
+    expect(phase1Text).toContain('--expires-at ');
+    const phase1Data = elevPhase1Res.data as {
+      challengeId: string;
+      boundExpiresAt: string;
+      challenge: { webAuthnChallenge: string };
+    };
+    expect(phase1Data.boundExpiresAt).toBeTruthy();
+
+    // Pause briefly (> 20ms) so a naive recomputation of Date.now() + 5m would differ AND drop below 300s!
+    await new Promise((r) => setTimeout(r, 30));
+
+    await client.assertStepUpChallenge(
+      phase1Data.challengeId,
+      passkey.signAssertion(phase1Data.challenge.webAuthnChallenge, 2),
+    );
+
+    // Phase 2: Re-run with `--ttl 5m --stepup-challenge-id <id>` (CLI fetches bound expiresAt automatically!)
+    const elevPhase2 = await execCli(socketPath, [
+      'elevation',
+      'grant',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--actions',
+      'send:text',
+      '--ttl',
+      '5m',
+      '--budget',
+      '3',
+      '--reason',
+      'manual two-phase ttl test',
+      '--aliases',
+      aliasId,
+      '--stepup-challenge-id',
+      phase1Data.challengeId,
+      '--json',
+    ]);
+    expect(elevPhase2.result.exitCode).toBe(0);
+    expect((elevPhase2.json as { elevation: { expiresAt: string } }).elevation.expiresAt).toBe(
+      phase1Data.boundExpiresAt,
+    );
+
+    // #34: `--wait-passkey` enforces hard client-side polling deadline (does not loop forever!)
+    const timeoutStdout: string[] = [];
+    const timeoutRes = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'backup',
+        '--out',
+        'never-approved.db',
+        '--wait-passkey',
+        '--json',
+      ],
+      {
+        stdout: (t) => timeoutStdout.push(t),
+        stderr: () => undefined,
+        env: {},
+        passkeyPollIntervalMs: 15,
+        passkeyMaxWaitMs: 80,
+      },
+    );
+    expect(timeoutRes.exitCode).toBe(1);
+    const timeoutJson = JSON.parse(timeoutStdout.join('')) as { error: { code: string } };
+    expect(timeoutJson.error.code).toBe('ERR_STEP_UP_INVALID');
   });
 });
