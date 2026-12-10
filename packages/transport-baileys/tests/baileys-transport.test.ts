@@ -2053,6 +2053,57 @@ describe('BaileysAccountTransport', () => {
     expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
   });
 
+  it('skips an ON_DEMAND message whose mapping throws and still emits later valid messages and settles', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      now: () => Date.parse('2026-12-08T12:00:00.000Z'),
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 2_000,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const requestedJid = '15550101001@s.whatsapp.net';
+    const fetchPromise = transport.fetchHistory({
+      remoteJid: requestedJid,
+      count: 10,
+      anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+    });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          // A timestamp outside the JS Date range makes the inbound mapper throw.
+          key: { id: 'HIST-BAD', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'malformed' },
+          messageTimestamp: 1e16,
+        },
+        {
+          key: { id: 'HIST-GOOD', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'valid' },
+          messageTimestamp: 1_690_000_000,
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['HIST-GOOD']);
+  });
+
   it('resolves a history fetch with received 0 when no ON_DEMAND batch arrives before the overall timeout', async () => {
     const authDir = await makeTempDir();
     const fakeSocket = createFakeSocket();

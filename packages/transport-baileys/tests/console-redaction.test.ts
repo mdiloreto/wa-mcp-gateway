@@ -1,6 +1,8 @@
+import { Writable } from 'node:stream';
 import { format } from 'node:util';
+import pino from 'pino';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { installConsoleRedaction } from '../src/redacted-logger.js';
+import { REDACTED_LOG_PATHS, installConsoleRedaction } from '../src/redacted-logger.js';
 
 type Spy = MockInstance<(...args: unknown[]) => void>;
 const METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
@@ -104,5 +106,30 @@ describe('installConsoleRedaction', () => {
     expect(snapshot()[0]).not.toBe(originals[0]);
     uninstall();
     expect(snapshot()).toEqual(originals);
+  });
+});
+
+describe('REDACTED_LOG_PATHS', () => {
+  it('redacts a history notification logged through a child logger', () => {
+    const lines: string[] = [];
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const logger = pino({ redact: { paths: [...REDACTED_LOG_PATHS], censor: '[REDACTED]' } }, sink);
+
+    logger
+      .child({ class: 'baileys' })
+      .info(
+        { histNotification: { mediaKey: 'SENTINEL-MEDIA-KEY', directPath: 'SENTINEL-DIRECT-PATH' } },
+        'got history notification',
+      );
+
+    const output = lines.join('');
+    expect(output).toContain('[REDACTED]');
+    expect(output).not.toContain('SENTINEL-MEDIA-KEY');
+    expect(output).not.toContain('SENTINEL-DIRECT-PATH');
   });
 });

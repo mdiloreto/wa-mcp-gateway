@@ -269,4 +269,37 @@ describe('Per-slot Transport RPC HMAC-SHA256 server & blobStream transfers', () 
     expect(restored.mock.calls.length).toBeGreaterThanOrEqual(1);
     expect(h.broker.slotRpc.isSlotOnline('slot-1')).toBe(true);
   });
+  it('does not swallow a throwing handler for non-inbound events such as disconnect', async () => {
+    const h = await setup();
+    await h.connectSlot('slot-1');
+    vi.spyOn(h.broker.core, 'handleTransportEvent').mockImplementation(() => {
+      throw new Error('boom-disconnect');
+    });
+    // The slot server invokes this callback synchronously from its socket data listener,
+    // so a rethrow there is an uncaught exception, never a logged-and-ignored error.
+    const onEvent = (
+      h.broker.slotRpc as unknown as {
+        onEvent: (slotId: string, event: unknown) => void;
+      }
+    ).onEvent;
+    expect(() => {
+      onEvent('slot-1', {
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'disconnect',
+        timestamp: new Date().toISOString(),
+        payload: {
+          disconnect: {
+            code: 401,
+            rawCode: 401,
+            reason: 'logged_out',
+            action: 'halt_quarantine_unlink',
+            ownerAlert: true,
+          },
+          quarantined: true,
+        },
+      });
+    }).toThrow('boom-disconnect');
+    expect(h.logLines.some((l) => l.includes('Failed to handle transport event'))).toBe(false);
+  });
 });

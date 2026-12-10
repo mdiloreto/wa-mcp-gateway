@@ -13,6 +13,8 @@ export const REDACTED_LOG_PATHS: readonly string[] = [
   '*.hmacHex',
   'text',
   '*.text',
+  'histNotification',
+  '*.histNotification',
   'caption',
   '*.caption',
   'authorization',

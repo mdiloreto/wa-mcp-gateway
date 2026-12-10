@@ -2008,23 +2008,30 @@ export class BaileysAccountTransport implements AccountTransport {
 
       let matchedBatch = false;
       for (const msg of payload.messages) {
-        if (!messageBelongsToJids(msg, pending.acceptedJids)) {
-          continue;
-        }
-        const pnJid = resolvePnJidForAcceptedMessage(msg, pending.acceptedJids, payload.chats);
-        const mappedMessage =
-          pnJid !== undefined
-            ? ({
-                ...msg,
-                key: {
-                  ...msg.key,
-                  remoteJidAlt: pnJid,
-                },
-              } as WAMessage)
-            : msg;
-        if (this.emitMappedInboundMessage(mappedMessage) !== null) {
-          pending.received += 1;
-          matchedBatch = true;
+        try {
+          if (!messageBelongsToJids(msg, pending.acceptedJids)) {
+            continue;
+          }
+          const pnJid = resolvePnJidForAcceptedMessage(msg, pending.acceptedJids, payload.chats);
+          const mappedMessage =
+            pnJid !== undefined
+              ? ({
+                  ...msg,
+                  key: {
+                    ...msg.key,
+                    remoteJidAlt: pnJid,
+                  },
+                } as WAMessage)
+              : msg;
+          if (this.emitMappedInboundMessage(mappedMessage) !== null) {
+            pending.received += 1;
+            matchedBatch = true;
+          }
+        } catch (error: unknown) {
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : 'unknown' },
+            'Failed to emit on-demand history message',
+          );
         }
       }
 

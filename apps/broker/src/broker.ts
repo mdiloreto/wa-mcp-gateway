@@ -118,6 +118,12 @@ export class BrokerDaemon {
         ? { commandTimeoutMs: options.commandTimeoutMs }
         : {}),
       onEvent: (slotId, event) => {
+        if (event.event !== 'inboundMessage') {
+          // Account-state events (disconnect quarantine/unlink, connected, ...) must fail closed:
+          // an error here is never swallowed.
+          coreRef?.handleTransportEvent(slotId, event);
+          return;
+        }
         try {
           coreRef?.handleTransportEvent(slotId, event);
         } catch (error: unknown) {
