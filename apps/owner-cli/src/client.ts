@@ -2,6 +2,28 @@ import { request as httpRequest, type RequestOptions } from 'node:http';
 import {
   ErrorEnvelopeSchema,
   GatewayError,
+  type Account,
+  type AccountReadMode,
+  type AccountRole,
+  type AccountStatus,
+  type BatchStepUpOperation,
+  type BlacklistScope,
+  type ChatBlacklistEntry,
+  type ElevationAction,
+  type ElevationGrant,
+  type ElevationRateLimit,
+  type ElevationTargetMode,
+  type MandateApprovalMode,
+  type OutboxStatus,
+  type OutboxStatusView,
+  type OwnerStepUpCredential,
+  type PermissionTier,
+  type StepUpAcr,
+  type StepUpFactorType,
+  type TokenScope,
+  type WebAuthnAssertion,
+  type WebAuthnCoseAlgorithm,
+  type WebAuthnPopAssertion,
 } from '@wa-mcp-gateway/core-contracts';
 
 export const DEFAULT_OWNER_SOCKET_PATH = '/run/wa-gateway/owner.sock';
@@ -17,6 +39,120 @@ export interface BridgePairResponse {
   readonly sessionSecret: string;
   readonly expiresAt: string;
   readonly ttlSeconds: number;
+}
+
+export interface OwnerStepUpChallengeResponse {
+  readonly challengeId: string;
+  readonly factorId: string;
+  readonly factorType: StepUpFactorType;
+  readonly mode: 'factor' | 'oob_self_chat';
+  readonly operation: string;
+  readonly opHash: string;
+  readonly expiresAt: string;
+  readonly maxAttempts?: number;
+  readonly deliveredViaSelfChat?: boolean;
+  readonly webAuthnChallenge?: string;
+  readonly rpId?: string;
+  readonly credentialId?: string;
+  readonly params?: unknown;
+  readonly summary?: string;
+  readonly verifiedAt?: string | null;
+  readonly verifiedAcr?: StepUpAcr | null;
+}
+
+export interface OwnerStepUpChallengeDetails {
+  readonly challengeId: string;
+  readonly factorId: string;
+  readonly factorType: StepUpFactorType;
+  readonly operation: string;
+  readonly opHash: string;
+  readonly params: unknown;
+  readonly summary: string;
+  readonly expiresAt: string;
+  readonly verifiedAt: string | null;
+  readonly verifiedAcr: StepUpAcr | null;
+  readonly consumedAt: string | null;
+  readonly invalidatedAt: string | null;
+  readonly webAuthnChallenge?: string;
+  readonly rpId?: string;
+  readonly credentialId?: string;
+}
+
+export interface OwnerStepUpAssertResponse {
+  readonly challengeId: string;
+  readonly operation: string;
+  readonly opHash: string;
+  readonly verifiedAt: string;
+  readonly verifiedAcr: StepUpAcr;
+  readonly verifiedExpiresAt: string;
+}
+
+export interface OwnerPasskeyPopChallengeResponse {
+  readonly popChallengeId: string;
+  readonly popChallenge: string;
+  readonly rpId: string;
+  readonly expiresAt: string;
+}
+
+export interface OwnerStepUpFactorView {
+  readonly id: string;
+  readonly factorType: StepUpFactorType;
+  readonly label: string;
+  readonly active: boolean;
+  readonly createdAt: string;
+  readonly revokedAt: string | null;
+  readonly credentialId?: string;
+  readonly rpId?: string;
+  readonly coseAlgorithm?: WebAuthnCoseAlgorithm;
+  readonly publicKeySpkiSha256?: string;
+  readonly signCount?: number;
+  readonly backupEligible?: boolean;
+  readonly backupState?: boolean;
+  readonly transports?: readonly string[];
+}
+
+export type OwnerFactorEnrollPayload =
+  | {
+      readonly factorType: 'totp';
+      readonly label: string;
+      readonly secretBase32?: string;
+      readonly issuer?: string;
+      readonly accountName?: string;
+    }
+  | {
+      readonly factorType: 'passphrase';
+      readonly label: string;
+      readonly passphrase: string;
+    }
+  | {
+      readonly factorType: 'passkey';
+      readonly label: string;
+      readonly credentialId: string;
+      readonly rpId: string;
+      readonly coseAlgorithm: WebAuthnCoseAlgorithm;
+      readonly publicKeySpkiBase64: string;
+      readonly transports?: readonly string[];
+      readonly popAssertion: WebAuthnPopAssertion;
+      readonly allowedOrigins?: readonly string[];
+    };
+
+export interface OwnerOutboxPayloadPreview {
+  readonly text?: string;
+  readonly caption?: string;
+  readonly fileName?: string;
+  readonly selectedText?: string;
+  readonly selectedOptionId?: string;
+}
+
+export interface OwnerOutboxItemView extends OutboxStatusView {
+  readonly payloadPreview?: OwnerOutboxPayloadPreview;
+}
+
+export interface OwnerBatchStatusRecord {
+  readonly batchId: string;
+  readonly status: string;
+  readonly summary: unknown;
+  readonly createdAt: string;
 }
 
 export function validateLoopbackBridgeUrl(rawUrl: string): ValidatedLoopbackBridgeEndpoint {
@@ -426,5 +562,284 @@ export class OwnerSocketClient {
       req.write(encoded);
       req.end();
     });
+  }
+
+  // --------------------------------------------------------------------------
+  // Typed Owner Plane V1.3 Helper Methods
+  // --------------------------------------------------------------------------
+
+  public createStepUpChallenge(input: {
+    readonly operation: string;
+    readonly params: unknown;
+    readonly mode?: 'factor' | 'oob_self_chat';
+    readonly factorId?: string;
+    readonly accountId?: string;
+  }): Promise<OwnerStepUpChallengeResponse> {
+    return this.post<OwnerStepUpChallengeResponse>('/owner/stepup/challenges', input);
+  }
+
+  public getStepUpChallenge(challengeId: string): Promise<OwnerStepUpChallengeDetails> {
+    return this.get<OwnerStepUpChallengeDetails>(
+      `/owner/stepup/challenges/${encodeURIComponent(challengeId)}`,
+    );
+  }
+
+  public assertStepUpChallenge(
+    challengeId: string,
+    assertion: WebAuthnAssertion,
+  ): Promise<OwnerStepUpAssertResponse> {
+    return this.post<OwnerStepUpAssertResponse>(
+      `/owner/stepup/challenges/${encodeURIComponent(challengeId)}/assert`,
+      assertion,
+    );
+  }
+
+  public createPasskeyPopChallenge(input: {
+    readonly publicKeySpkiBase64?: string;
+    readonly publicKeySpkiSha256?: string;
+    readonly coseAlgorithm?: WebAuthnCoseAlgorithm;
+    readonly rpId: string;
+  }): Promise<OwnerPasskeyPopChallengeResponse> {
+    return this.post<OwnerPasskeyPopChallengeResponse>(
+      '/owner/stepup/passkey/enroll-challenge',
+      input,
+    );
+  }
+
+  public listStepUpFactors(includeRevoked = false): Promise<{
+    readonly factors: readonly OwnerStepUpFactorView[];
+  }> {
+    const suffix = includeRevoked ? '?includeRevoked=true' : '';
+    return this.get<{ readonly factors: readonly OwnerStepUpFactorView[] }>(
+      `/owner/stepup/factors${suffix}`,
+    );
+  }
+
+  public enrollStepUpFactor(input: {
+    readonly factor: OwnerFactorEnrollPayload;
+    readonly deactivateExisting: boolean;
+    readonly passphraseSaltHex?: string;
+    readonly stepUp?: OwnerStepUpCredential;
+  }): Promise<{
+    readonly factor: OwnerStepUpFactorView;
+    readonly totpProvisioning?: { readonly secretBase32: string; readonly otpauthUri: string };
+  }> {
+    return this.post('/owner/stepup/enroll', input);
+  }
+
+  public revokeStepUpFactor(
+    factorId: string,
+    stepUp?: OwnerStepUpCredential,
+  ): Promise<{ readonly factor: OwnerStepUpFactorView }> {
+    return this.post(
+      `/owner/stepup/factors/${encodeURIComponent(factorId)}/revoke`,
+      stepUp !== undefined ? { stepUp } : {},
+    );
+  }
+
+  public updateAccount(
+    accountId: string,
+    input: {
+      readonly displayName?: string;
+      readonly role?: AccountRole;
+      readonly readMode?: AccountReadMode;
+      readonly allowUnresolvedLidAutoAlias?: boolean;
+      readonly purgeAutoAliases?: boolean;
+      readonly stepUp?: OwnerStepUpCredential;
+    },
+  ): Promise<{ readonly account: Account }> {
+    return this.patch<{ readonly account: Account }>(
+      `/owner/accounts/${encodeURIComponent(accountId)}`,
+      input,
+    );
+  }
+
+  public updateAccountIdentity(
+    accountId: string,
+    input: {
+      readonly pnJid?: string | null;
+      readonly lidJid?: string | null;
+      readonly status?: AccountStatus;
+      readonly stepUp?: OwnerStepUpCredential;
+    },
+  ): Promise<{ readonly account: Account }> {
+    return this.patch<{ readonly account: Account }>(
+      `/owner/accounts/${encodeURIComponent(accountId)}/identity`,
+      input,
+    );
+  }
+
+  public issueToken(input: {
+    readonly name: string;
+    readonly accountIds: readonly string[];
+    readonly scopes: readonly TokenScope[];
+    readonly expiresAt?: string | null;
+    readonly readAliasIds?: readonly string[] | null;
+    readonly identityAliasIds?: readonly string[] | null;
+    readonly replacesTokenId?: string;
+    readonly permissionTier?: PermissionTier | null;
+    readonly revealTokens?: boolean;
+    readonly stepUp?: OwnerStepUpCredential;
+  }): Promise<Record<string, unknown>> {
+    return this.post<Record<string, unknown>>('/owner/tokens', input);
+  }
+
+  public updateTokenTier(
+    tokenId: string,
+    permissionTier: PermissionTier,
+    stepUp?: OwnerStepUpCredential,
+  ): Promise<{
+    readonly token: Record<string, unknown>;
+    readonly cancelledOutboxCount: number;
+    readonly abortedWaiters: number;
+  }> {
+    return this.post(`/owner/tokens/${encodeURIComponent(tokenId)}/tier`, {
+      permissionTier,
+      ...(stepUp !== undefined ? { stepUp } : {}),
+    });
+  }
+
+  public addBlacklist(input: {
+    readonly accountId: string;
+    readonly tokenId?: string | null;
+    readonly aliasId?: string | null;
+    readonly jids?: readonly string[];
+    readonly scope: BlacklistScope;
+    readonly reason?: string;
+    readonly purge?: boolean;
+    readonly stepUp?: OwnerStepUpCredential;
+  }): Promise<{ readonly blacklist: ChatBlacklistEntry; readonly purgedMessagesCount?: number }> {
+    return this.post('/owner/blacklists', input);
+  }
+
+  public listBlacklists(options?: {
+    readonly accountId?: string;
+    readonly tokenId?: string | null;
+    readonly scope?: BlacklistScope;
+    readonly includeRevoked?: boolean;
+  }): Promise<{ readonly blacklists: readonly ChatBlacklistEntry[] }> {
+    const qs = new URLSearchParams();
+    if (options?.accountId !== undefined) {
+      qs.set('accountId', options.accountId);
+    }
+    if (options?.tokenId !== undefined) {
+      qs.set('tokenId', options.tokenId ?? 'null');
+    }
+    if (options?.scope !== undefined) {
+      qs.set('scope', options.scope);
+    }
+    if (options?.includeRevoked === true) {
+      qs.set('includeRevoked', 'true');
+    }
+    const suffix = qs.toString().length > 0 ? `?${qs.toString()}` : '';
+    return this.get<{ readonly blacklists: readonly ChatBlacklistEntry[] }>(
+      `/owner/blacklists${suffix}`,
+    );
+  }
+
+  public revokeBlacklist(
+    blacklistId: string,
+    stepUp?: OwnerStepUpCredential,
+  ): Promise<{ readonly blacklist: ChatBlacklistEntry }> {
+    return this.post(
+      `/owner/blacklists/${encodeURIComponent(blacklistId)}/revoke`,
+      stepUp !== undefined ? { stepUp } : {},
+    );
+  }
+
+  public grantElevation(input: {
+    readonly accountId: string;
+    readonly tokenId: string;
+    readonly actions: readonly ElevationAction[];
+    readonly targetMode?: ElevationTargetMode;
+    readonly aliasIds?: readonly string[];
+    readonly budgetTotal: number;
+    readonly rateLimit?: ElevationRateLimit | null;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly reason: string;
+    readonly expiresAt: string;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly stepUp?: OwnerStepUpCredential;
+  }): Promise<{ readonly elevation: ElevationGrant; readonly warnings?: readonly string[] }> {
+    return this.post('/owner/elevations', input);
+  }
+
+  public listElevations(options?: {
+    readonly accountId?: string;
+    readonly tokenId?: string;
+    readonly includeInactive?: boolean;
+  }): Promise<{ readonly elevations: readonly ElevationGrant[] }> {
+    const qs = new URLSearchParams();
+    if (options?.accountId !== undefined) {
+      qs.set('accountId', options.accountId);
+    }
+    if (options?.tokenId !== undefined) {
+      qs.set('tokenId', options.tokenId);
+    }
+    if (options?.includeInactive !== undefined) {
+      qs.set('includeInactive', options.includeInactive ? 'true' : 'false');
+    }
+    const suffix = qs.toString().length > 0 ? `?${qs.toString()}` : '';
+    return this.get<{ readonly elevations: readonly ElevationGrant[] }>(
+      `/owner/elevations${suffix}`,
+    );
+  }
+
+  public revokeElevation(grantId: string): Promise<{ readonly elevation: ElevationGrant }> {
+    return this.post(`/owner/elevations/${encodeURIComponent(grantId)}/revoke`, {});
+  }
+
+  public executeBatch(input: {
+    readonly batchId?: string;
+    readonly operations: readonly BatchStepUpOperation[];
+    readonly revealTokens?: boolean;
+    readonly stepUp?: OwnerStepUpCredential;
+  }): Promise<{
+    readonly batchId?: string;
+    readonly status: 'completed';
+    readonly approverAcr: StepUpAcr;
+    readonly results: readonly {
+      readonly index: number;
+      readonly op: BatchStepUpOperation['op'];
+      readonly result: Record<string, unknown>;
+    }[];
+  }> {
+    return this.post('/owner/batch', input);
+  }
+
+  public getBatchStatus(batchId: string): Promise<{ readonly batch: OwnerBatchStatusRecord }> {
+    return this.get<{ readonly batch: OwnerBatchStatusRecord }>(
+      `/owner/batch/${encodeURIComponent(batchId)}`,
+    );
+  }
+
+  public listOutbox(options?: {
+    readonly accountId?: string;
+    readonly status?: OutboxStatus;
+    readonly limit?: number;
+  }): Promise<{ readonly items: readonly OwnerOutboxItemView[] }> {
+    const qs = new URLSearchParams();
+    if (options?.accountId !== undefined) {
+      qs.set('accountId', options.accountId);
+    }
+    if (options?.status !== undefined) {
+      qs.set('status', options.status);
+    }
+    if (options?.limit !== undefined) {
+      qs.set('limit', String(options.limit));
+    }
+    const suffix = qs.toString().length > 0 ? `?${qs.toString()}` : '';
+    return this.get<{ readonly items: readonly OwnerOutboxItemView[] }>(`/owner/outbox${suffix}`);
+  }
+
+  public approveOutbox(
+    outboxId: string,
+    stepUp?: OwnerStepUpCredential,
+  ): Promise<{ readonly item: OwnerOutboxItemView }> {
+    return this.post(
+      `/owner/outbox/${encodeURIComponent(outboxId)}/approve`,
+      stepUp !== undefined ? { stepUp } : {},
+    );
   }
 }

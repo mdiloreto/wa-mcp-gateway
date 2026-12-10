@@ -1,6 +1,6 @@
 # Architecture & How `wa-mcp-gateway` Works
 
-This document explains the internal design, container and network topology, workspace dependency boundaries, runtime data flows, crash-recovery guarantees, and extension model of `wa-mcp-gateway` V1.
+This document explains the internal design, container and network topology, workspace dependency boundaries, runtime data flows, V1.3 permission evaluation & Passkey step-up architecture, crash-recovery guarantees, and extension model of `wa-mcp-gateway`.
 
 ---
 
@@ -9,7 +9,7 @@ This document explains the internal design, container and network topology, work
 `wa-mcp-gateway` is built around four non-negotiable engineering principles:
 
 1. **Three Strict Trust Planes + OS User Separation**
-   - **Owner Plane** (`wa-owner` CLI on the host -> `/run/wa-gateway/owner.sock`, mode `0600`): Human administration only. All 14 sensitive mutations require operation-bound step-up confirmation.
+   - **Owner Plane** (`wa-owner` CLI on the host -> `/run/wa-gateway/owner.sock`, mode `0600`, or opt-in loopback `OwnerHttpBridge` `127.0.0.1:8790`): Human administration only. All **23** sensitive mutations (`STEP_UP_GATED_OPS`) require operation-bound step-up confirmation (`ACR-3` WebAuthn Passkey whenever a passkey is enrolled).
    - **Agent Plane** (AI CLIs under a dedicated OS user -> `mcp-server` -> `broker`): Curated 12-tool `z.strictObject` surface, opaque aliases (zero raw JIDs), zero owner endpoints, and zero broker super-credentials. Host-installed `wa-owner doctor` enforces that the agent OS user has a distinct UID, cannot connect to `/run/wa-gateway/owner.sock`, cannot access `docker`/`sbx`, and runs under `kernel.yama.ptrace_scope >= 1`.
    - **Transport Plane** (`transport-slot-1..N` -> `egress-proxy` -> WhatsApp Web): External WhatsApp Web protocol and media parsing represent the highest-risk attack surface. Each account runs in its own isolated container with its own volume, networks, and HMAC-SHA256 RPC secret.
 2. **Zero-Egress `broker` and `mcp-server` (Zero Super-Credentials)**
@@ -385,7 +385,19 @@ sequenceDiagram
   BR-->>Owner: "Account unlinked and slot-1 free"
 ```
 
-The 14 step-up-gated owner operations are: `mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, and `stepup:enroll`.
+The **23** step-up-gated owner operations (`STEP_UP_GATED_OPS`) are: `mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`.
+
+---
+
+### 4.5 V1.3 Permission Evaluation Pipeline, `jid_pairs`, HMAC Auto-Aliases & Two-Phase Passkey Approval
+
+1. **5-Layer Fail-Closed Permission Pipeline**: Every inbound ingest, read/wait/download query, send, approve, and claim executes **Layer 0** (self-chat PN+LID drop, outbound secret tripwire, media allowlist/magic-byte/EXIF/size caps) -> **Layer 1** (account-wide and token-specific multi-JID blacklists resolved through `chat_blacklist_jids`, normalized `participant_jid`, and global `jid_pairs`, oracle-free parity across all 8 read paths and send path) -> **Layer 2** (`accounts.read_mode`: `'whitelist'` vs `'all_except_blacklist'` with HMAC `auto_` aliases) -> **Layer 3** (`tokens.permission_tier` `L0`–`L4` pure scope ceiling, `L0` immediate cancel/waiter-abort kill-switch, `L2` `pending_approval` clamp) -> **Layer 4** (`policyProfiles`, bound mandates, and `L4`-only Scoped JIT Elevation Grants with `resolveElevationApprovalDecision`).
+2. **Global `jid_pairs` PN↔LID Table**: On every inbound event carrying paired `(remoteJid, remoteJidAlt)` or `(participantJid, participantAltJid)`, `broker` upserts `(account_id, pn_jid, lid_jid)` into `jid_pairs` and atomically extends matching active `chat_blacklist_jids` rows via indexed lookup. Blacklist checks query both `chat_blacklist_jids` and `jid_pairs` so PN blacklists catch LID-only group participants as soon as the pair has been observed.
+3. **HMAC `auto_` Aliases**: Under `readMode: 'all_except_blacklist'`, once both self `pnJid` and `lidJid` are known (and ignoring `fromMe`, non-`@s.whatsapp.net`/`@lid`/`@g.us` domains, and unresolved `@lid` unless enabled), `broker` derives irreversible alias names `auto_<12-hex HMAC-SHA256(brokerAliasHmacKey, accountId + "\0" + normalizedJid)>` (extending to 16/24-hex on collision) using a broker-only 256-bit key in SQLite `broker_keys`, enforces caps (`500` per account, `50`/hour), sets `displayName` strictly to the opaque alias name, and atomically merges all 12 DB references (including per-alias policies) whenever paired PN/LID JIDs converge.
+4. **Two-Phase Passkey (`ACR-3`) Approval Architecture**:
+   - WebAuthn assertions are verified in pure `node:crypto` (`packages/policy-guard/src/webauthn.ts`, ES256 DER-only / EdDSA / RS256 `>= 2048` bits with `e=65537`, `UP=1 && UV=1`, `AT=0`, `!(BS && !BE)`, exact `origin`, monotonic `signCount`). Passkey enrollment uses a single-use Proof-of-Possession challenge (`stepup_pop_challenges`) plus key-bound `opHash`.
+   - `wa-mcp-gateway` implements the complete Passkey WebAuthn backend protocol and CLI two-phase hand-off, while browser WebAuthn enrollment and approval UI pages are hosted by the companion `control-center` Web UI (or an explicitly configured origin in `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`); `wa-mcp-gateway` does not serve `:8795` itself and trusts zero implicit origins by default (verification intersects factor origins with current broker config).
+   - For CLI-initiated operations when a passkey is enrolled, `wa-owner` creates a challenge (`POST /owner/stepup/challenges`) and displays `challengeId`, authoritative server-computed `summary`, sanitized `params`, and the approval URL (`<approval-url-base>/approve/<challengeId>`). The browser reads authoritative server-stored params via `GET /owner/stepup/challenges/:id` and submits the WebAuthn assertion to `POST /owner/stepup/challenges/:id/assert` (committing `attempts++`, `signCount`, and `verified_at` for 60s, bounded by challenge `expiresAt`). `wa-owner` (either manually via `--stepup-challenge-id` or automatically via `--wait-passkey`) submits `{ challengeId }` to consume the pre-verified challenge atomically in its own transaction before executing the gated mutation or atomic `stepup:batch`.
 
 ---
 
@@ -447,7 +459,7 @@ Select your driver inside `apps/transport-worker` (for example via a `TRANSPORT_
 
 - [`README.md`](../README.md) — Project overview, comparison table, 12 MCP tools, and quickstart
 - [`docs/security-model.md`](security-model.md) — Threat model, policy profiles, lethal-trifecta taint, and secret tripwire limitations
-- [`docs/contracts.md`](contracts.md) — Zod v4 schemas, 27 error codes, 11-state outbox matrix, and RPC protocol
+- [`docs/contracts.md`](contracts.md) — Zod v4 schemas, 32 error codes, 11-state outbox matrix, and RPC protocol
 - [`docs/owner-cli.md`](owner-cli.md) — Complete `wa-owner` operator CLI reference
 - [`docs/mcp-clients.md`](mcp-clients.md) — Claude Code, Codex CLI, OpenCode, and Hermes setup
 - [`docs/sandbox-deployment.md`](sandbox-deployment.md) — Hardened Docker Engine >= 28 deployment, `sbx` microVM packaging, and backups

@@ -31,6 +31,7 @@ import type {
   ReconcileReceiptResult,
 } from '../types.js';
 import type { AuditRepository } from './audit.js';
+import { ElevationsRepository } from './elevations.js';
 import type { MandatesRepository } from './mandates.js';
 
 interface OutboxRow {
@@ -39,6 +40,8 @@ interface OutboxRow {
   readonly alias_id: string;
   readonly token_id: string;
   readonly mandate_id: string | null;
+  readonly elevation_grant_id: string | null;
+  readonly owner_approved_at: string | null;
   readonly action: string;
   readonly status: string;
   readonly message_id: string | null;
@@ -83,6 +86,8 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
     aliasId: row.alias_id,
     tokenId: row.token_id,
     mandateId: row.mandate_id,
+    elevationGrantId: row.elevation_grant_id,
+    ownerApprovedAt: row.owner_approved_at,
     action: OutboxActionSchema.parse(row.action),
     status: OutboxStatusSchema.parse(row.status),
     messageId: row.message_id,
@@ -103,14 +108,23 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
 }
 
 export class OutboxRepository {
+  private readonly elevations: ElevationsRepository;
+
   public constructor(
     private readonly database: DurableSqliteDatabase,
     private readonly mandates: MandatesRepository,
     private readonly audit: AuditRepository,
-  ) {}
+    elevations?: ElevationsRepository,
+  ) {
+    this.elevations = elevations ?? new ElevationsRepository(database);
+  }
 
-  private refundMandateBudgetIfNeeded(outboxId: string, mandateId: string | null): void {
-    if (mandateId === null) {
+  private refundAuthBudgetIfNeeded(
+    outboxId: string,
+    mandateId: string | null,
+    elevationGrantId: string | null,
+  ): void {
+    if (mandateId === null && elevationGrantId === null) {
       return;
     }
     const result = this.database.db
@@ -122,7 +136,11 @@ export class OutboxRepository {
       .run(outboxId);
 
     if (Number(result.changes) === 1) {
-      this.mandates.refundBudgetAtomic(mandateId);
+      if (mandateId !== null) {
+        this.mandates.refundBudgetAtomic(mandateId);
+      } else if (elevationGrantId !== null) {
+        this.elevations.refundBudget(elevationGrantId);
+      }
     }
   }
 
@@ -169,6 +187,48 @@ export class OutboxRepository {
            AND status NOT IN ('cancelled', 'failed_prewrite')`,
       )
       .get(mandateId, windowStartIso) as { oldest_at: string | null } | undefined;
+    return row?.oldest_at ?? null;
+  }
+
+  /**
+   * Counts non-refunded outbox rows for an elevation grant within the trailing rolling window
+   * anchored on `COALESCE(claimed_at, created_at) > windowStartIso`, excluding terminal
+   * pre-send statuses `('cancelled', 'failed_prewrite')` and optional `excludeOutboxId`.
+   */
+  public countElevationUsageInWindow(
+    elevationGrantId: string,
+    windowStartIso: string,
+    excludeOutboxId?: string,
+  ): number {
+    const exclude = excludeOutboxId ?? null;
+    const row = this.database.db
+      .prepare(
+        `SELECT COUNT(*) AS used
+         FROM outbox
+         WHERE elevation_grant_id = ?
+           AND COALESCE(claimed_at, created_at) > ?
+           AND budget_refunded = 0
+           AND status NOT IN ('cancelled', 'failed_prewrite')
+           AND (? IS NULL OR id != ?)`,
+      )
+      .get(elevationGrantId, windowStartIso, exclude, exclude) as { used: number } | undefined;
+    return row?.used ?? 0;
+  }
+
+  public getOldestActiveElevationWindowEntryTime(
+    elevationGrantId: string,
+    windowStartIso: string,
+  ): string | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT MIN(COALESCE(claimed_at, created_at)) AS oldest_at
+         FROM outbox
+         WHERE elevation_grant_id = ?
+           AND COALESCE(claimed_at, created_at) > ?
+           AND budget_refunded = 0
+           AND status NOT IN ('cancelled', 'failed_prewrite')`,
+      )
+      .get(elevationGrantId, windowStartIso) as { oldest_at: string | null } | undefined;
     return row?.oldest_at ?? null;
   }
 
@@ -225,8 +285,17 @@ export class OutboxRepository {
     const id = input.id ?? `obx_${randomUUID()}`;
     const action = OutboxActionSchema.parse(input.action);
     const mandateId = input.mandateId ?? null;
+    const elevationGrantId = input.elevationGrantId ?? null;
     const mediaRef = input.payload.action === 'send:media' ? input.payload.mediaRef : null;
     const mediaSha256 = input.payload.action === 'send:media' ? input.payload.mediaSha256 : null;
+
+    if (mandateId !== null && elevationGrantId !== null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Outbox item cannot reference both mandateId and elevationGrantId',
+        { fields: ['mandateId', 'elevationGrantId'] },
+      );
+    }
 
     if (input.payload.action !== action) {
       throw new GatewayError(
@@ -273,16 +342,45 @@ export class OutboxRepository {
 
         this.mandates.decrementBudgetAtomic(mandateId, now);
         budgetDebited = 1;
+      } else if (elevationGrantId !== null) {
+        const grant = this.elevations.getById(elevationGrantId);
+        if (
+          grant !== null &&
+          grant.revokedAt === null &&
+          Date.parse(grant.expiresAt) > Date.parse(now) &&
+          grant.rateLimit !== null
+        ) {
+          const windowStartIso = new Date(
+            Date.parse(now) - grant.rateLimit.periodSeconds * 1000,
+          ).toISOString();
+          const used = this.countElevationUsageInWindow(elevationGrantId, windowStartIso);
+          if (used >= grant.rateLimit.count) {
+            throw new GatewayError(
+              'ERR_RATE_LIMITED',
+              `Elevation grant '${elevationGrantId}' rolling rate limit (${grant.rateLimit.count} per ${grant.rateLimit.periodSeconds}s) exceeded`,
+              {
+                elevationGrantId,
+                used,
+                limit: grant.rateLimit.count,
+                periodSeconds: grant.rateLimit.periodSeconds,
+              },
+            );
+          }
+        }
+
+        this.elevations.debitBudget(elevationGrantId, now);
+        budgetDebited = 1;
       }
 
       this.database.db
         .prepare(
           `INSERT INTO outbox (
-            id, account_id, alias_id, token_id, mandate_id, action, status,
+            id, account_id, alias_id, token_id, mandate_id, elevation_grant_id, owner_approved_at,
+            action, status,
             message_id, idempotency_key, payload_json, media_ref, media_sha256,
             approval_reason, cancel_reason, error_code,
             budget_debited, budget_refunded, created_at, updated_at, dispatched_at, claimed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, NULL)`,
         )
         .run(
           id,
@@ -290,6 +388,7 @@ export class OutboxRepository {
           input.aliasId,
           input.tokenId,
           mandateId,
+          elevationGrantId,
           action,
           input.initialStatus,
           input.idempotencyKey,
@@ -390,7 +489,7 @@ export class OutboxRepository {
                WHERE id = ? AND status = 'pending_approval'`,
             )
             .run(reeval.errorCode ?? null, now, outboxId);
-          this.refundMandateBudgetIfNeeded(outboxId, current.mandateId);
+          this.refundAuthBudgetIfNeeded(outboxId, current.mandateId, current.elevationGrantId);
           const cancelled = this.getById(outboxId);
           if (cancelled === null) {
             throw new Error(`Failed to reload cancelled outbox item '${outboxId}'`);
@@ -402,10 +501,10 @@ export class OutboxRepository {
       const result = this.database.db
         .prepare(
           `UPDATE outbox
-           SET status = 'queued', updated_at = ?
+           SET status = 'queued', owner_approved_at = ?, updated_at = ?
            WHERE id = ? AND status = 'pending_approval'`,
         )
-        .run(now, outboxId);
+        .run(now, now, outboxId);
 
       if (Number(result.changes) !== 1) {
         throw new GatewayError(
@@ -448,7 +547,7 @@ export class OutboxRepository {
         )
         .run(updatedAt, outboxId);
 
-      this.refundMandateBudgetIfNeeded(outboxId, current.mandateId);
+      this.refundAuthBudgetIfNeeded(outboxId, current.mandateId, current.elevationGrantId);
 
       const updated = this.getById(outboxId);
       if (updated === null) {
@@ -511,13 +610,62 @@ export class OutboxRepository {
         );
       }
 
-      this.refundMandateBudgetIfNeeded(outboxId, existing.mandateId);
+      this.refundAuthBudgetIfNeeded(outboxId, existing.mandateId, existing.elevationGrantId);
 
       const updated = this.getById(outboxId);
       if (updated === null) {
         throw new Error(`Failed to reload cancelled outbox item '${outboxId}'`);
       }
       return updated;
+    });
+  }
+
+  /**
+   * Atomically cancels all `pending_approval` and `queued` outbox rows for `tokenId`
+   * (used by L0 kill-switch and token revocation), refunding any debited mandate or
+   * elevation grant budgets in the same transaction (L8).
+   */
+  public cancelPendingAndQueuedByToken(
+    tokenId: string,
+    cancelReason: OutboxCancelReason = 'policy_reeval',
+    now?: string,
+  ): OutboxRecord[] {
+    const validatedReason = OutboxCancelReasonSchema.parse(cancelReason);
+    const updatedAt = now ?? new Date().toISOString();
+
+    return this.database.transaction(() => {
+      const rows = this.database.db
+        .prepare(
+          `SELECT id, mandate_id, elevation_grant_id
+           FROM outbox
+           WHERE token_id = ? AND status IN ('pending_approval', 'queued')
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(tokenId) as {
+        id: string;
+        mandate_id: string | null;
+        elevation_grant_id: string | null;
+      }[];
+
+      const cancelled: OutboxRecord[] = [];
+      const updateStmt = this.database.db.prepare(
+        `UPDATE outbox
+         SET status = 'cancelled', cancel_reason = ?, updated_at = ?
+         WHERE id = ? AND status IN ('pending_approval', 'queued')`,
+      );
+
+      for (const row of rows) {
+        const res = updateStmt.run(validatedReason, updatedAt, row.id);
+        if (Number(res.changes) === 1) {
+          this.refundAuthBudgetIfNeeded(row.id, row.mandate_id, row.elevation_grant_id);
+          const reloaded = this.getById(row.id);
+          if (reloaded !== null) {
+            cancelled.push(reloaded);
+          }
+        }
+      }
+
+      return cancelled;
     });
   }
 
@@ -562,7 +710,7 @@ export class OutboxRepository {
                WHERE id = ? AND status = 'queued'`,
             )
             .run(reeval.errorCode ?? null, now, outboxId);
-          this.refundMandateBudgetIfNeeded(outboxId, current.mandateId);
+          this.refundAuthBudgetIfNeeded(outboxId, current.mandateId, current.elevationGrantId);
           const cancelled = this.getById(outboxId);
           if (cancelled === null) {
             throw new Error(`Failed to reload policy-cancelled outbox item '${outboxId}'`);
@@ -584,6 +732,21 @@ export class OutboxRepository {
           );
           if (used >= mandate.rateLimit.count) {
             // Skip cleanly without cancelling or refunding budget — leaves row queued for later dispatch.
+            return current;
+          }
+        }
+      } else if (current.elevationGrantId !== null) {
+        const grant = this.elevations.getById(current.elevationGrantId);
+        if (grant?.rateLimit !== null && grant?.rateLimit !== undefined) {
+          const windowStartIso = new Date(
+            Date.parse(now) - grant.rateLimit.periodSeconds * 1000,
+          ).toISOString();
+          const used = this.countElevationUsageInWindow(
+            current.elevationGrantId,
+            windowStartIso,
+            current.id,
+          );
+          if (used >= grant.rateLimit.count) {
             return current;
           }
         }
@@ -700,7 +863,7 @@ export class OutboxRepository {
              WHERE id = ? AND status = 'claimed'`,
           )
           .run(outcome.errorCode, updatedAt, outboxId);
-        this.refundMandateBudgetIfNeeded(outboxId, current.mandateId);
+        this.refundAuthBudgetIfNeeded(outboxId, current.mandateId, current.elevationGrantId);
       } else {
         assertOutboxTransition(current.status, 'uncertain');
         this.database.db
@@ -789,7 +952,7 @@ export class OutboxRepository {
               )
               .run(updatedAt, row.id);
             if (Number(res.changes) === 1) {
-              this.refundMandateBudgetIfNeeded(row.id, row.mandate_id);
+              this.refundAuthBudgetIfNeeded(row.id, row.mandate_id, row.elevation_grant_id);
               tombstonedToFailedPrewrite.push(row.id);
             }
           });

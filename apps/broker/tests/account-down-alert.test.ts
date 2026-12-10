@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AccountDownAlerter } from '../src/account-down-alerter.js';
 import { buildBrokerOptionsFromEnv } from '../src/main.js';
-import { createTestBroker, type TestBrokerHarness } from './helpers.js';
+import { createTestBroker, waitUntil, type TestBrokerHarness } from './helpers.js';
 
 const T0 = '2026-01-01T00:00:00.000Z';
 
@@ -281,6 +281,15 @@ describe('account-down alerter', () => {
     expect(h.broker.store.audit.list({ eventType: 'owner_alert_sent' })).toHaveLength(0);
 
     const slot2Again = await h.connectSlot('slot-2');
+    // The returning transport reports its session again, as auto-reconnect does.
+    slot2Again.emitEvent({
+      type: 'event',
+      slotId: 'slot-2',
+      event: 'connected',
+      timestamp: '2026-01-01T00:10:30.000Z',
+      payload: {},
+    });
+    await waitUntil(() => h.broker.store.accounts.getById('acct-b')?.status === 'connected');
     nowMs = Date.parse('2026-01-01T00:11:00.000Z');
     await alerter.check();
 

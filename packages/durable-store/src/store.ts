@@ -13,7 +13,11 @@ import {
 import { AccountsRepository } from './repositories/accounts.js';
 import { AliasesRepository } from './repositories/aliases.js';
 import { AuditRepository } from './repositories/audit.js';
+import { BlacklistsRepository } from './repositories/blacklists.js';
+import { BrokerKeysRepository } from './repositories/broker-keys.js';
+import { ElevationsRepository } from './repositories/elevations.js';
 import { IdempotencyRepository } from './repositories/idempotency.js';
+import { JidPairsRepository } from './repositories/jid-pairs.js';
 import { KnownChatsRepository } from './repositories/known-chats.js';
 import { MandatesRepository } from './repositories/mandates.js';
 import { MediaBlobStore } from './repositories/media-blobs.js';
@@ -56,6 +60,10 @@ export class DurableStore {
   public readonly tokens: TokensRepository;
   public readonly stepUp: StepUpRepository;
   public readonly audit: AuditRepository;
+  public readonly brokerKeys: BrokerKeysRepository;
+  public readonly jidPairs: JidPairsRepository;
+  public readonly blacklists: BlacklistsRepository;
+  public readonly elevations: ElevationsRepository;
   public readonly messages: MessagesRepository;
   public readonly waitBus: MessageWaitBus;
   public readonly mediaBlobs: MediaBlobStore;
@@ -79,14 +87,18 @@ export class DurableStore {
     this.tokens = new TokensRepository(this.database);
     this.stepUp = new StepUpRepository(this.database);
     this.audit = new AuditRepository(this.database);
+    this.brokerKeys = new BrokerKeysRepository(this.database);
+    this.jidPairs = new JidPairsRepository(this.database);
+    this.blacklists = new BlacklistsRepository(this.database, this.jidPairs);
+    this.elevations = new ElevationsRepository(this.database);
     this.messages = new MessagesRepository(this.database, {
       ...(options.maxMessagesPerChat !== undefined
         ? { maxMessagesPerChat: options.maxMessagesPerChat }
         : {}),
     });
     this.waitBus = new MessageWaitBus(this.messages, options.waitBus);
-    this.messages.setCommitNotifier((record) => {
-      this.waitBus.notify(record);
+    this.messages.setCommitNotifier((record, internalMeta) => {
+      this.waitBus.notify(record, internalMeta);
     });
 
     this.mediaBlobs = new MediaBlobStore(
@@ -95,7 +107,7 @@ export class DurableStore {
       options.mediaQuotas,
     );
     this.idempotency = new IdempotencyRepository(this.database, options.idempotencyTtlMs);
-    this.outbox = new OutboxRepository(this.database, this.mandates, this.audit);
+    this.outbox = new OutboxRepository(this.database, this.mandates, this.audit, this.elevations);
 
     if (options.sweepOrphanBlobsOnStartup ?? true) {
       this.startupOrphanSweep = this.mediaBlobs.sweepOrphanFiles();

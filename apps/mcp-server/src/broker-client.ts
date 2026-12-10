@@ -267,7 +267,11 @@ export class HttpBrokerAgentClient implements BrokerAgentClient {
   ): Promise<WaAliasesListOutput> {
     return this.request(
       'GET',
-      buildQueryPath(AGENT_API_V1_PATHS.aliasesList, { accountId: input.accountId }),
+      buildQueryPath(AGENT_API_V1_PATHS.aliasesList, {
+        accountId: input.accountId,
+        limit: input.limit,
+        cursor: input.cursor,
+      }),
       bearerToken,
       undefined,
       WaAliasesListOutputSchema,

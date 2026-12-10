@@ -1,28 +1,61 @@
 import { statSync } from 'node:fs';
 import {
+  AliasTypeSchema,
+  BATCH_STEP_UP_ALLOWED_OPS,
+  BlacklistScopeSchema,
+  ElevationActionSchema,
+  ElevationRateLimitSchema,
+  ElevationTargetModeSchema,
   GATEWAY_CAPABILITIES,
   GatewayError,
   MAX_AGENT_MEDIA_BYTES,
+  MAX_AUTO_ALIASES_PER_ACCOUNT,
+  MAX_AUTO_ALIASES_PER_HOUR,
+  MAX_BATCH_STEP_UP_OPS,
   MAX_GROUP_PARTICIPANTS_COUNT,
   MAX_GROUP_SUBJECT_LENGTH,
+  MAX_WAIT_TIMEOUT_SECONDS,
+  MandateActionSchema,
+  MandateApprovalModeSchema,
+  MandateRateLimitSchema,
   OwnerGroupCreateResponseSchema,
   PN_JID_DOMAIN,
+  PermissionTierSchema,
+  PolicyProfileSchema,
+  PERMISSION_TIER_RANK,
   QUOTED_MESSAGE_ID_REGEX,
+  TokenScopeSchema,
+  canonicalSha256Hex,
   computeMandateExpiringSoon,
   computeMandateLowBudget,
   getJidKind,
+  isGatewayError,
+  normalizeAccountReadMode,
   normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
+  resolvePermissionTierRank,
   resolveRequestedAliasFilter,
+  sanitizeUntrustedText,
   type Account,
+  type AccountReadMode,
   type AccountRole,
   type AgentAccountSummary,
   type AgentAlias,
+  type AgentElevationSummary,
   type AgentMessage,
   type Alias,
   type AliasType,
+  type AutoAliasState,
+  type BatchStepUpOperation,
+  type BlacklistScope,
+  type ChatBlacklistEntry,
+  type ElevationAction,
+  type ElevationGrant,
+  type ElevationRateLimit,
+  type ElevationTargetMode,
   type ErrorCode,
+  type GatewayCapability,
   type Mandate,
   type MandateAction,
   type MandateApprovalMode,
@@ -34,8 +67,10 @@ import {
   type OwnerChatsListResponse,
   type OwnerGroupCreateResponse,
   type OwnerMandateMutationResponse,
+  type PermissionTier,
   type PolicyProfile,
   type RpcPushEvent,
+  type StepUpAcr,
   type TokenIntrospectResponse,
   type TokenScope,
   type TransportSendResult,
@@ -56,17 +91,22 @@ import {
   type WaSendMediaOutput,
   type WaSendTextInput,
   type WaSendTextOutput,
-  isGatewayError,
+  type WebAuthnAssertion,
+  type WebAuthnCoseAlgorithm,
 } from '@wa-mcp-gateway/core-contracts';
 import {
   decodeMessageCursor,
   formatSameChatQuoteKey,
   validateBackupFilename,
   type AccountRecord,
+  type AliasRecord,
   type AuditEventRecord,
   type AuditSeverity,
   type BackupResult,
+  type BatchExecutionRecord,
+  type ChatBlacklistRecord,
   type DurableStore,
+  type ElevationGrantRecord,
   type GatewayOriginCandidate,
   type MediaGcResult,
   type OutboxRecord,
@@ -80,11 +120,13 @@ import {
 import {
   assertAliasReadable,
   assertAliasesReadable,
+  assertBatchAllowedForAcr,
   assertNoOutboundSecrets,
   assertNotSelfChatJids,
   assertOutboxItemAccessible,
   authorizeAgentToolCall,
   canProjectParticipantAlias,
+  computeAutoAliasName,
   createOracleFreeForbiddenError,
   decodeAndValidateBase64Media,
   evaluateMediaDownloadPolicy,
@@ -93,8 +135,11 @@ import {
   generateCapabilityToken,
   hashCapabilityToken,
   introspectCapabilityToken,
+  isAccountAutoAliasEligible,
+  isAutoAliasAllowedJid,
   isSelfChatEvent,
   isSelfChatTarget,
+  isTierUpgrade,
   prepareMandateMutationPolicy,
   reevaluateOutboxAuthorization,
   resolveAuthorizedReadAliases,
@@ -102,22 +147,30 @@ import {
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
   validateAndNormalizeAliasJids,
+  validateElevationGrantCreateInput,
   validateMediaBytes,
   validateTokenAliasGrants,
+  validateTokenScopesForTier,
   verifyCapabilityToken,
   type PersonalAccountWarningCode,
+  type ResolvedMandateRenewalContext,
   type StepUpChallengeMode,
-  type StepUpFactorEnrollmentInput,
   type StepUpGatedOp,
 } from '@wa-mcp-gateway/policy-guard';
 import type { Logger } from 'pino';
+import { z } from 'zod';
 import type { SlidingWindowRateLimiter } from './rate-limiter.js';
 import type { SlotEndpointInfo, SlotRpcServer, SlotSecurityViolation } from './slot-rpc-server.js';
 import type {
+  BrokerFactorEnrollmentInput,
   BrokerStepUpService,
+  PasskeyPopChallengeResponse,
+  StepUpAssertResponse,
+  StepUpChallengeDetailsView,
   StepUpChallengeResponse,
   StepUpCredentialInput,
   StepUpEnrollResponse,
+  StepUpFactorPublicView,
 } from './stepup-service.js';
 
 export type AccountLinkStreamEvent =
@@ -135,6 +188,8 @@ export interface BrokerEgressHealth {
 export interface BrokerHealthReport {
   readonly status: 'ok';
   readonly stepUpEnrolled: boolean;
+  readonly capabilities: readonly GatewayCapability[];
+  readonly autoAliasState: Readonly<Record<string, AutoAliasState>>;
   readonly sqlite: {
     readonly dbPath: string;
     readonly fstype: string | null;
@@ -156,11 +211,37 @@ export interface RedactedTokenView {
   readonly readAliasIds: readonly string[] | null;
   readonly identityAliasIds: readonly string[] | null;
   readonly principalId: string;
+  readonly permissionTier: PermissionTier | null;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface OwnerOutboxPayloadPreview {
+  readonly text?: string;
+  readonly caption?: string;
+  readonly fileName?: string;
+  readonly selectedText?: string;
+  readonly selectedOptionId?: string;
+}
+
+export interface OwnerOutboxView extends OutboxStatusView {
+  readonly payloadPreview?: OwnerOutboxPayloadPreview;
+}
+
+export interface BatchOperationResult {
+  readonly index: number;
+  readonly op: BatchStepUpOperation['op'];
+  readonly result: Record<string, unknown>;
+}
+
+export interface OwnerBatchExecutionResult {
+  readonly batchId?: string;
+  readonly status: 'completed';
+  readonly approverAcr: StepUpAcr;
+  readonly results: readonly BatchOperationResult[];
 }
 
 export interface BrokerCoreOptions {
@@ -177,6 +258,12 @@ const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
 const DEFERRED_DISPATCH_MIN_DELAY_MS = 50;
 const DEFERRED_DISPATCH_MAX_DELAY_MS = 60_000;
 const DEFERRED_DISPATCH_WINDOW_CUSHION_MS = 25;
+const BLACKLIST_ADD_RATE_LIMIT_MAX = 30;
+const BLACKLIST_ADD_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const AUTO_ALIAS_HMAC_KEY_NAME = 'auto_alias_hmac_v1';
+const AUTO_ALIAS_CAP_WARN_WINDOW_MS = 60 * 60 * 1000;
+const AUTO_ALIAS_HEX_LENGTH_FALLBACKS = [12, 16, 24] as const;
+const EXPLICIT_BATCH_ID_REGEX = /^[A-Za-z0-9_-]{4,128}$/;
 
 function toRedactedTokenView(record: TokenRecord): RedactedTokenView {
   return {
@@ -187,6 +274,7 @@ function toRedactedTokenView(record: TokenRecord): RedactedTokenView {
     readAliasIds: record.readAliasIds !== null ? [...record.readAliasIds] : null,
     identityAliasIds: record.identityAliasIds !== null ? [...record.identityAliasIds] : null,
     principalId: record.principalId,
+    permissionTier: record.permissionTier,
     tainted: record.tainted,
     expiresAt: record.expiresAt,
     revokedAt: record.revokedAt,
@@ -260,6 +348,8 @@ function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
     outboxId: record.id,
     accountId: record.accountId,
     aliasId: record.aliasId,
+    ...(record.elevationGrantId !== null ? { elevationGrantId: record.elevationGrantId } : {}),
+    ...(record.ownerApprovedAt !== null ? { ownerApprovedAt: record.ownerApprovedAt } : {}),
     action: record.action,
     status: record.status,
     messageId: record.messageId,
@@ -270,6 +360,238 @@ function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
     updatedAt: record.updatedAt,
   };
 }
+
+function sanitizePreviewString(raw: string, fieldName: 'text' | 'caption' | 'fileName'): string {
+  const sanitized = sanitizeUntrustedText(raw, fieldName).value;
+  return sanitized.length > 256 ? `${sanitized.slice(0, 253)}...` : sanitized;
+}
+
+function buildOwnerOutboxPayloadPreview(record: OutboxRecord): OwnerOutboxPayloadPreview {
+  const payload = record.payload;
+  if (payload.action === 'send:text') {
+    return {
+      text: sanitizePreviewString(payload.text, 'text'),
+    };
+  }
+  if (payload.action === 'send:media') {
+    return {
+      fileName: sanitizePreviewString(payload.fileName, 'fileName'),
+      ...(payload.caption !== undefined
+        ? { caption: sanitizePreviewString(payload.caption, 'caption') }
+        : {}),
+    };
+  }
+  return {
+    selectedOptionId: sanitizePreviewString(payload.selectedOptionId, 'text'),
+    ...(payload.selectedText !== undefined
+      ? { selectedText: sanitizePreviewString(payload.selectedText, 'text') }
+      : {}),
+  };
+}
+
+function toOwnerOutboxView(record: OutboxRecord): OwnerOutboxView {
+  return {
+    ...toOutboxStatusView(record),
+    payloadPreview: buildOwnerOutboxPayloadPreview(record),
+  };
+}
+
+function encodeAliasCursor(accountId: string, aliasName: string): string {
+  return Buffer.from(
+    JSON.stringify({ v: 1, accountId, afterAliasName: aliasName }),
+    'utf8',
+  ).toString('base64url');
+}
+
+function decodeAliasCursor(cursor: string, expectedAccountId: string): string {
+  if (cursor.length === 0 || cursor.length > 512) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid opaque alias cursor', { field: 'cursor' });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new GatewayError('ERR_VALIDATION', 'Malformed opaque alias cursor', { field: 'cursor' });
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    throw new GatewayError('ERR_VALIDATION', 'Malformed opaque alias cursor', { field: 'cursor' });
+  }
+  const candidate = parsed as Record<string, unknown>;
+  if (
+    candidate.v !== 1 ||
+    typeof candidate.accountId !== 'string' ||
+    typeof candidate.afterAliasName !== 'string' ||
+    candidate.afterAliasName.length === 0
+  ) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid opaque alias cursor payload', {
+      field: 'cursor',
+    });
+  }
+  if (candidate.accountId !== expectedAccountId) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Alias cursor does not belong to the requested account',
+      { field: 'cursor' },
+    );
+  }
+  return candidate.afterAliasName;
+}
+
+function assertNoRefStep(value: unknown, depth = 0): void {
+  if (depth > 16) {
+    throw new GatewayError('ERR_VALIDATION', 'Batch operation params exceed maximum nesting depth');
+  }
+  if (typeof value === 'string') {
+    if (value.includes('$refStep')) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        '$refStep references are forbidden in stepup:batch; supply explicit unique IDs instead',
+        { field: 'operations' },
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertNoRefStep(item, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === 'object' && value !== null) {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === '$refStep' || key.includes('$refStep')) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          '$refStep references are forbidden in stepup:batch; supply explicit unique IDs instead',
+          { field: 'operations' },
+        );
+      }
+      assertNoRefStep(entry, depth + 1);
+    }
+  }
+}
+
+const BatchExplicitIdSchema = z.string().regex(EXPLICIT_BATCH_ID_REGEX);
+
+const BatchPolicyQuotasSchema = z.strictObject({
+  maxMessagesPerMinute: z.number().int().min(1).optional(),
+  maxMediaBytesPerToken: z.number().int().min(1).optional(),
+  maxMediaFilesPerToken: z.number().int().min(1).optional(),
+  maxMediaStagesPerMinute: z.number().int().min(1).optional(),
+});
+
+const BatchAliasAddParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  accountId: z.string().min(1),
+  alias: z.string().min(1).max(128),
+  jid: z.string().min(1),
+  altJids: z.array(z.string().min(1)).optional(),
+  type: AliasTypeSchema,
+  displayName: z.string().min(1).max(128),
+  allowlisted: z.boolean().optional(),
+});
+
+const BatchAliasUpdateParamsSchema = z.strictObject({
+  aliasId: z.string().min(1),
+  alias: z.string().min(1).max(128).optional(),
+  jid: z.string().min(1).optional(),
+  altJids: z.array(z.string().min(1)).optional(),
+  type: AliasTypeSchema.optional(),
+  displayName: z.string().min(1).max(128).optional(),
+  allowlisted: z.boolean().optional(),
+});
+
+const BatchBlacklistAddParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1).nullable().optional(),
+  aliasId: z.string().min(1).nullable().optional(),
+  jids: z.array(z.string().min(1)).optional(),
+  scope: BlacklistScopeSchema,
+  reason: z.string().max(256).optional(),
+});
+
+const BatchPolicySetParamsSchema = z.strictObject({
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1).nullable().optional(),
+  profiles: z.array(PolicyProfileSchema).min(1),
+  approvalDefault: MandateApprovalModeSchema.optional(),
+  quotas: BatchPolicyQuotasSchema.optional(),
+});
+
+const BatchTokenIssueParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  name: z.string().min(1).max(128),
+  accountIds: z.array(z.string().min(1)),
+  scopes: z.array(TokenScopeSchema).min(1),
+  expiresAt: z.string().min(1).nullable().optional(),
+  readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
+  replacesTokenId: z.string().min(1).optional(),
+  permissionTier: PermissionTierSchema.nullable().optional(),
+});
+
+const BatchMandateCreateParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  accountId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1),
+  aliasIds: z.array(z.string().min(1)).min(1),
+  actions: z.array(MandateActionSchema).min(1),
+  budgetTotal: z.number().int().min(0),
+  expiresAt: z.string().min(1),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+});
+
+const BatchMandateRenewParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  previousMandateId: z.string().min(1),
+  tokenIds: z.array(z.string().min(1)).min(1).optional(),
+  aliasIds: z.array(z.string().min(1)).min(1).optional(),
+  actions: z.array(MandateActionSchema).min(1).optional(),
+  budgetTotal: z.number().int().min(0).optional(),
+  expiresAt: z.string().min(1),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  rateLimit: MandateRateLimitSchema.nullable().optional(),
+  clearRateLimit: z.boolean().optional(),
+  revokePrevious: z.boolean().optional(),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+});
+
+const BatchElevationGrantParamsSchema = z.strictObject({
+  id: BatchExplicitIdSchema.optional(),
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1),
+  actions: z.array(ElevationActionSchema).min(1),
+  targetMode: ElevationTargetModeSchema.optional(),
+  aliasIds: z.array(z.string().min(1)).optional(),
+  budgetTotal: z.number().int().min(1).max(100),
+  rateLimit: ElevationRateLimitSchema.nullable().optional(),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  reason: z.string().min(1).max(256),
+  expiresAt: z.string().min(1),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
+});
+
+const BatchOutboxApproveParamsSchema = z.strictObject({
+  outboxId: z.string().min(1),
+});
+
+export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
+  'alias:add': BatchAliasAddParamsSchema,
+  'alias:update': BatchAliasUpdateParamsSchema,
+  'blacklist:add': BatchBlacklistAddParamsSchema,
+  'policy:set': BatchPolicySetParamsSchema,
+  'token:issue': BatchTokenIssueParamsSchema,
+  'mandate:create': BatchMandateCreateParamsSchema,
+  'mandate:renew': BatchMandateRenewParamsSchema,
+  'elevation:grant': BatchElevationGrantParamsSchema,
+  'outbox:approve': BatchOutboxApproveParamsSchema,
+});
 
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
@@ -366,7 +688,19 @@ function toAgentAlias(alias: Alias): AgentAlias {
     type: alias.type,
     displayName: alias.displayName,
     allowlisted: alias.allowlisted,
+    ...(alias.source !== undefined ? { source: alias.source } : {}),
   };
+}
+
+function getJidKindSafe(jid: string | null | undefined): 'pn' | 'lid' | 'group' | 'unknown' {
+  if (typeof jid !== 'string' || jid.trim().length === 0) {
+    return 'unknown';
+  }
+  try {
+    return getJidKind(jid);
+  } catch {
+    return 'unknown';
+  }
 }
 
 function shouldAutoReconnectAccount(account: AccountRecord): boolean {
@@ -398,6 +732,7 @@ export class BrokerCore {
   private readonly egress: BrokerEgressHealth | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
+  private readonly lastAutoAliasCapWarnAt = new Map<string, number>();
   private dispatchRunning = false;
   private dispatchPending = false;
   private deferredDispatchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -466,7 +801,45 @@ export class BrokerCore {
         );
       });
     }
+    this.stepUp.notifyAcrFallbackOnFirstOnlineSlot(account);
     this.triggerOutboxDispatch();
+  }
+
+  public handleSlotOffline(slotId: string): void {
+    if (this.stopped) {
+      return;
+    }
+    // A transport that stops or crashes never reports its own disconnect, so the slot
+    // closing is the only signal. Only accounts that read as up change: a halted or
+    // unlinked status must survive, because it decides whether auto-reconnect may run.
+    const account = this.store.accounts.getBySlotId(slotId);
+    if (account === null || (account.status !== 'connected' && account.status !== 'connecting')) {
+      return;
+    }
+    try {
+      this.store.accounts.update(account.id, {
+        status: 'disconnected',
+        disconnectReason: 'slot_offline',
+      });
+    } catch (err) {
+      this.logger.error(
+        {
+          slotId,
+          accountId: account.id,
+          err: err instanceof Error ? err.message : 'unknown',
+        },
+        'Failed to mark account disconnected after its slot went offline',
+      );
+      return;
+    }
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'account_disconnected',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: account.id,
+      metadata: { slotId, reason: 'slot_offline' },
+    });
   }
 
   public handleTransportEvent(authenticatedSlotId: string, event: RpcPushEvent): void {
@@ -504,35 +877,100 @@ export class BrokerCore {
         return;
       }
       case 'inboundMessage': {
-        // Drop ALL self-chat inbound and `fromMe` events across PN, LID, remoteJidAlt, and :N device suffixes
+        // Layer 0: Drop ALL self-chat inbound and `fromMe` events across PN, LID, remoteJidAlt, and :N device suffixes
         // strictly BEFORE storage, audit, and Agent APIs!
         if (isSelfChatEvent(event.payload, selfIdentities)) {
           return;
         }
 
-        const chatResolution = this.store.aliases.resolveByJids(account.id, [
+        // R4: Learn any observed PN <-> LID correspondence into global `jid_pairs`.
+        this.recordObservedJidPair(
+          account.id,
           event.payload.remoteJid,
           event.payload.remoteJidAlt,
-        ]);
-        if (chatResolution.status === 'conflict') {
-          this.logger.warn(
-            {
-              accountId: account.id,
-              messageId: event.payload.messageId,
-              conflictingAliasIds: chatResolution.aliases.map((a) => a.id),
-            },
-            'Dropping inbound message whose chat JIDs resolved to conflicting aliases',
-          );
+          event.timestamp,
+        );
+        this.recordObservedJidPair(
+          account.id,
+          event.payload.participantJid,
+          event.payload.participantAltJid,
+          event.timestamp,
+        );
+
+        // C5: Auto-extend active blacklists when a paired PN/LID is observed.
+        this.autoExtendBlacklistsForPair(
+          account.id,
+          event.payload.remoteJid,
+          event.payload.remoteJidAlt,
+        );
+        this.autoExtendBlacklistsForPair(
+          account.id,
+          event.payload.participantJid,
+          event.payload.participantAltJid,
+        );
+
+        // Layer 1 (C5, M5, R4, #37): Indexed account-wide read/both blacklist pre-storage DROP.
+        const isPreStorageBlacklisted = this.store.blacklists.hasActiveMatchByJids(
+          account.id,
+          [
+            event.payload.remoteJid,
+            event.payload.remoteJidAlt,
+            event.payload.participantJid,
+            event.payload.participantAltJid,
+          ],
+          'read',
+          null,
+        );
+        if (isPreStorageBlacklisted) {
           return;
         }
-        if (chatResolution.status !== 'matched') {
-          // Unregistered JIDs are never exposed to agents.
+
+        // R4: On personal accounts with any active account-wide read/both blacklist,
+        // drop group messages whose participant is an unresolved LID-only JID unless opted in.
+        if (
+          account.role === 'personal' &&
+          !account.allowUnresolvedLidAutoAlias &&
+          getJidKindSafe(event.payload.remoteJid) === 'group' &&
+          getJidKindSafe(event.payload.participantJid) === 'lid' &&
+          getJidKindSafe(event.payload.participantAltJid) !== 'pn'
+        ) {
+          const hasActiveAccountReadBlacklist =
+            this.store.blacklists.hasAnyActiveAccountReadBlacklist(account.id);
+          if (hasActiveAccountReadBlacklist) {
+            const relatedParticipantJids = this.store.jidPairs.resolveRelatedJids(account.id, [
+              event.payload.participantJid,
+            ]);
+            const hasKnownPn = relatedParticipantJids.some((jid) => getJidKindSafe(jid) === 'pn');
+            if (!hasKnownPn) {
+              return;
+            }
+          }
+        }
+
+        // Layer 2: Resolve chat alias, deterministically merging auto/owner conflicts (M2/R6)
+        // or creating an HMAC auto-alias when `readMode === 'all_except_blacklist'` (C2/C5/H4/M3/R13).
+        const alias = this.resolveOrCreateInboundChatAlias(account, event.payload);
+        if (alias === null) {
           return;
         }
-        const alias = chatResolution.alias;
+        // #24 (C2.2): Never store owner phone-typed `fromMe` messages into auto-aliased chats.
+        if (event.payload.fromMe && alias.source === 'auto') {
+          return;
+        }
 
         let participantAliasId: string | undefined;
+        let normalizedParticipantJid: string | undefined;
         if (alias.type === 'group') {
+          if (
+            typeof event.payload.participantJid === 'string' &&
+            event.payload.participantJid.trim().length > 0
+          ) {
+            try {
+              normalizedParticipantJid = normalizeJid(event.payload.participantJid);
+            } catch {
+              normalizedParticipantJid = event.payload.participantJid.trim().toLowerCase();
+            }
+          }
           const participantResolution = this.store.aliases.resolveByJids(account.id, [
             event.payload.participantJid,
             event.payload.participantAltJid,
@@ -540,15 +978,23 @@ export class BrokerCore {
           if (participantResolution.status === 'matched') {
             participantAliasId = participantResolution.alias.id;
           } else if (participantResolution.status === 'conflict') {
-            this.logger.warn(
-              {
-                accountId: account.id,
-                aliasId: alias.id,
-                messageId: event.payload.messageId,
-                conflictingAliasIds: participantResolution.aliases.map((a) => a.id),
-              },
-              'Omitting group participantAliasId due to conflicting alias JID resolution',
+            const resolvedParticipant = this.resolveAliasConflict(
+              account.id,
+              participantResolution.aliases,
             );
+            if (resolvedParticipant !== null) {
+              participantAliasId = resolvedParticipant.id;
+            } else {
+              this.logger.warn(
+                {
+                  accountId: account.id,
+                  aliasId: alias.id,
+                  messageId: event.payload.messageId,
+                  conflictingAliasIds: participantResolution.aliases.map((a) => a.id),
+                },
+                'Omitting group participantAliasId due to conflicting alias JID resolution',
+              );
+            }
           }
         }
 
@@ -578,6 +1024,9 @@ export class BrokerCore {
           direction: event.payload.fromMe ? 'outbound' : 'inbound',
           origin,
           ...(participantAliasId !== undefined ? { participantAliasId } : {}),
+          ...(normalizedParticipantJid !== undefined
+            ? { participantJid: normalizedParticipantJid }
+            : {}),
           ...(quotedMessageId !== undefined ? { quotedMessageId } : {}),
           timestamp: event.payload.timestamp,
           fields: event.payload.fields,
@@ -688,14 +1137,22 @@ export class BrokerCore {
       }
       case 'connected': {
         let updated: AccountRecord;
+        let purgedAutoAliases: readonly {
+          readonly aliasId: string;
+          readonly alias: string;
+          readonly jid: string;
+          readonly purgedMessagesCount: number;
+        }[];
         try {
-          updated = this.store.accounts.update(account.id, {
+          const result = this.store.accounts.updateWithSelfChatPurge(account.id, {
             status: 'connected',
             disconnectReason: null,
             linkedAt: account.linkedAt ?? event.timestamp,
             ...(event.payload.pnJid !== undefined ? { pnJid: event.payload.pnJid } : {}),
             ...(event.payload.lidJid !== undefined ? { lidJid: event.payload.lidJid } : {}),
           });
+          updated = result.account;
+          purgedAutoAliases = result.purgedAutoAliases;
         } catch (err) {
           this.logger.error(
             {
@@ -714,6 +1171,7 @@ export class BrokerCore {
           }
           return;
         }
+        this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'transport', authenticatedSlotId);
         this.store.audit.append({
           severity: 'info',
           eventType: 'account_connected',
@@ -730,6 +1188,7 @@ export class BrokerCore {
           ...(updated.pnJid !== null ? { pnJid: updated.pnJid } : {}),
           ...(updated.lidJid !== null ? { lidJid: updated.lidJid } : {}),
         });
+        this.stepUp.notifyAcrFallbackOnFirstOnlineSlot(updated);
         this.triggerOutboxDispatch();
         return;
       }
@@ -753,6 +1212,322 @@ export class BrokerCore {
         }
         return;
       }
+    }
+  }
+
+  private recordObservedJidPair(
+    accountId: string,
+    jidA: string | undefined,
+    jidB: string | undefined,
+    timestamp: string,
+  ): void {
+    if (typeof jidA !== 'string' || typeof jidB !== 'string') {
+      return;
+    }
+    const kindA = getJidKindSafe(jidA);
+    const kindB = getJidKindSafe(jidB);
+    try {
+      if (kindA === 'pn' && kindB === 'lid') {
+        this.store.jidPairs.recordPair(accountId, jidA, jidB, timestamp);
+      } else if (kindA === 'lid' && kindB === 'pn') {
+        this.store.jidPairs.recordPair(accountId, jidB, jidA, timestamp);
+      }
+    } catch {
+      // Malformed JIDs are ignored fail-closed.
+    }
+  }
+
+  private autoExtendBlacklistsForPair(
+    accountId: string,
+    jidA: string | undefined,
+    jidB: string | undefined,
+  ): void {
+    if (typeof jidA !== 'string' || typeof jidB !== 'string') {
+      return;
+    }
+    let normA: string;
+    let normB: string;
+    try {
+      normA = normalizeJid(jidA);
+      normB = normalizeJid(jidB);
+    } catch {
+      return;
+    }
+    if (normA === normB) {
+      return;
+    }
+    // #37: Use indexed lookup on `chat_blacklist_jids (account_id, jid)` instead of full scan.
+    const matchingIds = this.store.blacklists.findActiveIdsMatchingJids(
+      accountId,
+      [normA, normB],
+      'both',
+      null,
+    );
+    for (const entryId of matchingIds) {
+      try {
+        this.store.blacklists.addJidsToEntry(entryId, [normA, normB]);
+      } catch {
+        // Best-effort extension; jid_pairs still expands queries dynamically.
+      }
+    }
+  }
+
+  private resolveAliasConflict(
+    accountId: string,
+    aliases: readonly AliasRecord[],
+  ): AliasRecord | null {
+    const ownerAliases = aliases.filter((a) => a.source === 'owner');
+    const autoAliases = aliases.filter((a) => a.source === 'auto');
+
+    if (ownerAliases.length >= 2) {
+      return null;
+    }
+
+    if (ownerAliases.length === 1 && ownerAliases[0] !== undefined && autoAliases.length >= 1) {
+      let target = ownerAliases[0];
+      for (const autoAlias of autoAliases) {
+        if (autoAlias.type !== target.type) {
+          return null;
+        }
+        const merged = this.store.aliases.mergeAliases(accountId, autoAlias.id, target.id);
+        target = merged.mergedAlias;
+        this.store.audit.append({
+          severity: 'info',
+          eventType: 'alias_merged',
+          actorType: 'broker',
+          actorId: 'broker',
+          accountId,
+          aliasId: target.id,
+          metadata: {
+            mergedFrom: autoAlias.id,
+            targetAliasId: target.id,
+            reason: 'auto_into_owner',
+          },
+        });
+      }
+      return target;
+    }
+
+    if (ownerAliases.length === 0 && autoAliases.length >= 2) {
+      const sorted = [...autoAliases].sort((a, b) => {
+        const cmp = a.createdAt.localeCompare(b.createdAt);
+        return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+      });
+      let target = sorted[0];
+      if (target === undefined) {
+        return null;
+      }
+      for (let i = 1; i < sorted.length; i += 1) {
+        const newer = sorted[i];
+        if (newer?.type !== target.type) {
+          return null;
+        }
+        const merged = this.store.aliases.mergeAliases(accountId, newer.id, target.id);
+        target = merged.mergedAlias;
+        this.store.audit.append({
+          severity: 'info',
+          eventType: 'alias_merged',
+          actorType: 'broker',
+          actorId: 'broker',
+          accountId,
+          aliasId: target.id,
+          metadata: {
+            mergedFrom: newer.id,
+            targetAliasId: target.id,
+            reason: 'auto_into_auto',
+          },
+        });
+      }
+      return target;
+    }
+
+    return null;
+  }
+
+  private emitAutoAliasCapWarnOnce(
+    accountId: string,
+    capKind: 'account_cap' | 'hourly_cap',
+    metadata: Record<string, unknown>,
+  ): void {
+    const key = `${accountId}:${capKind}`;
+    const nowMs = Date.now();
+    const lastWarn = this.lastAutoAliasCapWarnAt.get(key) ?? 0;
+    if (nowMs - lastWarn < AUTO_ALIAS_CAP_WARN_WINDOW_MS) {
+      return;
+    }
+    this.lastAutoAliasCapWarnAt.set(key, nowMs);
+    this.store.audit.append({
+      severity: 'warn',
+      eventType:
+        capKind === 'account_cap' ? 'auto_alias_cap_reached' : 'auto_alias_hourly_cap_reached',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId,
+      metadata,
+    });
+  }
+
+  private resolveOrCreateInboundChatAlias(
+    account: AccountRecord,
+    payload: {
+      readonly messageId: string;
+      readonly remoteJid: string;
+      readonly remoteJidAlt?: string;
+      readonly fromMe: boolean;
+    },
+  ): AliasRecord | null {
+    const chatResolution = this.store.aliases.resolveByJids(account.id, [
+      payload.remoteJid,
+      payload.remoteJidAlt,
+    ]);
+    if (chatResolution.status === 'matched') {
+      return chatResolution.alias;
+    }
+    if (chatResolution.status === 'conflict') {
+      const merged = this.resolveAliasConflict(account.id, chatResolution.aliases);
+      if (merged !== null) {
+        return merged;
+      }
+      this.logger.warn(
+        {
+          accountId: account.id,
+          messageId: payload.messageId,
+          conflictingAliasIds: chatResolution.aliases.map((a) => a.id),
+        },
+        'Dropping inbound message whose chat JIDs resolved to conflicting aliases',
+      );
+      return null;
+    }
+
+    // `not_found` -> evaluate Layer 2 auto-alias eligibility & fail-closed guards (C2, C5, H4, M3, R13).
+    const eligibility = isAccountAutoAliasEligible(account);
+    if (!eligibility.enabled) {
+      return null;
+    }
+    if (payload.fromMe) {
+      return null;
+    }
+    if (!isAutoAliasAllowedJid(payload.remoteJid)) {
+      return null;
+    }
+
+    const remoteKind = getJidKindSafe(payload.remoteJid);
+    const altValid =
+      typeof payload.remoteJidAlt === 'string' &&
+      payload.remoteJidAlt.trim().length > 0 &&
+      isAutoAliasAllowedJid(payload.remoteJidAlt);
+    const altKind = altValid ? getJidKindSafe(payload.remoteJidAlt) : 'unknown';
+
+    // C5 & #25: Unresolved LID quarantine unless account explicitly opted in.
+    // A LID+LID pair is still unresolved; require `altKind === 'pn'`.
+    if (remoteKind === 'lid' && altKind !== 'pn' && !account.allowUnresolvedLidAutoAlias) {
+      return null;
+    }
+
+    // M3: Per-account and rolling hourly DoS caps.
+    const autoCount = this.store.aliases.countAutoByAccount(account.id);
+    if (autoCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'account_cap', {
+        autoAliasCount: autoCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      });
+      return null;
+    }
+    const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
+    const hourlyCount = this.store.aliases.countAutoCreatedSince(account.id, oneHourAgoIso);
+    if (hourlyCount >= MAX_AUTO_ALIASES_PER_HOUR) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'hourly_cap', {
+        hourlyAutoAliasCount: hourlyCount,
+        hourlyAutoAliasCap: MAX_AUTO_ALIASES_PER_HOUR,
+      });
+      return null;
+    }
+
+    const normalizedRemote = normalizeJid(payload.remoteJid);
+    const normalizedAlt =
+      altValid && typeof payload.remoteJidAlt === 'string'
+        ? normalizeJid(payload.remoteJidAlt)
+        : undefined;
+
+    const aliasType: AliasType = remoteKind === 'group' ? 'group' : 'dm';
+    let primaryJid = normalizedRemote;
+    const altJids: string[] = [];
+    if (aliasType === 'dm' && normalizedAlt !== undefined && normalizedAlt !== normalizedRemote) {
+      if (remoteKind === 'lid' && altKind === 'pn') {
+        primaryJid = normalizedAlt;
+        altJids.push(normalizedRemote);
+      } else {
+        altJids.push(normalizedAlt);
+      }
+    }
+
+    const brokerHmacKey = this.store.brokerKeys.getOrCreateKey(AUTO_ALIAS_HMAC_KEY_NAME);
+
+    // R13: Deterministic HMAC auto-alias naming with 12 -> 16 -> 24 hex collision fallback.
+    for (const hexLength of AUTO_ALIAS_HEX_LENGTH_FALLBACKS) {
+      const candidateName = computeAutoAliasName(brokerHmacKey, account.id, primaryJid, hexLength);
+      if (this.store.aliases.getByName(account.id, candidateName) !== null) {
+        continue;
+      }
+      try {
+        return this.store.aliases.create({
+          accountId: account.id,
+          alias: candidateName,
+          jid: primaryJid,
+          ...(altJids.length > 0 ? { altJids } : {}),
+          type: aliasType,
+          // H5: Never set displayName from untrusted WhatsApp pushName.
+          displayName: candidateName,
+          allowlisted: false,
+          source: 'auto',
+        });
+      } catch (err) {
+        this.logger.warn(
+          {
+            accountId: account.id,
+            candidateName,
+            err: err instanceof Error ? err.message : 'unknown',
+          },
+          'Auto-alias creation attempt collided or failed; trying longer HMAC prefix',
+        );
+      }
+    }
+
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'auto_alias_name_collision',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: account.id,
+      metadata: { reason: 'hmac_collision_exhausted' },
+    });
+    return null;
+  }
+
+  private auditPurgedSelfChatAutoAliases(
+    accountId: string,
+    purgedAutoAliases: readonly {
+      readonly aliasId: string;
+      readonly alias: string;
+      readonly jid: string;
+      readonly purgedMessagesCount: number;
+    }[],
+    actorType: 'owner' | 'transport' | 'broker',
+    actorId: string,
+  ): void {
+    for (const purged of purgedAutoAliases) {
+      this.store.audit.append({
+        severity: 'high',
+        eventType: 'auto_alias_purged_self_chat',
+        actorType,
+        actorId,
+        accountId,
+        aliasId: purged.aliasId,
+        metadata: {
+          alias: purged.alias,
+          purgedMessagesCount: purged.purgedMessagesCount,
+        },
+      });
     }
   }
 
@@ -801,10 +1576,12 @@ export class BrokerCore {
     const alias = this.store.aliases.getById(item.aliasId);
     const policy = this.store.policies.getEffectivePolicy(item.accountId, item.aliasId);
     const mandate = item.mandateId !== null ? this.store.mandates.getById(item.mandateId) : null;
+    const elevationGrant =
+      item.elevationGrantId !== null ? this.store.elevations.getById(item.elevationGrantId) : null;
 
+    const nowMs = now !== undefined ? Date.parse(now) : Date.now();
     let mandateRateUsedInWindow: number | undefined;
     if (phase === 'claim' && mandate?.rateLimit !== null && mandate?.rateLimit !== undefined) {
-      const nowMs = now !== undefined ? Date.parse(now) : Date.now();
       const windowStartIso = new Date(
         nowMs - mandate.rateLimit.periodSeconds * 1000,
       ).toISOString();
@@ -815,6 +1592,24 @@ export class BrokerCore {
       );
     }
 
+    let elevationRateUsedInWindow: number | undefined;
+    if (
+      phase === 'claim' &&
+      elevationGrant?.rateLimit !== null &&
+      elevationGrant?.rateLimit !== undefined
+    ) {
+      const windowStartIso = new Date(
+        nowMs - elevationGrant.rateLimit.periodSeconds * 1000,
+      ).toISOString();
+      elevationRateUsedInWindow = this.store.outbox.countElevationUsageInWindow(
+        elevationGrant.id,
+        windowStartIso,
+        item.id,
+      );
+    }
+
+    const writeBlacklisted = this.isAliasWriteBlacklisted(item.accountId, item.tokenId, alias);
+
     const result = reevaluateOutboxAuthorization({
       phase,
       outbox: item,
@@ -824,6 +1619,9 @@ export class BrokerCore {
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandate,
       ...(mandateRateUsedInWindow !== undefined ? { mandateRateUsedInWindow } : {}),
+      elevationGrant,
+      ...(elevationRateUsedInWindow !== undefined ? { elevationRateUsedInWindow } : {}),
+      writeBlacklisted,
       ...(now !== undefined ? { now } : {}),
     });
 
@@ -1021,17 +1819,35 @@ export class BrokerCore {
 
     for (const outboxId of skippedOutboxIds) {
       const item = this.store.outbox.getById(outboxId);
-      if (item?.status !== 'queued' || item.mandateId === null) {
+      if (item?.status !== 'queued') {
         continue;
       }
-      const mandate = this.store.mandates.getById(item.mandateId);
-      if (mandate?.rateLimit === null || mandate?.rateLimit === undefined) {
+      let periodSeconds: number;
+      let oldestAt: string | null;
+
+      if (item.mandateId !== null) {
+        const mandate = this.store.mandates.getById(item.mandateId);
+        if (mandate?.rateLimit === null || mandate?.rateLimit === undefined) {
+          continue;
+        }
+        periodSeconds = mandate.rateLimit.periodSeconds;
+        const windowStartIso = new Date(nowMs - periodSeconds * 1000).toISOString();
+        oldestAt = this.store.outbox.getOldestActiveWindowEntryTime(mandate.id, windowStartIso);
+      } else if (item.elevationGrantId !== null) {
+        const grant = this.store.elevations.getById(item.elevationGrantId);
+        if (grant?.rateLimit === null || grant?.rateLimit === undefined) {
+          continue;
+        }
+        periodSeconds = grant.rateLimit.periodSeconds;
+        const windowStartIso = new Date(nowMs - periodSeconds * 1000).toISOString();
+        oldestAt = this.store.outbox.getOldestActiveElevationWindowEntryTime(
+          grant.id,
+          windowStartIso,
+        );
+      } else {
         continue;
       }
-      const windowStartIso = new Date(
-        nowMs - mandate.rateLimit.periodSeconds * 1000,
-      ).toISOString();
-      const oldestAt = this.store.outbox.getOldestActiveWindowEntryTime(mandate.id, windowStartIso);
+
       if (oldestAt === null) {
         earliestDelayMs =
           earliestDelayMs === null
@@ -1043,7 +1859,7 @@ export class BrokerCore {
       if (!Number.isFinite(oldestMs)) {
         continue;
       }
-      const expiresAtMs = oldestMs + mandate.rateLimit.periodSeconds * 1000;
+      const expiresAtMs = oldestMs + periodSeconds * 1000;
       const candidateDelay = Math.min(
         DEFERRED_DISPATCH_MAX_DELAY_MS,
         Math.max(
@@ -1170,14 +1986,63 @@ export class BrokerCore {
   // Owner Plane Operations (Tasks 6.1, 6.3, 6.4)
   // ==========================================================================
 
+  private computeAutoAliasState(account: AccountRecord): AutoAliasState {
+    const autoAliasCount = this.store.aliases.countAutoByAccount(account.id);
+    const eligibility = isAccountAutoAliasEligible(account);
+    if (account.readMode !== 'all_except_blacklist') {
+      return {
+        enabled: false,
+        disabledReason: null,
+        autoAliasCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      };
+    }
+    if (!eligibility.enabled) {
+      return {
+        enabled: false,
+        disabledReason: 'missing_self_identity',
+        autoAliasCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      };
+    }
+    if (autoAliasCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
+      return {
+        enabled: false,
+        disabledReason: 'cap_reached',
+        autoAliasCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      };
+    }
+    return {
+      enabled: true,
+      disabledReason: null,
+      autoAliasCount,
+      autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+    };
+  }
+
+  private withAutoAliasState(account: AccountRecord): Account {
+    return {
+      ...account,
+      autoAliasState: this.computeAutoAliasState(account),
+    };
+  }
+
   public getHealth(): BrokerHealthReport {
     const pragmas = this.store.getPragmaStatus();
     const mountInfo = this.store.database.mountInfo;
     const endpoints = this.slotRpc.listSlotEndpoints();
+    const accounts = this.store.accounts.list();
+    const autoAliasState: Record<string, AutoAliasState> = {};
+    for (const account of accounts) {
+      autoAliasState[account.id] = this.computeAutoAliasState(account);
+    }
 
     return {
       status: 'ok',
       stepUpEnrolled: this.stepUp.isEnrolled(),
+      capabilities: [...GATEWAY_CAPABILITIES],
+      autoAliasState,
       sqlite: {
         dbPath: this.store.database.dbPath,
         fstype: mountInfo.fstype,
@@ -1197,7 +2062,7 @@ export class BrokerCore {
 
   public ownerInit(input: {
     readonly bootstrapSecret: string;
-    readonly factor: StepUpFactorEnrollmentInput;
+    readonly factor: BrokerFactorEnrollmentInput;
   }): StepUpEnrollResponse {
     return this.stepUp.bootstrapInit(input);
   }
@@ -1212,12 +2077,44 @@ export class BrokerCore {
     return this.stepUp.createChallenge(input);
   }
 
+  public ownerGetStepUpChallengeDetails(challengeId: string): StepUpChallengeDetailsView {
+    return this.stepUp.getChallengeDetails(challengeId);
+  }
+
+  public ownerAssertStepUpChallenge(
+    challengeId: string,
+    assertion: WebAuthnAssertion,
+  ): StepUpAssertResponse {
+    return this.stepUp.assertChallenge(challengeId, assertion);
+  }
+
+  public ownerCreatePasskeyPopChallenge(input: {
+    readonly publicKeySpkiBase64?: string;
+    readonly publicKeySpkiSha256?: string;
+    readonly coseAlgorithm?: WebAuthnCoseAlgorithm;
+    readonly rpId: string;
+  }): PasskeyPopChallengeResponse {
+    return this.stepUp.createPasskeyPopChallenge(input);
+  }
+
+  public ownerListStepUpFactors(includeRevoked = false): StepUpFactorPublicView[] {
+    return this.stepUp.listFactors(includeRevoked);
+  }
+
   public ownerEnrollStepUpFactor(input: {
-    readonly factor: StepUpFactorEnrollmentInput;
-    readonly deactivateExisting?: boolean;
+    readonly factor: BrokerFactorEnrollmentInput;
+    readonly deactivateExisting: boolean;
+    readonly passphraseSaltHex?: string;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): StepUpEnrollResponse {
     return this.stepUp.enrollFactorWithStepUp(input);
+  }
+
+  public ownerRevokeStepUpFactor(input: {
+    readonly factorId: string;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): { readonly factor: StepUpFactorPublicView } {
+    return this.stepUp.revokeFactorWithStepUp(input);
   }
 
   public ownerAddAccount(input: {
@@ -1286,6 +2183,9 @@ export class BrokerCore {
     readonly accountId: string;
     readonly displayName?: string;
     readonly role?: AccountRole;
+    readonly readMode?: AccountReadMode;
+    readonly allowUnresolvedLidAutoAlias?: boolean;
+    readonly purgeAutoAliases?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): Account {
     const normalizedDisplayName = input.displayName?.trim();
@@ -1295,39 +2195,97 @@ export class BrokerCore {
       });
     }
     const normalizedRole = input.role !== undefined ? normalizeAccountRole(input.role) : undefined;
-    if (normalizedDisplayName === undefined && normalizedRole === undefined) {
+    const normalizedReadMode =
+      input.readMode !== undefined ? normalizeAccountReadMode(input.readMode) : undefined;
+
+    if (
+      normalizedDisplayName === undefined &&
+      normalizedRole === undefined &&
+      normalizedReadMode === undefined &&
+      input.allowUnresolvedLidAutoAlias === undefined &&
+      input.purgeAutoAliases === undefined
+    ) {
       throw new GatewayError(
         'ERR_VALIDATION',
-        'Account update requires at least one of displayName or role',
+        'Account update requires at least one updatable field',
       );
     }
 
-    const canonicalParams: Record<string, unknown> = { accountId: input.accountId };
-    if (normalizedDisplayName !== undefined) {
-      canonicalParams.displayName = normalizedDisplayName;
-    }
-    if (normalizedRole !== undefined) {
-      canonicalParams.role = normalizedRole;
-    }
+    const existingBeforeStepUp = this.store.accounts.getById(input.accountId);
 
-    this.stepUp.verifyOperationStepUp({
-      operation: 'account:update',
-      params: canonicalParams,
-      stepUp: input.stepUp,
-    });
+    const isWideningOrDestructive =
+      normalizedReadMode === 'all_except_blacklist' ||
+      input.allowUnresolvedLidAutoAlias === true ||
+      input.purgeAutoAliases === true ||
+      (normalizedRole !== undefined && normalizedRole !== existingBeforeStepUp?.role);
+
+    const isStrictlyNarrowing =
+      !isWideningOrDestructive &&
+      normalizedDisplayName === undefined &&
+      normalizedRole === undefined &&
+      (normalizedReadMode === 'whitelist' || input.allowUnresolvedLidAutoAlias === false);
+
+    if (!isStrictlyNarrowing) {
+      const canonicalParams: Record<string, unknown> = { accountId: input.accountId };
+      if (normalizedDisplayName !== undefined) {
+        canonicalParams.displayName = normalizedDisplayName;
+      }
+      if (normalizedRole !== undefined) {
+        canonicalParams.role = normalizedRole;
+      }
+      if (normalizedReadMode !== undefined) {
+        canonicalParams.readMode = normalizedReadMode;
+      }
+      if (input.allowUnresolvedLidAutoAlias !== undefined) {
+        canonicalParams.allowUnresolvedLidAutoAlias = input.allowUnresolvedLidAutoAlias;
+      }
+      if (input.purgeAutoAliases !== undefined) {
+        canonicalParams.purgeAutoAliases = input.purgeAutoAliases;
+      }
+
+      this.stepUp.verifyOperationStepUp({
+        operation: 'account:update',
+        params: canonicalParams,
+        stepUp: input.stepUp,
+      });
+    }
 
     const existing = this.store.accounts.getById(input.accountId);
     if (existing === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
     }
 
-    const updated = this.store.accounts.update(input.accountId, {
-      ...(normalizedDisplayName !== undefined ? { displayName: normalizedDisplayName } : {}),
-      ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
-    });
+    const { updated, purgedAutoAliasCount, purgedAutoMessagesCount } =
+      this.store.database.transaction(() => {
+        const nextAccount = this.store.accounts.update(input.accountId, {
+          ...(normalizedDisplayName !== undefined ? { displayName: normalizedDisplayName } : {}),
+          ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
+          ...(normalizedReadMode !== undefined ? { readMode: normalizedReadMode } : {}),
+          ...(input.allowUnresolvedLidAutoAlias !== undefined
+            ? { allowUnresolvedLidAutoAlias: input.allowUnresolvedLidAutoAlias }
+            : {}),
+        });
+        let deletedAliases = 0;
+        let deletedMessages = 0;
+        if (input.purgeAutoAliases === true) {
+          const purgeResult = this.store.aliases.deleteAutoByAccount(input.accountId);
+          deletedAliases = purgeResult.deletedAliasIds.length;
+          deletedMessages = purgeResult.deletedMessagesCount;
+        }
+        return {
+          updated: nextAccount,
+          purgedAutoAliasCount: deletedAliases,
+          purgedAutoMessagesCount: deletedMessages,
+        };
+      });
 
     this.store.audit.append({
-      severity: existing.role !== updated.role ? 'warn' : 'info',
+      severity:
+        existing.role !== updated.role ||
+        existing.readMode !== updated.readMode ||
+        input.purgeAutoAliases === true
+          ? 'warn'
+          : 'info',
       eventType: 'account_updated',
       actorType: 'owner',
       actorId: 'owner',
@@ -1335,11 +2293,17 @@ export class BrokerCore {
       metadata: {
         previousRole: existing.role,
         role: updated.role,
+        previousReadMode: existing.readMode,
+        readMode: updated.readMode,
+        allowUnresolvedLidAutoAlias: updated.allowUnresolvedLidAutoAlias,
         displayNameChanged: existing.displayName !== updated.displayName,
+        ...(input.purgeAutoAliases === true
+          ? { purgedAutoAliasCount, purgedAutoMessagesCount }
+          : {}),
       },
     });
 
-    return updated;
+    return this.withAutoAliasState(updated);
   }
 
   public ownerListKnownChats(accountId: string): OwnerChatsListResponse {
@@ -1494,7 +2458,7 @@ export class BrokerCore {
     readonly slots: readonly (SlotEndpointInfo & { readonly accountId: string | null })[];
   } {
     return {
-      accounts: this.store.accounts.list(),
+      accounts: this.store.accounts.list().map((a) => this.withAutoAliasState(a)),
       slots: this.slotRpc.listSlotEndpoints().map((ep) => ({
         ...ep,
         accountId: this.store.accounts.getBySlotId(ep.slotId)?.id ?? null,
@@ -1507,13 +2471,50 @@ export class BrokerCore {
     readonly pnJid?: string | null;
     readonly lidJid?: string | null;
     readonly status?: Account['status'];
+    readonly stepUp?: StepUpCredentialInput | undefined;
   }): Account {
-    return this.store.accounts.update(input.accountId, {
-      ...(input.pnJid !== undefined ? { pnJid: input.pnJid } : {}),
-      ...(input.lidJid !== undefined ? { lidJid: input.lidJid } : {}),
-      ...(input.status !== undefined ? { status: input.status } : {}),
-      ...(input.status === 'connected' ? { linkedAt: new Date().toISOString() } : {}),
+    const canonicalParams: Record<string, unknown> = { accountId: input.accountId };
+    if (input.pnJid !== undefined) {
+      canonicalParams.pnJid = input.pnJid;
+    }
+    if (input.lidJid !== undefined) {
+      canonicalParams.lidJid = input.lidJid;
+    }
+    if (input.status !== undefined) {
+      canonicalParams.status = input.status;
+    }
+
+    this.stepUp.verifyOperationStepUp({
+      operation: 'account:identity',
+      params: canonicalParams,
+      stepUp: input.stepUp,
     });
+
+    const { account: updated, purgedAutoAliases } = this.store.accounts.updateWithSelfChatPurge(
+      input.accountId,
+      {
+        ...(input.pnJid !== undefined ? { pnJid: input.pnJid } : {}),
+        ...(input.lidJid !== undefined ? { lidJid: input.lidJid } : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.status === 'connected' ? { linkedAt: new Date().toISOString() } : {}),
+      },
+    );
+
+    this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'owner', 'owner');
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'account_identity_updated',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: updated.id,
+      metadata: {
+        hasPnJid: updated.pnJid !== null,
+        hasLidJid: updated.lidJid !== null,
+        status: updated.status,
+      },
+    });
+
+    return this.withAutoAliasState(updated);
   }
 
   public async ownerStartAccountLink(input: {
@@ -1614,6 +2615,7 @@ export class BrokerCore {
   }
 
   public ownerAddAlias(input: {
+    readonly id?: string;
     readonly accountId: string;
     readonly alias: string;
     readonly jid: string;
@@ -1636,6 +2638,9 @@ export class BrokerCore {
       displayName: input.displayName,
       allowlisted: input.allowlisted,
     };
+    if (input.id !== undefined) {
+      canonicalParams.id = input.id;
+    }
     if (normalizedAltJids !== undefined) {
       canonicalParams.altJids = normalizedAltJids;
     }
@@ -1646,18 +2651,41 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    return this.addAliasNoStepUp({
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      accountId: input.accountId,
+      alias: input.alias,
+      normalizedJid,
+      ...(normalizedAltJids !== undefined ? { normalizedAltJids } : {}),
+      type: input.type,
+      displayName: input.displayName,
+      allowlisted: input.allowlisted,
+    });
+  }
+
+  private addAliasNoStepUp(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly alias: string;
+    readonly normalizedJid: string;
+    readonly normalizedAltJids?: readonly string[];
+    readonly type: AliasType;
+    readonly displayName: string;
+    readonly allowlisted: boolean;
+  }): Alias {
     const account = this.store.accounts.getById(input.accountId);
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
     }
     const validatedJids = validateAndNormalizeAliasJids({
       type: input.type,
-      jid: normalizedJid,
-      ...(normalizedAltJids !== undefined ? { altJids: normalizedAltJids } : {}),
+      jid: input.normalizedJid,
+      ...(input.normalizedAltJids !== undefined ? { altJids: input.normalizedAltJids } : {}),
       selfIdentities: { pnJid: account.pnJid, lidJid: account.lidJid },
     });
 
     const created = this.store.aliases.create({
+      ...(input.id !== undefined ? { id: input.id } : {}),
       accountId: input.accountId,
       alias: input.alias,
       jid: validatedJids.jid,
@@ -1726,16 +2754,36 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    return this.updateAliasNoStepUp({
+      aliasId: input.aliasId,
+      ...(input.alias !== undefined ? { alias: input.alias } : {}),
+      ...(normalizedJid !== undefined ? { normalizedJid } : {}),
+      ...(normalizedAltJids !== undefined ? { normalizedAltJids } : {}),
+      ...(input.type !== undefined ? { type: input.type } : {}),
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+      ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
+    });
+  }
+
+  private updateAliasNoStepUp(input: {
+    readonly aliasId: string;
+    readonly alias?: string;
+    readonly normalizedJid?: string;
+    readonly normalizedAltJids?: readonly string[];
+    readonly type?: AliasType;
+    readonly displayName?: string;
+    readonly allowlisted?: boolean;
+  }): Alias {
     const existing = this.store.aliases.getById(input.aliasId);
     if (existing === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Alias '${input.aliasId}' not found`);
     }
     const account = this.store.accounts.getById(existing.accountId);
     const effectiveType = input.type ?? existing.type;
-    const effectiveJid = normalizedJid ?? existing.jid;
-    const effectiveAltJids = normalizedAltJids ?? existing.altJids ?? [];
+    const effectiveJid = input.normalizedJid ?? existing.jid;
+    const effectiveAltJids = input.normalizedAltJids ?? existing.altJids ?? [];
 
-    let validatedAltJids: readonly string[] | undefined = normalizedAltJids;
+    let validatedAltJids: readonly string[] | undefined = input.normalizedAltJids;
     if (account !== null) {
       const validated = validateAndNormalizeAliasJids({
         type: effectiveType,
@@ -1743,36 +2791,73 @@ export class BrokerCore {
         altJids: effectiveAltJids,
         selfIdentities: { pnJid: account.pnJid, lidJid: account.lidJid },
       });
-      if (normalizedAltJids !== undefined) {
+      if (input.normalizedAltJids !== undefined) {
         validatedAltJids = validated.altJids;
       }
     }
 
-    const updated = this.store.aliases.update(input.aliasId, {
-      ...(input.alias !== undefined ? { alias: input.alias } : {}),
-      ...(normalizedJid !== undefined ? { jid: normalizedJid } : {}),
-      ...(validatedAltJids !== undefined ? { altJids: validatedAltJids } : {}),
-      ...(input.type !== undefined ? { type: input.type } : {}),
-      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
-      ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
-    });
+    const promotingAutoToOwner = existing.source === 'auto';
 
-    this.store.audit.append({
-      severity: 'info',
-      eventType: 'alias_updated',
-      actorType: 'owner',
-      actorId: 'owner',
-      accountId: updated.accountId,
-      aliasId: updated.id,
-      metadata: {
-        alias: updated.alias,
-        type: updated.type,
-        allowlisted: updated.allowlisted,
-        altJidCount: updated.altJids?.length ?? 0,
-      },
-    });
+    return this.store.database.transaction(() => {
+      const updated = this.store.aliases.update(input.aliasId, {
+        ...(input.alias !== undefined ? { alias: input.alias } : {}),
+        ...(input.normalizedJid !== undefined ? { jid: input.normalizedJid } : {}),
+        ...(validatedAltJids !== undefined ? { altJids: validatedAltJids } : {}),
+        ...(input.type !== undefined ? { type: input.type } : {}),
+        ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+        ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
+        ...(promotingAutoToOwner ? { source: 'owner', promoteToOwner: true } : {}),
+      });
 
-    return updated;
+      const prevJids = new Set([existing.jid, ...(existing.altJids ?? [])]);
+      const nextJids = new Set([updated.jid, ...(updated.altJids ?? [])]);
+      const jidsChanged =
+        prevJids.size !== nextJids.size || [...prevJids].some((j) => !nextJids.has(j));
+
+      const revokedAutoMandateIds: string[] = [];
+      const revokedElevationGrantIds: string[] = [];
+
+      // H2: If JID or altJids mutated, atomically revoke active auto-approval mandates
+      // and active elevation grants referencing this alias.
+      if (jidsChanged) {
+        const activeMandates = this.store.mandates.listByAccount(existing.accountId, {
+          includeInactive: false,
+        });
+        for (const mandate of activeMandates) {
+          if (mandate.approvalMode === 'auto' && mandate.aliasIds.includes(existing.id)) {
+            this.store.mandates.revoke(mandate.id);
+            revokedAutoMandateIds.push(mandate.id);
+          }
+        }
+        const revokedGrants = this.store.elevations.revokeByAliasId(existing.accountId, existing.id);
+        for (const grant of revokedGrants) {
+          revokedElevationGrantIds.push(grant.id);
+        }
+      }
+
+      this.store.audit.append({
+        severity:
+          revokedAutoMandateIds.length > 0 || revokedElevationGrantIds.length > 0 ? 'high' : 'info',
+        eventType: 'alias_updated',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId: updated.accountId,
+        aliasId: updated.id,
+        metadata: {
+          alias: updated.alias,
+          type: updated.type,
+          source: updated.source,
+          promotedFromAuto: promotingAutoToOwner,
+          allowlisted: updated.allowlisted,
+          altJidCount: updated.altJids?.length ?? 0,
+          jidsChanged,
+          ...(revokedAutoMandateIds.length > 0 ? { revokedAutoMandateIds } : {}),
+          ...(revokedElevationGrantIds.length > 0 ? { revokedElevationGrantIds } : {}),
+        },
+      });
+
+      return updated;
+    });
   }
 
   public ownerRemoveAlias(input: {
@@ -1834,6 +2919,16 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    return this.setPolicyNoStepUp(input);
+  }
+
+  private setPolicyNoStepUp(input: {
+    readonly accountId: string;
+    readonly aliasId?: string | null;
+    readonly profiles: readonly PolicyProfile[];
+    readonly approvalDefault?: MandateApprovalMode;
+    readonly quotas?: PolicyQuotas;
+  }): PolicyRecord {
     const record = this.store.policies.upsert({
       accountId: input.accountId,
       aliasId: input.aliasId ?? null,
@@ -1872,6 +2967,7 @@ export class BrokerCore {
   }
 
   public ownerCreateMandateWithPolicy(input: {
+    readonly id?: string;
     readonly accountId: string;
     readonly tokenIds: readonly string[];
     readonly aliasIds: readonly string[];
@@ -1894,6 +2990,9 @@ export class BrokerCore {
       expiresAt: input.expiresAt,
       approvalMode,
     };
+    if (input.id !== undefined) {
+      canonicalParams.id = input.id;
+    }
     if (input.rateLimit !== undefined) {
       canonicalParams.rateLimit = input.rateLimit;
     }
@@ -1910,6 +3009,23 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    return this.createMandateNoStepUp(input);
+  }
+
+  private createMandateNoStepUp(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenIds: readonly string[];
+    readonly aliasIds: readonly string[];
+    readonly actions: readonly MandateAction[];
+    readonly budgetTotal: number;
+    readonly expiresAt: string;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+  }): OwnerMandateMutationResponse & { readonly warnings: readonly PersonalAccountWarningCode[] } {
+    const approvalMode = input.approvalMode ?? 'required';
     const account = this.store.accounts.getById(input.accountId);
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
@@ -1946,6 +3062,7 @@ export class BrokerCore {
     }
 
     const mandate = this.store.mandates.create({
+      ...(input.id !== undefined ? { id: input.id } : {}),
       accountId: input.accountId,
       tokenIds: input.tokenIds,
       aliasIds: prepared.aliasIds,
@@ -1999,6 +3116,7 @@ export class BrokerCore {
   }
 
   public ownerRenewMandateWithPolicy(input: {
+    readonly id?: string;
     readonly previousMandateId: string;
     readonly tokenIds?: readonly string[];
     readonly aliasIds?: readonly string[];
@@ -2017,6 +3135,9 @@ export class BrokerCore {
       previousMandateId: input.previousMandateId,
       expiresAt: input.expiresAt,
     };
+    if (input.id !== undefined) {
+      canonicalParams.id = input.id;
+    }
     if (input.tokenIds !== undefined) {
       canonicalParams.tokenIds = [...input.tokenIds];
     }
@@ -2054,6 +3175,24 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    return this.renewMandateNoStepUp(input);
+  }
+
+  private renewMandateNoStepUp(input: {
+    readonly id?: string;
+    readonly previousMandateId: string;
+    readonly tokenIds?: readonly string[];
+    readonly aliasIds?: readonly string[];
+    readonly actions?: readonly MandateAction[];
+    readonly budgetTotal?: number;
+    readonly expiresAt: string;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly rateLimit?: MandateRateLimit | null;
+    readonly clearRateLimit?: boolean;
+    readonly revokePrevious?: boolean;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+  }): OwnerMandateMutationResponse & { readonly warnings: readonly PersonalAccountWarningCode[] } {
     if (input.clearRateLimit === true && input.rateLimit !== undefined) {
       throw new GatewayError(
         'ERR_VALIDATION',
@@ -2110,6 +3249,7 @@ export class BrokerCore {
     }
 
     const mandate = this.store.mandates.renew({
+      ...(input.id !== undefined ? { id: input.id } : {}),
       previousMandateId: input.previousMandateId,
       ...(input.tokenIds !== undefined ? { tokenIds: input.tokenIds } : {}),
       ...(input.aliasIds !== undefined ? { aliasIds: prepared.aliasIds } : {}),
@@ -2211,6 +3351,7 @@ export class BrokerCore {
   }
 
   public ownerIssueToken(input: {
+    readonly id?: string;
     readonly name: string;
     readonly accountIds: readonly string[];
     readonly scopes: readonly TokenScope[];
@@ -2218,8 +3359,12 @@ export class BrokerCore {
     readonly readAliasIds?: readonly string[] | null;
     readonly identityAliasIds?: readonly string[] | null;
     readonly replacesTokenId?: string;
+    readonly permissionTier?: PermissionTier | null;
+    readonly revealTokens?: boolean;
+    readonly viaOwnerHttpBridge?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
-  }): { readonly token: string; readonly record: RedactedTokenView } {
+  }): { readonly token: string | null; readonly tokenRedacted?: boolean; readonly record: RedactedTokenView } {
+    validateTokenScopesForTier(input.scopes, input.permissionTier);
     const grants = validateTokenAliasGrants(input.readAliasIds, input.identityAliasIds);
     const canonicalParams: Record<string, unknown> = {
       name: input.name,
@@ -2227,6 +3372,9 @@ export class BrokerCore {
       scopes: [...input.scopes],
       expiresAt: input.expiresAt ?? null,
     };
+    if (input.id !== undefined) {
+      canonicalParams.id = input.id;
+    }
     if (input.readAliasIds !== undefined) {
       canonicalParams.readAliasIds =
         grants.readAliasIds !== null ? [...grants.readAliasIds] : null;
@@ -2238,6 +3386,12 @@ export class BrokerCore {
     if (input.replacesTokenId !== undefined) {
       canonicalParams.replacesTokenId = input.replacesTokenId;
     }
+    if (input.permissionTier !== undefined) {
+      canonicalParams.permissionTier = input.permissionTier;
+    }
+    if (input.revealTokens !== undefined) {
+      canonicalParams.revealTokens = input.revealTokens;
+    }
 
     this.stepUp.verifyOperationStepUp({
       operation: 'token:issue',
@@ -2245,6 +3399,46 @@ export class BrokerCore {
       stepUp: input.stepUp,
     });
 
+    const issued = this.issueTokenNoStepUp({
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      name: input.name,
+      accountIds: input.accountIds,
+      scopes: input.scopes,
+      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+      ...(input.readAliasIds !== undefined ? { readAliasIds: grants.readAliasIds } : {}),
+      ...(input.identityAliasIds !== undefined
+        ? { identityAliasIds: grants.identityAliasIds }
+        : {}),
+      ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
+      ...(input.permissionTier !== undefined ? { permissionTier: input.permissionTier } : {}),
+    });
+
+    // R10: Redact plaintext tokens over OwnerHttpBridge unless revealTokens === true.
+    if (input.viaOwnerHttpBridge === true && input.revealTokens !== true) {
+      return {
+        token: null,
+        tokenRedacted: true,
+        record: issued.record,
+      };
+    }
+
+    return issued;
+  }
+
+  private issueTokenNoStepUp(input: {
+    readonly id?: string;
+    readonly name: string;
+    readonly accountIds: readonly string[];
+    readonly scopes: readonly TokenScope[];
+    readonly expiresAt?: string | null;
+    readonly readAliasIds?: readonly string[] | null;
+    readonly identityAliasIds?: readonly string[] | null;
+    readonly replacesTokenId?: string;
+    readonly permissionTier?: PermissionTier | null;
+  }): { readonly token: string; readonly record: RedactedTokenView } {
+    const grants = validateTokenAliasGrants(input.readAliasIds, input.identityAliasIds);
+
+    let effectivePermissionTier: PermissionTier | null | undefined = input.permissionTier;
     if (input.replacesTokenId !== undefined) {
       const replaced = this.store.tokens.getById(input.replacesTokenId);
       if (replaced === null) {
@@ -2254,10 +3448,19 @@ export class BrokerCore {
           { field: 'replacesTokenId' },
         );
       }
+      if (
+        effectivePermissionTier === undefined &&
+        replaced.permissionTier !== null &&
+        resolvePermissionTierRank(replaced.permissionTier) <= PERMISSION_TIER_RANK.L3
+      ) {
+        effectivePermissionTier = replaced.permissionTier;
+      }
     }
+    validateTokenScopesForTier(input.scopes, effectivePermissionTier);
 
     const generated = generateCapabilityToken();
     let created = this.store.tokens.create({
+      ...(input.id !== undefined ? { id: input.id } : {}),
       name: input.name,
       tokenHash: generated.tokenHash,
       scopes: input.scopes,
@@ -2267,12 +3470,28 @@ export class BrokerCore {
         ? { identityAliasIds: grants.identityAliasIds }
         : {}),
       ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
+      ...(input.permissionTier !== undefined ? { permissionTier: input.permissionTier } : {}),
       expiresAt: input.expiresAt ?? null,
     });
 
     // Enforce fail-closed policy-guard taint rule (covers `read`, `mandates:read`, `media:download`).
     if (shouldTaintOnIssuance(created.scopes) && !created.tainted) {
       created = this.store.tokens.markTainted(created.id);
+    }
+
+    // R7: Emit warn audit event when permissionTier is omitted on new token issuance.
+    if (created.permissionTier === null) {
+      this.store.audit.append({
+        severity: 'warn',
+        eventType: 'token_issued_without_tier',
+        actorType: 'owner',
+        actorId: 'owner',
+        metadata: {
+          tokenId: created.id,
+          name: created.name,
+          scopes: created.scopes,
+        },
+      });
     }
 
     this.store.audit.append({
@@ -2288,6 +3507,7 @@ export class BrokerCore {
         readAliasIds: created.readAliasIds,
         identityAliasIds: created.identityAliasIds,
         principalId: created.principalId,
+        permissionTier: created.permissionTier,
         ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
         tainted: created.tainted,
       },
@@ -2303,37 +3523,586 @@ export class BrokerCore {
     return this.store.tokens.list().map(toRedactedTokenView);
   }
 
+  public ownerUpdateTokenTier(input: {
+    readonly tokenId: string;
+    readonly permissionTier: PermissionTier;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): {
+    readonly token: RedactedTokenView;
+    readonly cancelledOutboxCount: number;
+    readonly abortedWaiters: number;
+  } {
+    const validatedTier = PermissionTierSchema.parse(input.permissionTier);
+    const existing = this.store.tokens.getById(input.tokenId);
+    if (existing === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${input.tokenId}' not found`);
+    }
+
+    // R7: Legacy null ranks as L3; upgrades are step-up gated, downgrades/same are ungated.
+    const upgrade = isTierUpgrade(existing.permissionTier, validatedTier);
+    if (upgrade) {
+      this.stepUp.verifyOperationStepUp({
+        operation: 'token:update_tier',
+        params: {
+          tokenId: input.tokenId,
+          permissionTier: validatedTier,
+        },
+        stepUp: input.stepUp,
+      });
+    }
+
+    let cancelledOutboxCount = 0;
+    let abortedWaiters = 0;
+    const updated = this.store.database.transaction(() => {
+      const nextToken = this.store.tokens.updatePermissionTier(input.tokenId, validatedTier);
+      if (validatedTier === 'L0') {
+        const cancelled = this.store.outbox.cancelPendingAndQueuedByToken(
+          input.tokenId,
+          'policy_reeval',
+        );
+        cancelledOutboxCount = cancelled.length;
+      }
+      return nextToken;
+    });
+
+    // L8: Immediately abort active wa_messages_wait waiters when locking to L0.
+    if (validatedTier === 'L0') {
+      abortedWaiters = this.store.waitBus.abortWaitersForToken(
+        input.tokenId,
+        new GatewayError('ERR_POLICY_DENIED', 'Token was locked at permission tier L0'),
+      );
+    }
+
+    this.store.audit.append({
+      severity: validatedTier === 'L0' || upgrade ? 'warn' : 'info',
+      eventType: 'token_tier_updated',
+      actorType: 'owner',
+      actorId: 'owner',
+      metadata: {
+        tokenId: updated.id,
+        previousTier: existing.permissionTier,
+        permissionTier: updated.permissionTier,
+        upgrade,
+        cancelledOutboxCount,
+        abortedWaiters,
+      },
+    });
+
+    return {
+      token: toRedactedTokenView(updated),
+      cancelledOutboxCount,
+      abortedWaiters,
+    };
+  }
+
   public ownerRevokeToken(tokenId: string): RedactedTokenView {
-    const revoked = this.store.tokens.revoke(tokenId);
+    const { revoked, cancelledOutboxCount } = this.store.database.transaction(() => {
+      const next = this.store.tokens.revoke(tokenId);
+      const cancelled = this.store.outbox.cancelPendingAndQueuedByToken(tokenId, 'policy_reeval');
+      return { revoked: next, cancelledOutboxCount: cancelled.length };
+    });
+
+    // L8: Immediately abort active wa_messages_wait waiters on token revocation.
+    const abortedWaiters = this.store.waitBus.abortWaitersForToken(
+      tokenId,
+      new GatewayError('ERR_UNAUTHORIZED', 'Capability token was revoked'),
+    );
+
     this.store.audit.append({
       severity: 'warn',
       eventType: 'token_revoked',
       actorType: 'owner',
       actorId: 'owner',
-      metadata: { tokenId: revoked.id, name: revoked.name },
+      metadata: {
+        tokenId: revoked.id,
+        name: revoked.name,
+        cancelledOutboxCount,
+        abortedWaiters,
+      },
     });
     return toRedactedTokenView(revoked);
+  }
+
+  public ownerAddBlacklist(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenId?: string | null;
+    readonly aliasId?: string | null;
+    readonly jids?: readonly string[];
+    readonly scope: BlacklistScope;
+    readonly reason?: string;
+    readonly purge?: boolean;
+    readonly stepUp?: StepUpCredentialInput | undefined;
+  }): { readonly blacklist: ChatBlacklistEntry; readonly purgedMessagesCount?: number } {
+    const scope = BlacklistScopeSchema.parse(input.scope);
+
+    // #26: Reject account-wide message purge when combined with a token-scoped blacklist.
+    if (input.purge === true && input.tokenId !== undefined && input.tokenId !== null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot purge account history for a token-scoped blacklist',
+        { fields: ['purge', 'tokenId'] },
+      );
+    }
+
+    // R3 & #5: Tombstone add is ungated (rate-limited 30/10m per account); explicit hard purge
+    // requires dedicated `'blacklist:purge'` step-up confirmation.
+    if (input.purge === true) {
+      const canonicalParams: Record<string, unknown> = {
+        accountId: input.accountId,
+        scope,
+        purge: true,
+      };
+      if (input.id !== undefined) {
+        canonicalParams.id = input.id;
+      }
+      if (input.tokenId !== undefined) {
+        canonicalParams.tokenId = input.tokenId;
+      }
+      if (input.aliasId !== undefined) {
+        canonicalParams.aliasId = input.aliasId;
+      }
+      if (input.jids !== undefined) {
+        canonicalParams.jids = input.jids.map((j) => normalizeJid(j));
+      }
+      if (input.reason !== undefined) {
+        canonicalParams.reason = input.reason;
+      }
+      this.stepUp.verifyOperationStepUp({
+        operation: 'blacklist:purge',
+        params: canonicalParams,
+        stepUp: input.stepUp,
+      });
+    }
+
+    return this.addBlacklistNoStepUp({
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      accountId: input.accountId,
+      ...(input.tokenId !== undefined ? { tokenId: input.tokenId } : {}),
+      ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
+      ...(input.jids !== undefined ? { jids: input.jids } : {}),
+      scope,
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.purge !== undefined ? { purge: input.purge } : {}),
+    });
+  }
+
+  private addBlacklistNoStepUp(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenId?: string | null;
+    readonly aliasId?: string | null;
+    readonly jids?: readonly string[];
+    readonly scope: BlacklistScope;
+    readonly reason?: string;
+    readonly purge?: boolean;
+  }): { readonly blacklist: ChatBlacklistRecord; readonly purgedMessagesCount?: number } {
+    if (input.purge === true && input.tokenId !== undefined && input.tokenId !== null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot purge account history for a token-scoped blacklist',
+        { fields: ['purge', 'tokenId'] },
+      );
+    }
+
+    const windowStartIso = new Date(Date.now() - BLACKLIST_ADD_RATE_LIMIT_WINDOW_MS).toISOString();
+    const recentCount = this.store.blacklists.countCreatedSince(input.accountId, windowStartIso);
+    if (recentCount >= BLACKLIST_ADD_RATE_LIMIT_MAX) {
+      throw new GatewayError(
+        'ERR_RATE_LIMITED',
+        `Blacklist add rate limit exceeded (max ${BLACKLIST_ADD_RATE_LIMIT_MAX} per 10 minutes per account)`,
+        { accountId: input.accountId, limit: BLACKLIST_ADD_RATE_LIMIT_MAX },
+      );
+    }
+
+    return this.store.database.transaction(() => {
+      const blacklist = this.store.blacklists.create({
+        ...(input.id !== undefined ? { id: input.id } : {}),
+        accountId: input.accountId,
+        ...(input.tokenId !== undefined ? { tokenId: input.tokenId } : {}),
+        ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
+        ...(input.jids !== undefined ? { jids: input.jids } : {}),
+        scope: input.scope,
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+
+      let purgedMessagesCount: number | undefined;
+      if (input.purge === true && (blacklist.scope === 'read' || blacklist.scope === 'both')) {
+        const matchingAliasIds = new Set<string>();
+        const rawTargetJids: string[] = [...blacklist.jids];
+        if (blacklist.aliasId !== null) {
+          matchingAliasIds.add(blacklist.aliasId);
+          const targetAlias = this.store.aliases.getById(blacklist.aliasId);
+          if (targetAlias !== null) {
+            rawTargetJids.push(targetAlias.jid, ...(targetAlias.altJids ?? []));
+          }
+        }
+        const relatedJids = this.store.jidPairs.resolveRelatedJids(
+          blacklist.accountId,
+          rawTargetJids,
+        );
+        for (const jid of relatedJids) {
+          const alias = this.store.aliases.getByJid(blacklist.accountId, jid);
+          if (alias !== null) {
+            matchingAliasIds.add(alias.id);
+          }
+        }
+        // #2, #8, #11: Delete BOTH chat rows AND participant-authored group rows (by aliasId
+        // and normalized participant_jid) without NULLing participant_alias_id or advancing min_retained_seq.
+        purgedMessagesCount = this.store.messages.purgeForBlacklist(blacklist.accountId, {
+          aliasIds: [...matchingAliasIds],
+          participantJids: relatedJids,
+        });
+      }
+
+      this.store.audit.append({
+        severity: input.purge === true ? 'warn' : 'info',
+        eventType: 'blacklist_added',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId: blacklist.accountId,
+        aliasId: blacklist.aliasId,
+        metadata: {
+          blacklistId: blacklist.id,
+          scope: blacklist.scope,
+          tokenId: blacklist.tokenId,
+          jidCount: blacklist.jids.length,
+          ...(purgedMessagesCount !== undefined ? { purgedMessagesCount } : {}),
+        },
+      });
+
+      return {
+        blacklist,
+        ...(purgedMessagesCount !== undefined ? { purgedMessagesCount } : {}),
+      };
+    });
+  }
+
+  public ownerListBlacklists(options?: {
+    readonly accountId?: string;
+    readonly tokenId?: string | null;
+    readonly scope?: BlacklistScope;
+    readonly includeRevoked?: boolean;
+  }): ChatBlacklistEntry[] {
+    return this.store.blacklists.list(options);
+  }
+
+  public ownerRevokeBlacklist(input: {
+    readonly blacklistId: string;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): ChatBlacklistEntry {
+    this.stepUp.verifyOperationStepUp({
+      operation: 'blacklist:remove',
+      params: { blacklistId: input.blacklistId },
+      stepUp: input.stepUp,
+    });
+
+    const revoked = this.store.blacklists.revoke(input.blacklistId);
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'blacklist_revoked',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: revoked.accountId,
+      aliasId: revoked.aliasId,
+      metadata: {
+        blacklistId: revoked.id,
+        scope: revoked.scope,
+        tokenId: revoked.tokenId,
+      },
+    });
+    return revoked;
+  }
+
+  public ownerGrantElevation(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenId: string;
+    readonly actions: readonly ElevationAction[];
+    readonly targetMode?: ElevationTargetMode;
+    readonly aliasIds?: readonly string[];
+    readonly budgetTotal: number;
+    readonly rateLimit?: ElevationRateLimit | null;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly reason: string;
+    readonly expiresAt: string;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): { readonly elevation: ElevationGrant; readonly warnings?: readonly PersonalAccountWarningCode[] } {
+    const targetMode = input.targetMode ?? 'whitelist';
+    const approvalMode = input.approvalMode ?? 'required';
+    const canonicalParams: Record<string, unknown> = {
+      accountId: input.accountId,
+      tokenId: input.tokenId,
+      actions: [...input.actions],
+      targetMode,
+      aliasIds: [...(input.aliasIds ?? [])],
+      budgetTotal: input.budgetTotal,
+      approvalMode,
+      reason: input.reason,
+      expiresAt: input.expiresAt,
+    };
+    if (input.id !== undefined) {
+      canonicalParams.id = input.id;
+    }
+    if (input.rateLimit !== undefined) {
+      canonicalParams.rateLimit = input.rateLimit;
+    }
+    if (input.allowMultiAliasPersonal !== undefined) {
+      canonicalParams.allowMultiAliasPersonal = input.allowMultiAliasPersonal;
+    }
+    if (input.allowUnthrottledPersonal !== undefined) {
+      canonicalParams.allowUnthrottledPersonal = input.allowUnthrottledPersonal;
+    }
+
+    if (input.stepUp === undefined || input.stepUp.challengeId.trim().length === 0) {
+      throw new GatewayError(
+        'ERR_STEP_UP_REQUIRED',
+        `Operation 'elevation:grant' requires operation-bound step-up confirmation`,
+      );
+    }
+
+    // R2-4: Resolve ttlReferenceNow from the bound challenge (read-only) and validate ALL
+    // non-step-up preconditions BEFORE consuming the step-up challenge so invalid inputs
+    // never burn an approval and `--ttl 5m` succeeds reliably across approval latency.
+    const pendingChallenge = this.store.stepUp.getChallengeById(input.stepUp.challengeId);
+    const ttlReferenceNow =
+      pendingChallenge !== null && pendingChallenge.operation === 'elevation:grant'
+        ? pendingChallenge.createdAt
+        : undefined;
+
+    this.validateElevationGrantPreconditions({
+      accountId: input.accountId,
+      tokenId: input.tokenId,
+      actions: input.actions,
+      ...(input.targetMode !== undefined ? { targetMode: input.targetMode } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      budgetTotal: input.budgetTotal,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+      ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+      reason: input.reason,
+      expiresAt: input.expiresAt,
+      ...(input.allowMultiAliasPersonal !== undefined
+        ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+        : {}),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
+      ...(ttlReferenceNow !== undefined ? { ttlReferenceNow } : {}),
+    });
+
+    const verified = this.stepUp.verifyOperationStepUp({
+      operation: 'elevation:grant',
+      params: canonicalParams,
+      stepUp: input.stepUp,
+    });
+
+    return this.grantElevationNoStepUp({
+      ...input,
+      approverAcr: verified.achievedAcr,
+      ttlReferenceNow: verified.challenge.createdAt,
+    });
+  }
+
+  private validateElevationGrantPreconditions(input: {
+    readonly accountId: string;
+    readonly tokenId: string;
+    readonly actions: readonly ElevationAction[];
+    readonly targetMode?: ElevationTargetMode;
+    readonly aliasIds?: readonly string[];
+    readonly budgetTotal: number;
+    readonly rateLimit?: ElevationRateLimit | null;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly reason: string;
+    readonly expiresAt: string;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly ttlReferenceNow?: string;
+  }) {
+    const account = this.store.accounts.getById(input.accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+    }
+    const token = this.store.tokens.getById(input.tokenId);
+    if (token === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${input.tokenId}' not found`);
+    }
+    const policy = this.store.policies.getAccountPolicy(input.accountId);
+
+    const validated = validateElevationGrantCreateInput({
+      account,
+      policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
+      token,
+      actions: input.actions,
+      ...(input.targetMode !== undefined ? { targetMode: input.targetMode } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      budgetTotal: input.budgetTotal,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+      ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+      reason: input.reason,
+      expiresAt: input.expiresAt,
+      ...(input.allowMultiAliasPersonal !== undefined
+        ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+        : {}),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
+      ...(input.ttlReferenceNow !== undefined ? { ttlReferenceNow: input.ttlReferenceNow } : {}),
+    });
+
+    if (validated.targetMode === 'whitelist') {
+      for (const aliasId of validated.aliasIds) {
+        const alias = this.store.aliases.getById(aliasId);
+        if (alias?.accountId !== account.id) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Alias '${aliasId}' does not exist on account '${account.id}'`,
+          );
+        }
+        assertNotSelfChatJids(
+          [alias.jid, ...(alias.altJids ?? [])],
+          { pnJid: account.pnJid, lidJid: account.lidJid },
+          'elevation grant target alias',
+        );
+        if (this.isAliasWriteBlacklisted(account.id, token.id, alias)) {
+          throw new GatewayError(
+            'ERR_POLICY_DENIED',
+            `Alias '${aliasId}' is write-blacklisted and cannot be targeted by an elevation grant`,
+          );
+        }
+      }
+    }
+
+    return validated;
+  }
+
+  private grantElevationNoStepUp(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenId: string;
+    readonly actions: readonly ElevationAction[];
+    readonly targetMode?: ElevationTargetMode;
+    readonly aliasIds?: readonly string[];
+    readonly budgetTotal: number;
+    readonly rateLimit?: ElevationRateLimit | null;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly reason: string;
+    readonly expiresAt: string;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly approverAcr: StepUpAcr;
+    readonly ttlReferenceNow?: string;
+  }): { readonly elevation: ElevationGrantRecord; readonly warnings?: readonly PersonalAccountWarningCode[] } {
+    const validated = this.validateElevationGrantPreconditions(input);
+
+    const elevation = this.store.elevations.create({
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      accountId: input.accountId,
+      tokenId: input.tokenId,
+      actions: validated.actions,
+      targetMode: validated.targetMode,
+      aliasIds: validated.aliasIds,
+      budgetTotal: validated.budgetTotal,
+      rateLimit: validated.rateLimit,
+      approvalMode: validated.approvalMode,
+      approverAcr: input.approverAcr,
+      reason: validated.reason,
+      expiresAt: validated.expiresAt,
+      ...(input.ttlReferenceNow !== undefined ? { ttlReferenceNow: input.ttlReferenceNow } : {}),
+    });
+
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'elevation_granted',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: elevation.accountId,
+      metadata: {
+        elevationGrantId: elevation.id,
+        tokenId: elevation.tokenId,
+        actions: elevation.actions,
+        targetMode: elevation.targetMode,
+        aliasIds: elevation.aliasIds,
+        budgetTotal: elevation.budgetTotal,
+        approvalMode: elevation.approvalMode,
+        approverAcr: elevation.approverAcr,
+        expiresAt: elevation.expiresAt,
+        warnings: [...validated.warnings],
+      },
+    });
+
+    return {
+      elevation,
+      ...(validated.warnings.length > 0 ? { warnings: [...validated.warnings] } : {}),
+    };
+  }
+
+  public ownerListElevations(options?: {
+    readonly accountId?: string;
+    readonly tokenId?: string;
+    readonly includeInactive?: boolean;
+  }): ElevationGrant[] {
+    return this.store.elevations.list(options);
+  }
+
+  public ownerRevokeElevation(grantId: string): ElevationGrant {
+    const revoked = this.store.elevations.revoke(grantId);
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'elevation_revoked',
+      actorType: 'owner',
+      actorId: 'owner',
+      accountId: revoked.accountId,
+      metadata: {
+        elevationGrantId: revoked.id,
+        tokenId: revoked.tokenId,
+      },
+    });
+    return revoked;
   }
 
   public ownerListOutbox(options?: {
     readonly accountId?: string;
     readonly status?: OutboxStatus;
     readonly limit?: number;
-  }): OutboxStatusView[] {
-    return this.store.outbox.list(options).map(toOutboxStatusView);
+  }): OwnerOutboxView[] {
+    return this.store.outbox.list(options).map(toOwnerOutboxView);
   }
 
   public ownerApproveOutbox(input: {
     readonly outboxId: string;
     readonly stepUp: StepUpCredentialInput | undefined;
-  }): OutboxStatusView {
+  }): OwnerOutboxView {
+    const existing = this.store.outbox.getById(input.outboxId);
+    const canonicalParams =
+      existing !== null
+        ? {
+            outboxId: existing.id,
+            aliasId: existing.aliasId,
+            action: existing.action,
+            payloadSha256: canonicalSha256Hex(existing.payload),
+          }
+        : { outboxId: input.outboxId };
+
     this.stepUp.verifyOperationStepUp({
       operation: 'outbox:approve',
-      params: { outboxId: input.outboxId },
+      params: canonicalParams,
       stepUp: input.stepUp,
     });
 
-    const updated = this.store.outbox.approve(input.outboxId, {
+    const { view, shouldDispatch } = this.approveOutboxNoStepUp(input.outboxId);
+    if (shouldDispatch) {
+      this.triggerOutboxDispatch();
+    }
+    return view;
+  }
+
+  private approveOutboxNoStepUp(outboxId: string): {
+    readonly view: OwnerOutboxView;
+    readonly shouldDispatch: boolean;
+  } {
+    const updated = this.store.outbox.approve(outboxId, {
       reevaluate: (row) => this.reevaluateOutboxRow('approve', row),
     });
 
@@ -2349,19 +4118,19 @@ export class BrokerCore {
       mandateId: updated.mandateId,
       metadata: {
         status: updated.status,
+        ...(updated.elevationGrantId !== null ? { elevationGrantId: updated.elevationGrantId } : {}),
         ...(updated.cancelReason !== undefined ? { cancelReason: updated.cancelReason } : {}),
         ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
       },
     });
 
-    if (updated.status === 'queued') {
-      this.triggerOutboxDispatch();
-    }
-
-    return toOutboxStatusView(updated);
+    return {
+      view: toOwnerOutboxView(updated),
+      shouldDispatch: updated.status === 'queued',
+    };
   }
 
-  public ownerRejectOutbox(outboxId: string): OutboxStatusView {
+  public ownerRejectOutbox(outboxId: string): OwnerOutboxView {
     const rejected = this.store.outbox.reject(outboxId);
     this.store.audit.append({
       severity: 'info',
@@ -2374,14 +4143,14 @@ export class BrokerCore {
       mandateId: rejected.mandateId,
       metadata: { cancelReason: rejected.cancelReason ?? 'owner_rejected' },
     });
-    return toOutboxStatusView(rejected);
+    return toOwnerOutboxView(rejected);
   }
 
   public ownerResolveOutbox(input: {
     readonly outboxId: string;
     readonly status: 'delivered' | 'failed';
     readonly stepUp: StepUpCredentialInput | undefined;
-  }): OutboxStatusView {
+  }): OwnerOutboxView {
     this.stepUp.verifyOperationStepUp({
       operation: 'outbox:resolve',
       params: { outboxId: input.outboxId, status: input.status },
@@ -2391,7 +4160,522 @@ export class BrokerCore {
     const { item } = this.store.outbox.resolveUncertain(input.outboxId, input.status, {
       actorId: 'owner',
     });
-    return toOutboxStatusView(item);
+    return toOwnerOutboxView(item);
+  }
+
+  /**
+   * Atomic Batch Step-Up (`POST /owner/batch`, H6, M11, R10, R11).
+   * 1. Validates operations (1..8, allowed ops, NO `$refStep`, unique explicit IDs).
+   * 2. Verifies & consumes step-up in its OWN committed transaction BEFORE the batch transaction!
+   * 3. Checks `assertBatchAllowedForAcr` (strict TOTP-only restrictions when `mfa`).
+   * 4. Executes all DB mutations inside a single SQLite transaction, rolling back cleanly on error.
+   * 5. Invokes post-commit callbacks (e.g. `triggerOutboxDispatch`) ONLY AFTER COMMIT.
+   * 6. Redacts plaintext tokens when called over `OwnerHttpBridge` unless `revealTokens === true`.
+   */
+  public ownerExecuteBatch(input: {
+    readonly batchId?: string;
+    readonly operations: readonly BatchStepUpOperation[];
+    readonly revealTokens?: boolean;
+    readonly viaOwnerHttpBridge?: boolean;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): OwnerBatchExecutionResult {
+    if (
+      input.operations.length < 1 ||
+      input.operations.length > MAX_BATCH_STEP_UP_OPS
+    ) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Batch must contain between 1 and ${MAX_BATCH_STEP_UP_OPS} operations`,
+        { field: 'operations', min: 1, max: MAX_BATCH_STEP_UP_OPS },
+      );
+    }
+
+    assertNoRefStep(input.operations);
+
+    const seenExplicitIds = new Set<string>();
+    const recordExplicitId = (id: string | undefined, index: number): void => {
+      if (id === undefined) {
+        return;
+      }
+      if (seenExplicitIds.has(id)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Duplicate explicit ID '${id}' inside stepup:batch`,
+          { field: 'operations', index, id },
+        );
+      }
+      seenExplicitIds.add(id);
+    };
+
+    const parsedOps: { readonly op: BatchStepUpOperation['op']; readonly parsedParams: unknown }[] = [];
+    for (let i = 0; i < input.operations.length; i += 1) {
+      const entry = input.operations[i];
+      if (entry === undefined) {
+        throw new GatewayError('ERR_VALIDATION', `Missing batch operation at index ${i}`);
+      }
+      if (!(BATCH_STEP_UP_ALLOWED_OPS as readonly string[]).includes(entry.op)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Operation '${entry.op}' is not permitted inside stepup:batch`,
+          { field: 'operations', index: i, op: entry.op },
+        );
+      }
+      switch (entry.op) {
+        case 'alias:add': {
+          const parsed = BatchAliasAddParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'alias:update': {
+          const parsed = BatchAliasUpdateParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'blacklist:add': {
+          const parsed = BatchBlacklistAddParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'policy:set': {
+          const parsed = BatchPolicySetParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'token:issue': {
+          const parsed = BatchTokenIssueParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'mandate:create': {
+          const parsed = BatchMandateCreateParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'mandate:renew': {
+          const parsed = BatchMandateRenewParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'elevation:grant': {
+          const parsed = BatchElevationGrantParamsSchema.parse(entry.params);
+          recordExplicitId(parsed.id, i);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+        case 'outbox:approve': {
+          const parsed = BatchOutboxApproveParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
+      }
+    }
+
+    // R1, R10 & #4: Full canonical request body (including revealTokens, batchId, and payload-bound
+    // `outbox:approve` fields `{ outboxId, aliasId, action, payloadSha256 }`) bound into opHash!
+    const canonicalOperations = input.operations.map((o, idx) => {
+      if (o.op === 'outbox:approve') {
+        const parsed = parsedOps[idx]?.parsedParams as
+          | z.infer<typeof BatchOutboxApproveParamsSchema>
+          | undefined;
+        if (parsed !== undefined) {
+          const existingOutbox = this.store.outbox.getById(parsed.outboxId);
+          if (existingOutbox !== null) {
+            return {
+              op: o.op,
+              params: {
+                outboxId: existingOutbox.id,
+                aliasId: existingOutbox.aliasId,
+                action: existingOutbox.action,
+                payloadSha256: canonicalSha256Hex(existingOutbox.payload),
+              },
+            };
+          }
+        }
+      }
+      return { op: o.op, params: o.params };
+    });
+
+    const canonicalParams: Record<string, unknown> = {
+      operations: canonicalOperations,
+    };
+    if (input.batchId !== undefined) {
+      canonicalParams.batchId = input.batchId;
+    }
+    if (input.revealTokens !== undefined) {
+      canonicalParams.revealTokens = input.revealTokens;
+    }
+
+    // Step 1 (H6): Verify & consume step-up in its OWN committed transaction BEFORE starting the batch tx!
+    const verified = this.stepUp.verifyOperationStepUp({
+      operation: 'stepup:batch',
+      params: canonicalParams,
+      stepUp: input.stepUp,
+    });
+
+    const recordFailedBatchExecution = (err: unknown, failedStepIndex?: number): void => {
+      if (input.batchId === undefined) {
+        return;
+      }
+      if (isGatewayError(err) && err.code === 'ERR_IDEMPOTENCY_CONFLICT') {
+        return;
+      }
+      if (this.store.stepUp.getBatchExecution(input.batchId) !== null) {
+        return;
+      }
+      const errorCode = isGatewayError(err) ? err.code : 'ERR_INTERNAL';
+      try {
+        this.store.stepUp.recordBatchExecution({
+          batchId: input.batchId,
+          status: 'failed',
+          summary: {
+            approverAcr: verified.achievedAcr,
+            errorCode,
+            ...(failedStepIndex !== undefined ? { failedStepIndex } : {}),
+          },
+        });
+      } catch {
+        // Best-effort failure recording outside rolled-back tx; never mask primary error.
+      }
+    };
+
+    // Step 2 (R11 & #6): Resolve previous mandates for `mandate:renew` effective-value checks
+    // and enforce ACR batch constraints (e.g. TOTP-only restrictions).
+    const resolvedMandateRenewals: Record<string, ResolvedMandateRenewalContext> = {};
+    for (let i = 0; i < parsedOps.length; i += 1) {
+      const entry = parsedOps[i];
+      if (entry?.op === 'mandate:renew') {
+        const p = entry.parsedParams as z.infer<typeof BatchMandateRenewParamsSchema>;
+        const prev = this.store.mandates.getById(p.previousMandateId);
+        if (prev !== null) {
+          const ctx: ResolvedMandateRenewalContext = {
+            previousApprovalMode: prev.approvalMode,
+            previousAliasIds: prev.aliasIds,
+            previousTokenIds: prev.tokenIds,
+            previousActions: prev.actions,
+            previousBudgetTotal: prev.budgetTotal,
+            previousHadRateLimit: prev.rateLimit !== null,
+            previousRateLimit: prev.rateLimit,
+          };
+          resolvedMandateRenewals[String(i)] = ctx;
+          resolvedMandateRenewals[prev.id] = ctx;
+        }
+      }
+    }
+
+    try {
+      assertBatchAllowedForAcr(input.operations, verified.achievedAcr, {
+        resolvedMandateRenewals,
+      });
+    } catch (err) {
+      recordFailedBatchExecution(err);
+      throw err;
+    }
+
+    // Step 3: Execute all DB mutations atomically in a single transaction, collecting post-commit side effects.
+    const postCommitCallbacks: (() => void)[] = [];
+    const shouldRedactTokens = input.viaOwnerHttpBridge === true && input.revealTokens !== true;
+    let currentStepIndex: number | undefined;
+
+    let results: BatchOperationResult[];
+    try {
+      results = this.store.database.transaction((): BatchOperationResult[] => {
+        if (
+          input.batchId !== undefined &&
+          this.store.stepUp.getBatchExecution(input.batchId) !== null
+        ) {
+          throw new GatewayError(
+            'ERR_IDEMPOTENCY_CONFLICT',
+            `Batch execution '${input.batchId}' has already been recorded`,
+            { batchId: input.batchId },
+          );
+        }
+
+        const opResults: BatchOperationResult[] = [];
+        const sanitizedSummaryItems: {
+          readonly index: number;
+          readonly op: BatchStepUpOperation['op'];
+          readonly resourceId?: string;
+        }[] = [];
+
+        for (let i = 0; i < parsedOps.length; i += 1) {
+          currentStepIndex = i;
+          const entry = parsedOps[i];
+          if (entry === undefined) {
+            continue;
+          }
+        switch (entry.op) {
+          case 'alias:add': {
+            const p = entry.parsedParams as z.infer<typeof BatchAliasAddParamsSchema>;
+            const normalizedJid = normalizeJid(p.jid);
+            const normalizedAltJids =
+              p.altJids !== undefined
+                ? normalizeAltJidsForCanonicalParams(p.altJids, normalizedJid)
+                : undefined;
+            const alias = this.addAliasNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              accountId: p.accountId,
+              alias: p.alias,
+              normalizedJid,
+              ...(normalizedAltJids !== undefined ? { normalizedAltJids } : {}),
+              type: p.type,
+              displayName: p.displayName,
+              allowlisted: p.allowlisted ?? false,
+            });
+            opResults.push({ index: i, op: entry.op, result: { alias } });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: alias.id });
+            break;
+          }
+          case 'alias:update': {
+            const p = entry.parsedParams as z.infer<typeof BatchAliasUpdateParamsSchema>;
+            const normalizedJid = p.jid !== undefined ? normalizeJid(p.jid) : undefined;
+            const normalizedAltJids =
+              p.altJids !== undefined
+                ? normalizeAltJidsForCanonicalParams(p.altJids, normalizedJid)
+                : undefined;
+            const alias = this.updateAliasNoStepUp({
+              aliasId: p.aliasId,
+              ...(p.alias !== undefined ? { alias: p.alias } : {}),
+              ...(normalizedJid !== undefined ? { normalizedJid } : {}),
+              ...(normalizedAltJids !== undefined ? { normalizedAltJids } : {}),
+              ...(p.type !== undefined ? { type: p.type } : {}),
+              ...(p.displayName !== undefined ? { displayName: p.displayName } : {}),
+              ...(p.allowlisted !== undefined ? { allowlisted: p.allowlisted } : {}),
+            });
+            opResults.push({ index: i, op: entry.op, result: { alias } });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: alias.id });
+            break;
+          }
+          case 'blacklist:add': {
+            const p = entry.parsedParams as z.infer<typeof BatchBlacklistAddParamsSchema>;
+            const res = this.addBlacklistNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              accountId: p.accountId,
+              ...(p.tokenId !== undefined ? { tokenId: p.tokenId } : {}),
+              ...(p.aliasId !== undefined ? { aliasId: p.aliasId } : {}),
+              ...(p.jids !== undefined ? { jids: p.jids } : {}),
+              scope: p.scope,
+              ...(p.reason !== undefined ? { reason: p.reason } : {}),
+            });
+            opResults.push({ index: i, op: entry.op, result: { blacklist: res.blacklist } });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: res.blacklist.id });
+            break;
+          }
+          case 'policy:set': {
+            const p = entry.parsedParams as z.infer<typeof BatchPolicySetParamsSchema>;
+            const policy = this.setPolicyNoStepUp({
+              accountId: p.accountId,
+              ...(p.aliasId !== undefined ? { aliasId: p.aliasId } : {}),
+              profiles: p.profiles,
+              ...(p.approvalDefault !== undefined ? { approvalDefault: p.approvalDefault } : {}),
+              ...(p.quotas !== undefined ? { quotas: p.quotas } : {}),
+            });
+            opResults.push({ index: i, op: entry.op, result: { policy } });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: policy.id });
+            break;
+          }
+          case 'token:issue': {
+            const p = entry.parsedParams as z.infer<typeof BatchTokenIssueParamsSchema>;
+            const issued = this.issueTokenNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              name: p.name,
+              accountIds: p.accountIds,
+              scopes: p.scopes,
+              ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+              ...(p.readAliasIds !== undefined ? { readAliasIds: p.readAliasIds } : {}),
+              ...(p.identityAliasIds !== undefined
+                ? { identityAliasIds: p.identityAliasIds }
+                : {}),
+              ...(p.replacesTokenId !== undefined ? { replacesTokenId: p.replacesTokenId } : {}),
+              ...(p.permissionTier !== undefined ? { permissionTier: p.permissionTier } : {}),
+            });
+            opResults.push({
+              index: i,
+              op: entry.op,
+              result: shouldRedactTokens
+                ? { token: null, tokenRedacted: true, record: issued.record }
+                : { token: issued.token, record: issued.record },
+            });
+            // NEVER store plaintext tokens in `batch_executions` summary!
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: issued.record.id });
+            break;
+          }
+          case 'mandate:create': {
+            const p = entry.parsedParams as z.infer<typeof BatchMandateCreateParamsSchema>;
+            const created = this.createMandateNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              accountId: p.accountId,
+              tokenIds: p.tokenIds,
+              aliasIds: p.aliasIds,
+              actions: p.actions,
+              budgetTotal: p.budgetTotal,
+              expiresAt: p.expiresAt,
+              ...(p.approvalMode !== undefined ? { approvalMode: p.approvalMode } : {}),
+              ...(p.rateLimit !== undefined ? { rateLimit: p.rateLimit } : {}),
+              ...(p.allowMultiAliasPersonal !== undefined
+                ? { allowMultiAliasPersonal: p.allowMultiAliasPersonal }
+                : {}),
+              ...(p.allowUnthrottledPersonal !== undefined
+                ? { allowUnthrottledPersonal: p.allowUnthrottledPersonal }
+                : {}),
+            });
+            opResults.push({
+              index: i,
+              op: entry.op,
+              result: {
+                mandate: created.mandate,
+                ...(created.warnings.length > 0 ? { warnings: created.warnings } : {}),
+              },
+            });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: created.mandate.id });
+            break;
+          }
+          case 'mandate:renew': {
+            const p = entry.parsedParams as z.infer<typeof BatchMandateRenewParamsSchema>;
+            const renewed = this.renewMandateNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              previousMandateId: p.previousMandateId,
+              ...(p.tokenIds !== undefined ? { tokenIds: p.tokenIds } : {}),
+              ...(p.aliasIds !== undefined ? { aliasIds: p.aliasIds } : {}),
+              ...(p.actions !== undefined ? { actions: p.actions } : {}),
+              ...(p.budgetTotal !== undefined ? { budgetTotal: p.budgetTotal } : {}),
+              expiresAt: p.expiresAt,
+              ...(p.approvalMode !== undefined ? { approvalMode: p.approvalMode } : {}),
+              ...(p.rateLimit !== undefined ? { rateLimit: p.rateLimit } : {}),
+              ...(p.clearRateLimit !== undefined ? { clearRateLimit: p.clearRateLimit } : {}),
+              ...(p.revokePrevious !== undefined ? { revokePrevious: p.revokePrevious } : {}),
+              ...(p.allowMultiAliasPersonal !== undefined
+                ? { allowMultiAliasPersonal: p.allowMultiAliasPersonal }
+                : {}),
+              ...(p.allowUnthrottledPersonal !== undefined
+                ? { allowUnthrottledPersonal: p.allowUnthrottledPersonal }
+                : {}),
+            });
+            opResults.push({
+              index: i,
+              op: entry.op,
+              result: {
+                mandate: renewed.mandate,
+                ...(renewed.warnings.length > 0 ? { warnings: renewed.warnings } : {}),
+              },
+            });
+            sanitizedSummaryItems.push({ index: i, op: entry.op, resourceId: renewed.mandate.id });
+            break;
+          }
+          case 'elevation:grant': {
+            const p = entry.parsedParams as z.infer<typeof BatchElevationGrantParamsSchema>;
+            const granted = this.grantElevationNoStepUp({
+              ...(p.id !== undefined ? { id: p.id } : {}),
+              accountId: p.accountId,
+              tokenId: p.tokenId,
+              actions: p.actions,
+              ...(p.targetMode !== undefined ? { targetMode: p.targetMode } : {}),
+              ...(p.aliasIds !== undefined ? { aliasIds: p.aliasIds } : {}),
+              budgetTotal: p.budgetTotal,
+              ...(p.rateLimit !== undefined ? { rateLimit: p.rateLimit } : {}),
+              ...(p.approvalMode !== undefined ? { approvalMode: p.approvalMode } : {}),
+              reason: p.reason,
+              expiresAt: p.expiresAt,
+              ...(p.allowMultiAliasPersonal !== undefined
+                ? { allowMultiAliasPersonal: p.allowMultiAliasPersonal }
+                : {}),
+              ...(p.allowUnthrottledPersonal !== undefined
+                ? { allowUnthrottledPersonal: p.allowUnthrottledPersonal }
+                : {}),
+              approverAcr: verified.achievedAcr,
+              ttlReferenceNow: verified.challenge.createdAt,
+            });
+            opResults.push({
+              index: i,
+              op: entry.op,
+              result: {
+                elevation: granted.elevation,
+                ...(granted.warnings !== undefined ? { warnings: granted.warnings } : {}),
+              },
+            });
+            sanitizedSummaryItems.push({
+              index: i,
+              op: entry.op,
+              resourceId: granted.elevation.id,
+            });
+            break;
+          }
+          case 'outbox:approve': {
+            const p = entry.parsedParams as z.infer<typeof BatchOutboxApproveParamsSchema>;
+            const approved = this.approveOutboxNoStepUp(p.outboxId);
+            if (approved.shouldDispatch) {
+              postCommitCallbacks.push(() => {
+                this.triggerOutboxDispatch();
+              });
+            }
+            opResults.push({ index: i, op: entry.op, result: { item: approved.view } });
+            sanitizedSummaryItems.push({
+              index: i,
+              op: entry.op,
+              resourceId: approved.view.outboxId,
+            });
+            break;
+          }
+        }
+      }
+
+      if (input.batchId !== undefined) {
+        this.store.stepUp.recordBatchExecution({
+          batchId: input.batchId,
+          status: 'completed',
+          summary: {
+            approverAcr: verified.achievedAcr,
+            operationCount: opResults.length,
+            operations: sanitizedSummaryItems,
+          },
+        });
+      }
+
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'stepup_batch_executed',
+        actorType: 'owner',
+        actorId: 'owner',
+        metadata: {
+          ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+          operationCount: opResults.length,
+          ops: parsedOps.map((p) => p.op),
+          approverAcr: verified.achievedAcr,
+          revealTokens: input.revealTokens === true,
+          viaOwnerHttpBridge: input.viaOwnerHttpBridge === true,
+        },
+      });
+
+        return opResults;
+      });
+    } catch (err) {
+      recordFailedBatchExecution(err, currentStepIndex);
+      throw err;
+    }
+
+    // Step 4: Trigger post-commit side effects ONLY AFTER COMMIT!
+    for (const cb of postCommitCallbacks) {
+      cb();
+    }
+
+    return {
+      ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+      status: 'completed',
+      approverAcr: verified.achievedAcr,
+      results,
+    };
+  }
+
+  public ownerGetBatchExecution(batchId: string): BatchExecutionRecord {
+    const record = this.store.stepUp.getBatchExecution(batchId);
+    if (record === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Batch execution '${batchId}' not found`);
+    }
+    return record;
   }
 
   public ownerStageMedia(input: {
@@ -2409,13 +4693,17 @@ export class BrokerCore {
       actor: 'owner',
     });
 
+    const effectiveTokenId = input.tokenId ?? 'owner';
+
     this.stepUp.verifyOperationStepUp({
       operation: 'media:stage',
       params: {
         accountId: input.accountId,
+        tokenId: effectiveTokenId,
         mimeType: validated.mimeType,
         fileName: input.fileName,
         sha256: validated.sha256,
+        sizeBytes: validated.sizeBytes,
       },
       stepUp: input.stepUp,
     });
@@ -2423,7 +4711,7 @@ export class BrokerCore {
     assertNoOutboundSecrets({ fileName: input.fileName });
 
     const staged = this.store.mediaBlobs.stage({
-      tokenId: input.tokenId ?? 'owner',
+      tokenId: effectiveTokenId,
       accountId: input.accountId,
       mimeType: validated.mimeType,
       fileName: input.fileName,
@@ -2535,20 +4823,122 @@ export class BrokerCore {
     };
   }
 
-  public agentListAliases(token: TokenRecord, accountId: string): WaAliasesListOutput {
+  private isAliasWriteBlacklisted(
+    accountId: string,
+    tokenId: string,
+    alias: AliasRecord | null,
+  ): boolean {
+    if (alias?.accountId !== accountId) {
+      return false;
+    }
+    const excludedWriteAliases = this.store.blacklists.resolveExcludedAliasIds(
+      accountId,
+      tokenId,
+      'write',
+    );
+    if (excludedWriteAliases.has(alias.id)) {
+      return true;
+    }
+    return this.store.blacklists.hasActiveMatchByJids(
+      accountId,
+      [alias.jid, ...(alias.altJids ?? [])],
+      'write',
+      tokenId,
+    );
+  }
+
+  private getAgentReadExclusionContext(
+    account: AccountRecord,
+    tokenId: string,
+  ): {
+    readonly excludedAliasIds: ReadonlySet<string>;
+    readonly excludedParticipantJids: ReadonlySet<string>;
+    readonly hideAutoAliases: boolean;
+  } {
+    const excludedAliasIds = this.store.blacklists.resolveExcludedAliasIds(
+      account.id,
+      tokenId,
+      'read',
+    );
+    const excludedParticipantJids = new Set(
+      this.store.blacklists.resolveExcludedJids(account.id, 'read', tokenId),
+    );
+    return {
+      excludedAliasIds,
+      excludedParticipantJids,
+      hideAutoAliases: account.readMode === 'whitelist',
+    };
+  }
+
+  private isAliasHiddenFromAgentRead(
+    account: AccountRecord,
+    excludedAliasIds: ReadonlySet<string>,
+    alias: AliasRecord | null,
+  ): boolean {
+    if (alias?.accountId !== account.id) {
+      return true;
+    }
+    if (excludedAliasIds.has(alias.id)) {
+      return true;
+    }
+    return account.readMode === 'whitelist' && alias.source === 'auto';
+  }
+
+  public agentListAliases(
+    token: TokenRecord,
+    accountId: string,
+    options?: { readonly limit?: number; readonly cursor?: string },
+  ): WaAliasesListOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_aliases_list', accountId, account });
-    const accountAliases = this.store.aliases.listByAccount(accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
+    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
+      account,
+      token.id,
+    );
+    const visibleAliases = this.store.aliases
+      .listByAccount(accountId)
+      .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+
     const authorizedAliasIds = resolveAuthorizedReadAliases(
       token,
       accountId,
-      accountAliases.map((a) => a.id),
+      visibleAliases.map((a) => a.id),
     );
-    const filtered =
+    let filtered =
       authorizedAliasIds === null
-        ? accountAliases
-        : accountAliases.filter((a) => authorizedAliasIds.includes(a.id));
-    return { accountId, aliases: filtered.map(toAgentAlias) };
+        ? visibleAliases
+        : visibleAliases.filter((a) => authorizedAliasIds.includes(a.id));
+
+    if (options?.cursor !== undefined) {
+      const afterAliasName = decodeAliasCursor(options.cursor, accountId);
+      filtered = filtered.filter((a) => a.alias > afterAliasName);
+    }
+
+    const hasPaginationRequest = options?.limit !== undefined || options?.cursor !== undefined;
+    let nextCursor: string | null | undefined;
+    if (options?.limit !== undefined) {
+      const clampedLimit = Math.min(Math.max(options.limit, 1), MAX_AUTO_ALIASES_PER_ACCOUNT);
+      if (filtered.length > clampedLimit) {
+        const page = filtered.slice(0, clampedLimit);
+        const lastItem = page[page.length - 1];
+        nextCursor = lastItem !== undefined ? encodeAliasCursor(accountId, lastItem.alias) : null;
+        filtered = page;
+      } else {
+        nextCursor = null;
+      }
+    } else if (hasPaginationRequest) {
+      nextCursor = null;
+    }
+
+    return {
+      accountId,
+      aliases: filtered.map(toAgentAlias),
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
   }
 
   public agentListMessages(
@@ -2562,6 +4952,12 @@ export class BrokerCore {
       accountId: input.accountId,
       account,
     });
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
+    const { excludedAliasIds, excludedParticipantJids, hideAutoAliases } =
+      this.getAgentReadExclusionContext(account, token.id);
 
     const requestedAliasIds = resolveRequestedAliasFilter(input);
     // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
@@ -2571,11 +4967,13 @@ export class BrokerCore {
 
     let effectiveAllowedAliasIds: readonly string[] | null = null;
     if (token.readAliasIds !== null) {
-      const accountAliases = this.store.aliases.listByAccount(input.accountId);
+      const visibleAliases = this.store.aliases
+        .listByAccount(input.accountId)
+        .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
       effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
         token,
         input.accountId,
-        accountAliases.map((a) => a.id),
+        visibleAliases.map((a) => a.id),
       );
       if (effectiveAllowedAliasIds !== null) {
         if (requestedAliasIds !== undefined) {
@@ -2612,13 +5010,25 @@ export class BrokerCore {
       ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
       ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
       ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
+      ...(excludedAliasIds.size > 0 ? { excludedAliasIds: [...excludedAliasIds] } : {}),
+      ...(excludedParticipantJids.size > 0
+        ? { excludedParticipantJids: [...excludedParticipantJids] }
+        : {}),
+      hideAutoAliases,
       ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       ...(input.limit !== undefined ? { limit: input.limit } : {}),
     });
 
     return {
       accountId: input.accountId,
-      messages: this.projectAgentMessages(token, input.accountId, result.messages),
+      messages: this.projectAgentMessages(
+        token,
+        input.accountId,
+        result.messages,
+        excludedAliasIds,
+        hideAutoAliases,
+        excludedParticipantJids,
+      ),
       nextCursor: result.nextCursor,
       cursorExpired: result.cursorExpired,
     };
@@ -2629,13 +5039,16 @@ export class BrokerCore {
     input: WaMessagesWaitInput,
     signal?: AbortSignal,
   ): Promise<WaMessagesWaitOutput> {
-    const account = this.store.accounts.getById(input.accountId);
+    const initialAccount = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
       toolName: 'wa_messages_wait',
       accountId: input.accountId,
-      account,
+      account: initialAccount,
     });
+    if (initialAccount === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
 
     const requestedAliasIds = resolveRequestedAliasFilter(input);
     // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
@@ -2643,62 +5056,169 @@ export class BrokerCore {
       assertAliasesReadable(token, requestedAliasIds);
     }
 
-    let effectiveAllowedAliasIds: readonly string[] | null = null;
-    if (token.readAliasIds !== null) {
-      const accountAliases = this.store.aliases.listByAccount(input.accountId);
-      effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
-        token,
-        input.accountId,
-        accountAliases.map((a) => a.id),
-      );
-      if (effectiveAllowedAliasIds !== null) {
-        if (requestedAliasIds !== undefined) {
-          const allowedSet = new Set(effectiveAllowedAliasIds);
-          for (const id of requestedAliasIds) {
-            if (!allowedSet.has(id)) {
-              throw createOracleFreeForbiddenError();
+    const totalTimeoutMs =
+      input.timeoutSeconds !== undefined
+        ? Math.min(input.timeoutSeconds * 1000, MAX_WAIT_TIMEOUT_SECONDS * 1000)
+        : 30_000;
+    const deadlineMs = Date.now() + totalTimeoutMs;
+    let currentCursor = input.cursor;
+
+    for (;;) {
+      const freshToken = this.store.tokens.getById(token.id);
+      const freshAccount = this.store.accounts.getById(input.accountId);
+      authorizeAgentToolCall({
+        token: freshToken,
+        toolName: 'wa_messages_wait',
+        accountId: input.accountId,
+        account: freshAccount,
+      });
+      if (freshToken === null || freshAccount === null) {
+        throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+      }
+
+      const { excludedAliasIds, excludedParticipantJids, hideAutoAliases } =
+        this.getAgentReadExclusionContext(freshAccount, freshToken.id);
+
+      let effectiveAllowedAliasIds: readonly string[] | null = null;
+      if (freshToken.readAliasIds !== null) {
+        const visibleAliases = this.store.aliases
+          .listByAccount(input.accountId)
+          .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+        effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
+          freshToken,
+          input.accountId,
+          visibleAliases.map((a) => a.id),
+        );
+        if (effectiveAllowedAliasIds !== null) {
+          if (requestedAliasIds !== undefined) {
+            const allowedSet = new Set(effectiveAllowedAliasIds);
+            for (const id of requestedAliasIds) {
+              if (!allowedSet.has(id)) {
+                throw createOracleFreeForbiddenError();
+              }
             }
           }
-        }
-        if (effectiveAllowedAliasIds.length === 0) {
-          if (input.cursor !== undefined) {
-            decodeMessageCursor(input.cursor, input.accountId);
+          if (effectiveAllowedAliasIds.length === 0) {
+            if (currentCursor !== undefined) {
+              decodeMessageCursor(currentCursor, input.accountId);
+            }
+            return {
+              accountId: input.accountId,
+              messages: [],
+              cursor: currentCursor ?? null,
+              timedOut: false,
+              cursorExpired: false,
+            };
           }
-          return {
-            accountId: input.accountId,
-            messages: [],
-            cursor: input.cursor ?? null,
-            timedOut: false,
-            cursorExpired: false,
-          };
         }
       }
+
+      const remainingTimeoutMs = Math.max(1, deadlineMs - Date.now());
+      const result = await this.store.waitBus.waitForMessages({
+        tokenId: freshToken.id,
+        accountId: input.accountId,
+        ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
+        ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+        ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
+        ...(excludedAliasIds.size > 0 ? { excludedAliasIds: [...excludedAliasIds] } : {}),
+        ...(excludedParticipantJids.size > 0
+          ? { excludedParticipantJids: [...excludedParticipantJids] }
+          : {}),
+        hideAutoAliases,
+        ...(currentCursor !== undefined ? { cursor: currentCursor } : {}),
+        timeoutMs: Math.min(remainingTimeoutMs, MAX_WAIT_TIMEOUT_SECONDS * 1000),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      });
+
+      // M13 & #8: Re-check token active/L0 + read blacklists (aliases + participant JIDs) + readMode on EVERY live wake delivery!
+      const postToken = this.store.tokens.getById(token.id);
+      const postAccount = this.store.accounts.getById(input.accountId);
+      authorizeAgentToolCall({
+        token: postToken,
+        toolName: 'wa_messages_wait',
+        accountId: input.accountId,
+        account: postAccount,
+      });
+      if (postToken === null || postAccount === null) {
+        throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+      }
+
+      const postExclusion = this.getAgentReadExclusionContext(postAccount, postToken.id);
+      const autoAliasIds = postExclusion.hideAutoAliases
+        ? new Set(
+            this.store.aliases
+              .listByAccount(input.accountId)
+              .filter((a) => a.source === 'auto')
+              .map((a) => a.id),
+          )
+        : null;
+
+      const filteredMessages = result.messages.filter((m) => {
+        if (postExclusion.excludedAliasIds.has(m.aliasId)) {
+          return false;
+        }
+        if (
+          m.participantAliasId !== undefined &&
+          postExclusion.excludedAliasIds.has(m.participantAliasId)
+        ) {
+          return false;
+        }
+        if (autoAliasIds?.has(m.aliasId)) {
+          return false;
+        }
+        if (postExclusion.excludedParticipantJids.size > 0) {
+          const participantJid = this.store.messages.getParticipantJidByMessageId(
+            input.accountId,
+            m.messageId,
+          );
+          if (
+            participantJid !== null &&
+            postExclusion.excludedParticipantJids.has(participantJid)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (filteredMessages.length > 0 || result.timedOut || result.cursorExpired) {
+        const emptyWaitTimeout = result.timedOut && filteredMessages.length === 0;
+        if (shouldTaintOnToolCall('wa_messages_wait', { emptyWaitTimeout }) && !postToken.tainted) {
+          this.store.tokens.markTainted(postToken.id);
+        }
+
+        return {
+          accountId: result.accountId,
+          messages: this.projectAgentMessages(
+            postToken,
+            result.accountId,
+            filteredMessages,
+            postExclusion.excludedAliasIds,
+            postExclusion.hideAutoAliases,
+            postExclusion.excludedParticipantJids,
+          ),
+          cursor: result.cursor,
+          timedOut: result.timedOut,
+          cursorExpired: result.cursorExpired,
+        };
+      }
+
+      // All woken messages were filtered by a concurrent blacklist/narrowing update:
+      // advance cursor and continue waiting until deadline or next allowed message.
+      if (result.cursor !== null) {
+        currentCursor = result.cursor;
+      }
+      if (Date.now() >= deadlineMs) {
+        return {
+          accountId: result.accountId,
+          messages: [],
+          cursor: currentCursor ?? null,
+          timedOut: true,
+          cursorExpired: false,
+        };
+      }
     }
-
-    const result = await this.store.waitBus.waitForMessages({
-      tokenId: token.id,
-      accountId: input.accountId,
-      ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
-      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
-      ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
-      ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-      ...(input.timeoutSeconds !== undefined ? { timeoutMs: input.timeoutSeconds * 1000 } : {}),
-      ...(input.limit !== undefined ? { limit: input.limit } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-    });
-
-    const emptyWaitTimeout = result.timedOut && result.messages.length === 0;
-    if (shouldTaintOnToolCall('wa_messages_wait', { emptyWaitTimeout }) && !token.tainted) {
-      this.store.tokens.markTainted(token.id);
-    }
-
-    return {
-      accountId: result.accountId,
-      messages: this.projectAgentMessages(token, result.accountId, result.messages),
-      cursor: result.cursor,
-      timedOut: result.timedOut,
-      cursorExpired: result.cursorExpired,
-    };
   }
 
   public agentSendText(token: TokenRecord, input: WaSendTextInput): WaSendTextOutput {
@@ -2734,6 +5254,15 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const elevationGrants =
+      token.permissionTier === 'L4'
+        ? this.store.elevations.list({
+            accountId: input.accountId,
+            tokenId: token.id,
+            includeInactive: true,
+          })
+        : [];
+    const writeBlacklisted = this.isAliasWriteBlacklisted(input.accountId, token.id, alias);
     const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
@@ -2743,8 +5272,11 @@ export class BrokerCore {
       action: 'send:text',
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
+      elevationGrants,
+      writeBlacklisted,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
+      getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
@@ -2761,6 +5293,7 @@ export class BrokerCore {
           aliasId: input.aliasId,
           tokenId: token.id,
           mandateId: decision.mandateId,
+          elevationGrantId: decision.elevationGrantId ?? null,
           action: 'send:text',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -2800,6 +5333,9 @@ export class BrokerCore {
         metadata: {
           action: 'send:text',
           status: executed.response.status,
+          ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
+            ? { elevationGrantId: decision.elevationGrantId }
+            : {}),
           ...(executed.response.approvalReason !== undefined
             ? { approvalReason: executed.response.approvalReason }
             : {}),
@@ -2872,6 +5408,15 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const elevationGrants =
+      token.permissionTier === 'L4'
+        ? this.store.elevations.list({
+            accountId: input.accountId,
+            tokenId: token.id,
+            includeInactive: true,
+          })
+        : [];
+    const writeBlacklisted = this.isAliasWriteBlacklisted(input.accountId, token.id, alias);
     const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
@@ -2881,8 +5426,11 @@ export class BrokerCore {
       action: 'send:media',
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
+      elevationGrants,
+      writeBlacklisted,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
+      getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendMediaOutput>({
@@ -2899,6 +5447,7 @@ export class BrokerCore {
           aliasId: input.aliasId,
           tokenId: token.id,
           mandateId: decision.mandateId,
+          elevationGrantId: decision.elevationGrantId ?? null,
           action: 'send:media',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -2942,6 +5491,9 @@ export class BrokerCore {
           mediaRef: mediaRefRecord.mediaRef,
           mimeType: mediaRefRecord.mimeType,
           status: executed.response.status,
+          ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
+            ? { elevationGrantId: decision.elevationGrantId }
+            : {}),
         },
       });
       if (executed.response.status === 'queued') {
@@ -2996,6 +5548,15 @@ export class BrokerCore {
     this.enforceSendPolicyRateQuota(token.id, input.accountId, policy);
 
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const elevationGrants =
+      token.permissionTier === 'L4'
+        ? this.store.elevations.list({
+            accountId: input.accountId,
+            tokenId: token.id,
+            includeInactive: true,
+          })
+        : [];
+    const writeBlacklisted = this.isAliasWriteBlacklisted(input.accountId, token.id, alias);
     const nowMs = Date.now();
     const decision = evaluateSendPolicy({
       token,
@@ -3005,8 +5566,11 @@ export class BrokerCore {
       action: 'send:menu',
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
+      elevationGrants,
+      writeBlacklisted,
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
+      getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaMenuReplyOutput>({
@@ -3023,6 +5587,7 @@ export class BrokerCore {
           aliasId: input.aliasId,
           tokenId: token.id,
           mandateId: decision.mandateId,
+          elevationGrantId: decision.elevationGrantId ?? null,
           action: 'send:menu',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -3061,6 +5626,9 @@ export class BrokerCore {
         metadata: {
           action: 'send:menu',
           status: executed.response.status,
+          ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
+            ? { elevationGrantId: decision.elevationGrantId }
+            : {}),
         },
       });
       if (executed.response.status === 'queued') {
@@ -3075,18 +5643,30 @@ export class BrokerCore {
     );
   }
 
-  public agentGetOutboxStatus(
+  private assertAgentOutboxItemAccessible(
     token: TokenRecord,
-    accountId: string,
+    account: AccountRecord,
     outboxId: string,
-  ): WaOutboxStatusOutput {
-    const account = this.store.accounts.getById(accountId);
-    authorizeAgentToolCall({ token, toolName: 'wa_outbox_status', accountId, account });
-    const item = this.store.outbox.getById(outboxId, accountId);
+  ): OutboxRecord {
+    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
+      account,
+      token.id,
+    );
+    const item = this.store.outbox.getById(outboxId, account.id);
     if (item === null) {
       assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
+    const itemAlias = this.store.aliases.getById(item.aliasId);
+    if (
+      excludedAliasIds.has(item.aliasId) ||
+      (hideAutoAliases && itemAlias?.source === 'auto')
+    ) {
+      // M4: Oracle-free parity — identical response as nonexistent outbox item.
+      assertOutboxItemAccessible(token, null);
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
     const ownerToken = this.store.tokens.getById(item.tokenId);
     const ownerPrincipalId =
       ownerToken !== null ? resolveTokenPrincipalId(ownerToken) : item.tokenId;
@@ -3094,6 +5674,20 @@ export class BrokerCore {
       ownerPrincipalId,
       aliasId: item.aliasId,
     });
+    return item;
+  }
+
+  public agentGetOutboxStatus(
+    token: TokenRecord,
+    accountId: string,
+    outboxId: string,
+  ): WaOutboxStatusOutput {
+    const account = this.store.accounts.getById(accountId);
+    authorizeAgentToolCall({ token, toolName: 'wa_outbox_status', accountId, account });
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+    const item = this.assertAgentOutboxItemAccessible(token, account, outboxId);
     return { item: toOutboxStatusView(item) };
   }
 
@@ -3104,6 +5698,20 @@ export class BrokerCore {
   ): WaOutboxCancelOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_outbox_cancel', accountId, account });
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+    // #30: Enforce principal ownership, readAliasIds, blacklist, and hideAutoAliases
+    // parity with oracle-free error envelopes (`ERR_FORBIDDEN` for scoped / `ERR_NOT_FOUND` for unscoped).
+    const item = this.assertAgentOutboxItemAccessible(token, account, outboxId);
+    const ownerToken = this.store.tokens.getById(item.tokenId);
+    const ownerPrincipalId =
+      ownerToken !== null ? resolveTokenPrincipalId(ownerToken) : item.tokenId;
+    if (ownerPrincipalId !== resolveTokenPrincipalId(token)) {
+      assertOutboxItemAccessible(token, null);
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
     const cancelled = this.store.outbox.cancel(outboxId, {
       accountId,
       cancelReason: 'agent_cancelled',
@@ -3131,12 +5739,94 @@ export class BrokerCore {
   public agentListMandates(token: TokenRecord, accountId: string): WaMandatesListOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_mandates_list', accountId, account });
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
+
+    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
+      account,
+      token.id,
+    );
+    const hiddenAutoAliasIds = hideAutoAliases
+      ? new Set(
+          this.store.aliases
+            .listByAccount(accountId)
+            .filter((a) => a.source === 'auto')
+            .map((a) => a.id),
+        )
+      : null;
+
+    const isVisibleAliasId = (aliasId: string): boolean =>
+      !excludedAliasIds.has(aliasId) && !hiddenAutoAliasIds?.has(aliasId);
+
     const nowMs = Date.now();
-    const mandates = this.store.mandates
-      .listByAccount(accountId)
-      .filter((m) => m.tokenIds.includes(token.id))
-      .map((m) => this.enrichMandateLifecycle(m, nowMs));
-    return { accountId, mandates };
+    const mandates: Mandate[] = [];
+    for (const rawMandate of this.store.mandates.listByAccount(accountId)) {
+      if (!rawMandate.tokenIds.includes(token.id)) {
+        continue;
+      }
+      const visibleAliasIds = rawMandate.aliasIds.filter(isVisibleAliasId);
+      if (visibleAliasIds.length === 0) {
+        continue;
+      }
+      mandates.push(
+        this.enrichMandateLifecycle({ ...rawMandate, aliasIds: visibleAliasIds }, nowMs),
+      );
+    }
+
+    // M10: Additive opaque `elevations` summary for active token-bound elevation grants.
+    const activeGrants = this.store.elevations.list({
+      accountId,
+      tokenId: token.id,
+      includeInactive: false,
+      now: new Date(nowMs).toISOString(),
+    });
+    const elevations: AgentElevationSummary[] = [];
+    for (const grant of activeGrants) {
+      if (grant.targetMode === 'whitelist') {
+        const visibleAliasIds = grant.aliasIds.filter(isVisibleAliasId);
+        if (visibleAliasIds.length === 0) {
+          continue;
+        }
+        elevations.push({
+          id: grant.id,
+          accountId: grant.accountId,
+          actions: [...grant.actions],
+          targetMode: grant.targetMode,
+          aliasIds: visibleAliasIds,
+          budgetTotal: grant.budgetTotal,
+          budgetRemaining: grant.budgetRemaining,
+          rateLimit: grant.rateLimit,
+          rateUsedInWindow:
+            grant.rateLimit !== null ? this.getElevationRateUsedInWindow(grant, nowMs) : null,
+          approvalMode: grant.approvalMode,
+          expiresAt: grant.expiresAt,
+          createdAt: grant.createdAt,
+        });
+      } else {
+        elevations.push({
+          id: grant.id,
+          accountId: grant.accountId,
+          actions: [...grant.actions],
+          targetMode: grant.targetMode,
+          aliasIds: [],
+          budgetTotal: grant.budgetTotal,
+          budgetRemaining: grant.budgetRemaining,
+          rateLimit: grant.rateLimit,
+          rateUsedInWindow:
+            grant.rateLimit !== null ? this.getElevationRateUsedInWindow(grant, nowMs) : null,
+          approvalMode: grant.approvalMode,
+          expiresAt: grant.expiresAt,
+          createdAt: grant.createdAt,
+        });
+      }
+    }
+
+    return {
+      accountId,
+      mandates,
+      ...(elevations.length > 0 || token.permissionTier === 'L4' ? { elevations } : {}),
+    };
   }
 
   public agentStageMedia(
@@ -3151,6 +5841,14 @@ export class BrokerCore {
     const account = this.store.accounts.getById(input.accountId);
     const policy = this.store.policies.getAccountPolicy(input.accountId);
     const mandates = this.store.mandates.listByAccount(input.accountId);
+    const elevationGrants =
+      token.permissionTier === 'L4'
+        ? this.store.elevations.list({
+            accountId: input.accountId,
+            tokenId: token.id,
+            includeInactive: true,
+          })
+        : [];
 
     evaluateMediaStagePolicy({
       token,
@@ -3158,6 +5856,7 @@ export class BrokerCore {
       account,
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandates,
+      elevationGrants,
     });
 
     const validated = decodeAndValidateBase64Media({
@@ -3216,7 +5915,14 @@ export class BrokerCore {
       accountId: input.accountId,
       account,
     });
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
 
+    const { excludedAliasIds, excludedParticipantJids } = this.getAgentReadExclusionContext(
+      account,
+      token.id,
+    );
     const isScoped = token.readAliasIds !== null;
     const message = this.store.messages.getByMessageId(input.accountId, input.messageId);
     if (!message?.media?.hasMedia) {
@@ -3230,6 +5936,21 @@ export class BrokerCore {
     }
 
     const alias = this.store.aliases.getById(message.aliasId);
+    const messageParticipantJid =
+      excludedParticipantJids.size > 0
+        ? this.store.messages.getParticipantJidByMessageId(input.accountId, message.messageId)
+        : null;
+    if (
+      this.isAliasHiddenFromAgentRead(account, excludedAliasIds, alias) ||
+      (message.participantAliasId !== undefined &&
+        excludedAliasIds.has(message.participantAliasId)) ||
+      (messageParticipantJid !== null && excludedParticipantJids.has(messageParticipantJid))
+    ) {
+      // M4: Oracle-free parity — identical response as nonexistent media message.
+      throw isScoped
+        ? createOracleFreeForbiddenError()
+        : new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
+    }
     if (alias === null) {
       throw isScoped
         ? createOracleFreeForbiddenError()
@@ -3249,7 +5970,7 @@ export class BrokerCore {
       mandates,
     });
 
-    if (!account?.slotId) {
+    if (!account.slotId) {
       throw new GatewayError('ERR_ACCOUNT_NOT_LINKED', `Account '${input.accountId}' is not linked`);
     }
     if (!this.slotRpc.isSlotOnline(account.slotId)) {
@@ -3301,10 +6022,25 @@ export class BrokerCore {
     token: TokenRecord,
     accountId: string,
     records: readonly StoredMessageRecord[],
+    excludedAliasIds?: ReadonlySet<string>,
+    hideAutoAliases = false,
+    excludedParticipantJids?: ReadonlySet<string>,
   ): AgentMessage[] {
     if (records.length === 0) {
       return [];
     }
+
+    const hiddenAutoAliasIds = hideAutoAliases
+      ? new Set(
+          this.store.aliases
+            .listByAccount(accountId)
+            .filter((a) => a.source === 'auto')
+            .map((a) => a.id),
+        )
+      : null;
+
+    const isParticipantHidden = (participantId: string): boolean =>
+      Boolean(excludedAliasIds?.has(participantId)) || Boolean(hiddenAutoAliasIds?.has(participantId));
 
     const candidateParticipantIds: string[] = [];
     const quoteRefs: { readonly aliasId: string; readonly quotedMessageId: string }[] = [];
@@ -3312,6 +6048,7 @@ export class BrokerCore {
     for (const record of records) {
       if (
         record.participantAliasId !== undefined &&
+        !isParticipantHidden(record.participantAliasId) &&
         canProjectParticipantAlias(token, record.participantAliasId)
       ) {
         candidateParticipantIds.push(record.participantAliasId);
@@ -3334,9 +6071,39 @@ export class BrokerCore {
         ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
         : new Set<string>();
 
+    // Strip quotedMessageId if the referenced message was authored by a read-blacklisted participant (#8).
+    if (
+      ((excludedAliasIds !== undefined && excludedAliasIds.size > 0) ||
+        (excludedParticipantJids !== undefined && excludedParticipantJids.size > 0)) &&
+      verifiedQuotes.size > 0
+    ) {
+      for (const ref of quoteRefs) {
+        const key = formatSameChatQuoteKey(ref.aliasId, ref.quotedMessageId);
+        if (!verifiedQuotes.has(key)) {
+          continue;
+        }
+        const quotedMsg = this.store.messages.getByMessageId(accountId, ref.quotedMessageId);
+        const quotedParticipantJid =
+          excludedParticipantJids !== undefined && excludedParticipantJids.size > 0
+            ? this.store.messages.getParticipantJidByMessageId(accountId, ref.quotedMessageId)
+            : null;
+        if (
+          (quotedMsg !== null &&
+            (excludedAliasIds?.has(quotedMsg.aliasId) === true ||
+              (quotedMsg.participantAliasId !== undefined &&
+                excludedAliasIds?.has(quotedMsg.participantAliasId) === true))) ||
+          (quotedParticipantJid !== null &&
+            excludedParticipantJids?.has(quotedParticipantJid) === true)
+        ) {
+          verifiedQuotes.delete(key);
+        }
+      }
+    }
+
     return records.map((record) => {
       const participantAliasId =
         record.participantAliasId !== undefined &&
+        !isParticipantHidden(record.participantAliasId) &&
         canProjectParticipantAlias(token, record.participantAliasId) &&
         existingParticipantIds.has(record.participantAliasId)
           ? record.participantAliasId
@@ -3373,6 +6140,15 @@ export class BrokerCore {
     }
     const windowStartIso = new Date(nowMs - rateLimit.periodSeconds * 1000).toISOString();
     return this.store.outbox.countMandateUsageInWindow(mandate.id, windowStartIso);
+  }
+
+  private getElevationRateUsedInWindow(grant: ElevationGrant, nowMs: number): number {
+    const rateLimit = grant.rateLimit;
+    if (rateLimit === null) {
+      return 0;
+    }
+    const windowStartIso = new Date(nowMs - rateLimit.periodSeconds * 1000).toISOString();
+    return this.store.outbox.countElevationUsageInWindow(grant.id, windowStartIso);
   }
 
   private enrichMandateLifecycle(mandate: Mandate, nowMs: number = Date.now()): Mandate {

@@ -15,6 +15,7 @@ import {
 } from './owner-http-bridge.js';
 import { DEFAULT_OWNER_SOCKET_PATH } from './owner-socket-server.js';
 import type { SlotListenerConfig } from './slot-rpc-server.js';
+import { DEFAULT_PASSKEY_ALLOWED_RP_IDS } from './stepup-service.js';
 
 const SlotEnvEntrySchema = z.strictObject({
   slotId: z.string().min(1),
@@ -85,6 +86,26 @@ function parseCommaListEnv(raw: string | undefined): string[] | undefined {
     .filter((entry) => entry.length > 0);
 }
 
+function mergeStringLists(
+  ...lists: (readonly string[] | undefined)[]
+): string[] | undefined {
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (list === undefined) {
+      continue;
+    }
+    for (const entry of list) {
+      const trimmed = entry.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        merged.push(trimmed);
+      }
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function loadOwnerHttpBridgeConfigFromEnv(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): OwnerHttpBridgeConfig | undefined {
@@ -105,8 +126,14 @@ export function loadOwnerHttpBridgeConfigFromEnv(
     DEFAULT_OWNER_BRIDGE_PORT,
     'BROKER_OWNER_BRIDGE_PORT',
   );
-  const allowedHosts = parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_HOSTS);
-  const allowedOrigins = parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS);
+  const allowedHosts = mergeStringLists(
+    parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_HOSTS),
+    parseCommaListEnv(env.WA_OWNER_BRIDGE_ALLOWED_HOSTS),
+  );
+  const allowedOrigins = mergeStringLists(
+    parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS),
+    parseCommaListEnv(env.WA_OWNER_BRIDGE_ALLOWED_ORIGINS),
+  );
   const pairingSecret = env.BROKER_OWNER_BRIDGE_PAIRING_SECRET?.trim();
   const pairingSecretFilePath = env.BROKER_OWNER_BRIDGE_PAIRING_SECRET_FILE?.trim();
   const pairingSecretTtlMs = parsePositiveIntegerEnv(
@@ -211,6 +238,30 @@ export function buildBrokerOptionsFromEnv(
   );
   const ownerHttpBridge = loadOwnerHttpBridgeConfigFromEnv(env);
   const egress = loadEgressHealthFromEnv(env);
+  const allowAcrFallback = parseBooleanEnv(
+    env.WA_ALLOW_ACR_FALLBACK,
+    false,
+    'WA_ALLOW_ACR_FALLBACK',
+  );
+  const requireDeviceBoundPasskey = parseBooleanEnv(
+    env.WA_PASSKEY_REQUIRE_DEVICE_BOUND,
+    false,
+    'WA_PASSKEY_REQUIRE_DEVICE_BOUND',
+  );
+  const resetLocksOnStartup = parseBooleanEnv(
+    env.WA_STEPUP_RESET_LOCKS,
+    false,
+    'WA_STEPUP_RESET_LOCKS',
+  );
+  // #13: Never merge implicit localhost origins into passkeyAllowedOrigins; require explicit config.
+  const configuredPasskeyOrigins = mergeStringLists(
+    parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS),
+    parseCommaListEnv(env.WA_OWNER_BRIDGE_ALLOWED_ORIGINS),
+  );
+  const configuredPasskeyRpIds = mergeStringLists(
+    DEFAULT_PASSKEY_ALLOWED_RP_IDS,
+    parseCommaListEnv(env.WA_OWNER_BRIDGE_RP_ID),
+  );
 
   return {
     dbPath,
@@ -222,6 +273,13 @@ export function buildBrokerOptionsFromEnv(
     agentHttpPort,
     slots,
     logLevel,
+    allowAcrFallback,
+    requireDeviceBoundPasskey,
+    resetLocksOnStartup,
+    ...(configuredPasskeyOrigins !== undefined
+      ? { passkeyAllowedOrigins: configuredPasskeyOrigins }
+      : {}),
+    ...(configuredPasskeyRpIds !== undefined ? { passkeyAllowedRpIds: configuredPasskeyRpIds } : {}),
     ...(ownerHttpBridge !== undefined ? { ownerHttpBridge } : {}),
     ...(egress !== undefined ? { egress } : {}),
     ...(accountDownAlertAccountId !== undefined && accountDownAlertAccountId.length > 0

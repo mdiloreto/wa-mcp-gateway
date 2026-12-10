@@ -1,13 +1,18 @@
 import {
   GatewayError,
+  PERMISSION_TIER_RANK,
+  PermissionTierSchema,
   SHA256_HEX_REGEX,
   TokenScopeSchema,
   isTaintingScopeSet,
+  resolvePermissionTierRank,
+  type PermissionTier,
   type TokenScope,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
 import type { CreateTokenInput, TokenRecord } from '../types.js';
+import { cloneTokenBlacklistsInTx } from './blacklists.js';
 
 interface TokenRow {
   readonly id: string;
@@ -18,6 +23,7 @@ interface TokenRow {
   readonly read_alias_ids_json: string | null;
   readonly identity_alias_ids_json: string | null;
   readonly principal_id: string | null;
+  readonly permission_tier: string | null;
   readonly tainted: number;
   readonly expires_at: string | null;
   readonly revoked_at: string | null;
@@ -77,6 +83,9 @@ function mapRowToToken(row: TokenRow): TokenRecord {
     ? rawAccountIds.map((id) => String(id))
     : [];
 
+  const permissionTier: PermissionTier | null =
+    row.permission_tier !== null ? PermissionTierSchema.parse(row.permission_tier) : null;
+
   return {
     id: row.id,
     name: row.name,
@@ -86,6 +95,7 @@ function mapRowToToken(row: TokenRow): TokenRecord {
     readAliasIds: parseNullableAliasIds(row.read_alias_ids_json),
     identityAliasIds: parseNullableAliasIds(row.identity_alias_ids_json),
     principalId: row.principal_id ?? row.id,
+    permissionTier,
     tainted: row.tainted === 1,
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
@@ -131,6 +141,10 @@ export class TokensRepository {
       'identityAliasIds',
     );
     const tainted = isTaintingScopeSet(scopes);
+    let permissionTier: PermissionTier | null =
+      input.permissionTier !== undefined && input.permissionTier !== null
+        ? PermissionTierSchema.parse(input.permissionTier)
+        : null;
 
     if (input.replacesTokenId !== undefined && input.principalId !== undefined) {
       throw new GatewayError(
@@ -149,10 +163,13 @@ export class TokensRepository {
       }
 
       let principalId = id;
+      let replacedTokenId: string | null = null;
       if (input.replacesTokenId !== undefined) {
         const replaced = this.database.db
-          .prepare('SELECT id, principal_id FROM tokens WHERE id = ?')
-          .get(input.replacesTokenId) as { id: string; principal_id: string | null } | undefined;
+          .prepare('SELECT id, principal_id, permission_tier FROM tokens WHERE id = ?')
+          .get(input.replacesTokenId) as
+          | { id: string; principal_id: string | null; permission_tier: string | null }
+          | undefined;
         if (replaced === undefined) {
           throw new GatewayError(
             'ERR_NOT_FOUND',
@@ -161,6 +178,16 @@ export class TokensRepository {
           );
         }
         principalId = replaced.principal_id ?? replaced.id;
+        replacedTokenId = replaced.id;
+        // #22: When rotating without an explicit permissionTier, inherit a narrowing/equal
+        // tier (L0..L3) so an L0/L1/L2 token is never silently widened to legacy null,
+        // while still never implicitly carrying over elevated L4 widening state.
+        if (input.permissionTier === undefined && replaced.permission_tier !== null) {
+          const replacedTier = PermissionTierSchema.parse(replaced.permission_tier);
+          if (resolvePermissionTierRank(replacedTier) <= PERMISSION_TIER_RANK.L3) {
+            permissionTier = replacedTier;
+          }
+        }
       } else if (input.principalId !== undefined) {
         const trimmedPrincipal = input.principalId.trim();
         if (trimmedPrincipal.length === 0) {
@@ -175,9 +202,9 @@ export class TokensRepository {
         .prepare(
           `INSERT INTO tokens (
             id, name, token_hash, scopes_json, account_ids_json,
-            read_alias_ids_json, identity_alias_ids_json, principal_id,
+            read_alias_ids_json, identity_alias_ids_json, principal_id, permission_tier,
             tainted, expires_at, revoked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -188,11 +215,17 @@ export class TokensRepository {
           readAliasIds !== null ? JSON.stringify(readAliasIds) : null,
           identityAliasIds !== null ? JSON.stringify(identityAliasIds) : null,
           principalId,
+          permissionTier,
           tainted ? 1 : 0,
           input.expiresAt ?? null,
           now,
           now,
         );
+
+      // #10: Clone active token-scoped blacklists onto the replacement token atomically.
+      if (replacedTokenId !== null) {
+        cloneTokenBlacklistsInTx(this.database, replacedTokenId, id, now);
+      }
 
       const created = this.getById(id);
       if (created === null) {
@@ -242,6 +275,29 @@ export class TokensRepository {
       const updated = this.getById(tokenId);
       if (updated === null) {
         throw new Error(`Failed to reload tainted token '${tokenId}'`);
+      }
+      return updated;
+    });
+  }
+
+  public updatePermissionTier(
+    tokenId: string,
+    tier: PermissionTier | null,
+    now?: string,
+  ): TokenRecord {
+    const validatedTier: PermissionTier | null =
+      tier !== null ? PermissionTierSchema.parse(tier) : null;
+    const updatedAt = now ?? new Date().toISOString();
+    return this.database.transaction(() => {
+      const result = this.database.db
+        .prepare('UPDATE tokens SET permission_tier = ?, updated_at = ? WHERE id = ?')
+        .run(validatedTier, updatedAt, tokenId);
+      if (Number(result.changes) === 0) {
+        throw new GatewayError('ERR_NOT_FOUND', `Token '${tokenId}' not found`);
+      }
+      const updated = this.getById(tokenId);
+      if (updated === null) {
+        throw new Error(`Failed to reload token '${tokenId}' after permissionTier update`);
       }
       return updated;
     });

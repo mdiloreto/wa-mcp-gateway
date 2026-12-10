@@ -624,6 +624,12 @@ export async function createTestBroker(
       | 'accountDownAlert'
       | 'runStartupRecovery'
       | 'ownerHttpBridge'
+      | 'allowAcrFallback'
+      | 'requireDeviceBoundPasskey'
+      | 'passkeyAllowedOrigins'
+      | 'passkeyAllowedRpIds'
+      | 'factorChallengeRateLimitMax'
+      | 'factorChallengeRateLimitWindowMs'
       | 'egress'
     >
   >,
@@ -674,6 +680,24 @@ export async function createTestBroker(
     ...(overrides?.rateLimiter !== undefined ? { rateLimiter: overrides.rateLimiter } : {}),
     ...(overrides?.ownerHttpBridge !== undefined
       ? { ownerHttpBridge: overrides.ownerHttpBridge }
+      : {}),
+    ...(overrides?.allowAcrFallback !== undefined
+      ? { allowAcrFallback: overrides.allowAcrFallback }
+      : {}),
+    ...(overrides?.requireDeviceBoundPasskey !== undefined
+      ? { requireDeviceBoundPasskey: overrides.requireDeviceBoundPasskey }
+      : {}),
+    ...(overrides?.passkeyAllowedOrigins !== undefined
+      ? { passkeyAllowedOrigins: overrides.passkeyAllowedOrigins }
+      : {}),
+    ...(overrides?.passkeyAllowedRpIds !== undefined
+      ? { passkeyAllowedRpIds: overrides.passkeyAllowedRpIds }
+      : {}),
+    ...(overrides?.factorChallengeRateLimitMax !== undefined
+      ? { factorChallengeRateLimitMax: overrides.factorChallengeRateLimitMax }
+      : {}),
+    ...(overrides?.factorChallengeRateLimitWindowMs !== undefined
+      ? { factorChallengeRateLimitWindowMs: overrides.factorChallengeRateLimitWindowMs }
       : {}),
     ...(overrides?.egress !== undefined ? { egress: overrides.egress } : {}),
     logLevel: 'debug',
