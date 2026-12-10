@@ -889,4 +889,88 @@ describe('transport-worker authenticated slot RPC integration', () => {
       }),
     ).toEqual({ type: 'response', requestId: 'req-wipe', ok: true, result: { wiped: true } });
   });
+
+  it('reports a lost broker session so the process can exit and be restarted', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-rpc-restart-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const slotSecret = 'slot-1-secret-0123456789abcdef0123456789abcdef';
+    const secretFile = join(dir, 'slot-1.secret');
+    await writeFile(secretFile, `${slotSecret}\n`, { mode: 0o400 });
+    await chmod(secretFile, 0o400);
+
+    const firstBroker = await createFakeBrokerRpcServer('slot-1', slotSecret);
+    cleanups.push(() => firstBroker.close());
+
+    const config = await loadWorkerConfigFromEnv({
+      env: {
+        SLOT_ID: 'slot-1',
+        BROKER_RPC_HOST: '127.0.0.1',
+        BROKER_RPC_PORT: String(firstBroker.port),
+        SLOT_SECRET_FILE: secretFile,
+        AUTH_DIR: join(dir, 'auth'),
+        EGRESS_PROXY_URL: 'http://127.0.0.1:3128',
+        WA_VERSION: '2.3000.1020000000',
+      },
+    });
+
+    const worker: StartedTransportWorker = await startTransportWorker(config, {
+      socketFactory: () => createFakeBaileysSocket().socket,
+    });
+    cleanups.push(() => worker.stop());
+
+    expect(worker.rpcWorker.isAuthenticated()).toBe(true);
+
+    await firstBroker.close();
+    const lost = await Promise.race([
+      worker.brokerLost.then(() => true),
+      new Promise<boolean>((resolve) =>
+        setTimeout(() => {
+          resolve(false);
+        }, 3000),
+      ),
+    ]);
+    expect(lost).toBe(true);
+  });
+
+  it('does not report a lost broker when the worker is stopped', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-rpc-stop-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const slotSecret = 'slot-1-secret-0123456789abcdef0123456789abcdef';
+    const secretFile = join(dir, 'slot-1.secret');
+    await writeFile(secretFile, `${slotSecret}\n`, { mode: 0o400 });
+    await chmod(secretFile, 0o400);
+
+    const broker = await createFakeBrokerRpcServer('slot-1', slotSecret);
+    cleanups.push(() => broker.close());
+
+    const config = await loadWorkerConfigFromEnv({
+      env: {
+        SLOT_ID: 'slot-1',
+        BROKER_RPC_HOST: '127.0.0.1',
+        BROKER_RPC_PORT: String(broker.port),
+        SLOT_SECRET_FILE: secretFile,
+        AUTH_DIR: join(dir, 'auth'),
+        EGRESS_PROXY_URL: 'http://127.0.0.1:3128',
+        WA_VERSION: '2.3000.1020000000',
+      },
+    });
+
+    const worker: StartedTransportWorker = await startTransportWorker(config, {
+      socketFactory: () => createFakeBaileysSocket().socket,
+    });
+    expect(worker.rpcWorker.isAuthenticated()).toBe(true);
+
+    await worker.stop();
+    const lost = await Promise.race([
+      worker.brokerLost.then(() => true),
+      new Promise<boolean>((resolve) =>
+        setTimeout(() => {
+          resolve(false);
+        }, 500),
+      ),
+    ]);
+    expect(lost).toBe(false);
+  });
 });
