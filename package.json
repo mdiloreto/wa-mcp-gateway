@@ -18,7 +18,7 @@
     "build": "tsc -b",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --emitDeclarationOnly",
-    "lint": "eslint .",
+    "lint": "node --max-old-space-size=4096 ./node_modules/eslint/bin/eslint.js .",
     "check:pii": "node scripts/check-pii.mjs",
     "test": "vitest run",
     "test:sandbox": "node scripts/test-sandbox.mjs"
