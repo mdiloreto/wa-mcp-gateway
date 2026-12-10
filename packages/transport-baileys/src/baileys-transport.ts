@@ -520,6 +520,15 @@ function isEmittableLinkTimeMessage(msg: WAMessage): boolean {
   return remoteJid !== 'status@broadcast' && !remoteJid.endsWith('@newsletter');
 }
 
+/** The LID of a LID-keyed message that has no `remoteJidAlt` yet, else undefined. */
+function lidNeedingPnAlt(msg: WAMessage): string | undefined {
+  const { remoteJid, remoteJidAlt } = msg.key;
+  if (typeof remoteJid !== 'string' || !remoteJid.endsWith('@lid')) {
+    return undefined;
+  }
+  return typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0 ? undefined : remoteJid;
+}
+
 /**
  * Builds the LID -> phone-number JID map for one link-time batch, once per batch.
  * Priority: the socket's stored `signalRepository.lidMapping` (normalized with
@@ -570,14 +579,9 @@ async function resolveLinkTimePnJidMap(
   // socket (fakes, older versions) lacks signalRepository/lidMapping.
   const lids = new Set<string>();
   for (const msg of messages) {
-    const remoteJid = msg.key.remoteJid;
-    const remoteJidAlt = msg.key.remoteJidAlt;
-    if (
-      typeof remoteJid === 'string' &&
-      remoteJid.endsWith('@lid') &&
-      !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
-    ) {
-      lids.add(remoteJid);
+    const lid = lidNeedingPnAlt(msg);
+    if (lid !== undefined) {
+      lids.add(lid);
     }
   }
   const lidMapping = sock.signalRepository?.lidMapping;
@@ -1370,14 +1374,8 @@ export class BaileysAccountTransport implements AccountTransport {
       .sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.index - b.index));
     for (const { msg } of ordered) {
       try {
-        const remoteJid = msg.key.remoteJid;
-        const remoteJidAlt = msg.key.remoteJidAlt;
-        const pnJid =
-          typeof remoteJid === 'string' &&
-          remoteJid.endsWith('@lid') &&
-          !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
-            ? pnByLid.get(remoteJid)
-            : undefined;
+        const lid = lidNeedingPnAlt(msg);
+        const pnJid = lid !== undefined ? pnByLid.get(lid) : undefined;
         const mappedMessage =
           pnJid !== undefined
             ? ({
