@@ -154,7 +154,9 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-${{ matrix.role }}
 
       - name: Attest build provenance
-        if: needs.prepare.outputs.is_dry_run != 'true'
+        # GitHub Artifact Attestations are unavailable on user-owned private repositories;
+        # always enforced once the repository is PUBLIC.
+        if: needs.prepare.outputs.is_dry_run != 'true' && github.event.repository.private != true
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.role }}
