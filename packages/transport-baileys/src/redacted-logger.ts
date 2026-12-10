@@ -19,6 +19,8 @@ export const REDACTED_LOG_PATHS: readonly string[] = [
   '*.historySyncNotification',
   'error.data.url',
   '*.error.data.url',
+  'error.output.payload.message',
+  '*.error.output.payload.message',
   'caption',
   '*.caption',
   'authorization',

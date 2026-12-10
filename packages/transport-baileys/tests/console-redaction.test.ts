@@ -145,16 +145,26 @@ describe('REDACTED_LOG_PATHS', () => {
     expect(output()).not.toContain('SENTINEL-PROTO-KEY');
   });
 
-  it('redacts only the signed download URL of a failed-download error, not the whole error', () => {
+  it('redacts the signed download URL of a Boom-shaped failed-download error without dropping the error', () => {
     const { log, output } = captureChild();
-    const error = Object.assign(new Error('media download failed'), {
-      data: { url: 'https://cdn.example/SENTINEL-URL?sig=abc' },
-    });
+    const url = 'https://cdn.example/SENTINEL-URL?sig=abc';
+    // Shape of the Boom Baileys throws on a failed fetch; `@hapi/boom` is not a declared dependency here.
+    const error = {
+      isBoom: true,
+      data: { url },
+      output: {
+        statusCode: 404,
+        payload: {
+          statusCode: 404,
+          error: 'Not Found',
+          message: `Failed to fetch stream from ${url}`,
+        },
+      },
+    };
     log.error({ error }, 'failed to handle history');
 
     expect(output()).toContain('[REDACTED]');
     expect(output()).not.toContain('SENTINEL-URL');
-    // Plain pino never serializes an Error's message under an `error` key; only `data.url` is censored.
-    expect(output()).toContain('"error":{"data":{"url":"[REDACTED]"}}');
+    expect(output()).toContain('"statusCode":404');
   });
 });
