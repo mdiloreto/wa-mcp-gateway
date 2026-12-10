@@ -12,6 +12,8 @@ import {
   RpcPushEventSchema,
   TransportCreateGroupInputSchema,
   TransportCreateGroupResultSchema,
+  TransportFetchHistoryInputSchema,
+  TransportFetchHistoryResultSchema,
   TransportOutboxSeenResultSchema,
   TransportSendResultSchema,
   TransportTombstoneResultSchema,
@@ -24,6 +26,8 @@ import {
   type TransportCreateGroupInput,
   type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
+  type TransportFetchHistoryInput,
+  type TransportFetchHistoryResult,
   type TransportMediaMetadata,
   type TransportOutboxSeenResult,
   type TransportSendMenuReplyInput,
@@ -76,6 +80,8 @@ export interface DownloadedMediaBuffer {
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+// Must outlast the transport's overall ON_DEMAND history wait (30s) plus RPC overhead.
+const FETCH_HISTORY_COMMAND_TIMEOUT_MS = 45_000;
 const MAX_CONCURRENT_INBOUND_STREAMS = 16;
 
 interface PendingCommand {
@@ -592,6 +598,25 @@ export class SlotRpcServer {
     return TransportCreateGroupResultSchema.parse(this.unwrapOkResponse(res));
   }
 
+  public async fetchHistory(
+    slotId: string,
+    input: TransportFetchHistoryInput,
+  ): Promise<TransportFetchHistoryResult> {
+    const params = TransportFetchHistoryInputSchema.parse(input);
+    const res = await this.invoke(
+      slotId,
+      {
+        type: 'command',
+        requestId: `req_${randomUUID()}`,
+        command: 'fetchHistory',
+        params,
+      },
+      undefined,
+      Math.max(this.commandTimeoutMs, FETCH_HISTORY_COMMAND_TIMEOUT_MS),
+    );
+    return TransportFetchHistoryResultSchema.parse(this.unwrapOkResponse(res));
+  }
+
   // ==========================================================================
   // Internal Connection & Handshake State Machine
   // ==========================================================================
@@ -612,9 +637,10 @@ export class SlotRpcServer {
     slotId: string,
     request: RpcCommandRequest,
     blobUpload?: { readonly streamId: string; readonly stream: AsyncIterable<Uint8Array> },
+    timeoutMs: number = this.commandTimeoutMs,
   ): Promise<RpcCommandResponse> {
     const session = this.requireOnlineSession(slotId);
-    return session.sendCommand(request, this.commandTimeoutMs, blobUpload);
+    return session.sendCommand(request, timeoutMs, blobUpload);
   }
 
   private unwrapOkResponse(response: RpcCommandResponse): unknown {

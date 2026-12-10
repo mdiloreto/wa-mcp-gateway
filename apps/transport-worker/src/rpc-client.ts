@@ -394,6 +394,16 @@ export class TransportRpcWorker {
         const result = await this.transport.createGroup(req.params);
         return { type: 'response', requestId: req.requestId, ok: true, result };
       }
+      case 'fetchHistory': {
+        if (typeof this.transport.fetchHistory !== 'function') {
+          throw new GatewayError(
+            'ERR_UNSUPPORTED_OPERATION',
+            'Active transport does not support fetchHistory',
+          );
+        }
+        const result = await this.transport.fetchHistory(req.params);
+        return { type: 'response', requestId: req.requestId, ok: true, result };
+      }
     }
   }
 

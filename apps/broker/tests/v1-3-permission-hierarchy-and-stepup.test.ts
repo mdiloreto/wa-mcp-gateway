@@ -3016,7 +3016,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     }
   });
 
-  it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 23 STEP_UP_GATED_OPS (#17)', async () => {
+  it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 24 STEP_UP_GATED_OPS (#17)', async () => {
     const h = await setup({ factorChallengeRateLimitMax: 500 });
     await h.initPassphrase();
 
@@ -3401,11 +3401,20 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
           { field: 'status', value: 'disconnected' },
         ],
       },
+      {
+        op: 'chat:backfill',
+        baseParams: { accountId: 'acct1', alias: 'alice', count: 50 },
+        mutations: [
+          { field: 'accountId', value: 'acct2' },
+          { field: 'alias', value: 'bob' },
+          { field: 'count', value: 51 },
+        ],
+      },
     ];
 
-    // Assert complete coverage of ALL 23 STEP_UP_GATED_OPS!
+    // Assert complete coverage of ALL 24 STEP_UP_GATED_OPS!
     expect(cases.map((c) => c.op).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
-    expect(STEP_UP_GATED_OPS).toHaveLength(23);
+    expect(STEP_UP_GATED_OPS).toHaveLength(24);
 
     for (const tc of cases) {
       const baseHash = computeStepUpOpHash(tc.op, tc.baseParams);

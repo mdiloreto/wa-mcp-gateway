@@ -20,6 +20,8 @@ import {
   type TransportCreateGroupInput,
   type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
+  type TransportFetchHistoryInput,
+  type TransportFetchHistoryResult,
   type TransportMediaMetadata,
   type TransportOutboxSeenResult,
   type TransportSendMenuReplyInput,
@@ -121,6 +123,9 @@ export interface FakeSlotHandlers {
   onCreateGroup?: (
     input: TransportCreateGroupInput,
   ) => Promise<TransportCreateGroupResult> | TransportCreateGroupResult;
+  onFetchHistory?: (
+    input: TransportFetchHistoryInput,
+  ) => Promise<TransportFetchHistoryResult> | TransportFetchHistoryResult;
 }
 
 /**
@@ -133,6 +138,7 @@ export class FakeSlotRpcClient {
   public readonly sentMedias: CapturedMediaUpload[] = [];
   public readonly sentMenuReplies: TransportSendMenuReplyInput[] = [];
   public readonly createdGroups: TransportCreateGroupInput[] = [];
+  public readonly fetchedHistories: TransportFetchHistoryInput[] = [];
   public readonly handlers: FakeSlotHandlers;
 
   private readonly socket: Socket;
@@ -445,6 +451,15 @@ export class FakeSlotRpcClient {
                   participantJids: [...(cmd.params.participants ?? [])],
                   createdAt: new Date().toISOString(),
                 };
+          this.sendOk(cmd.requestId, res);
+          return;
+        }
+        case 'fetchHistory': {
+          this.fetchedHistories.push(cmd.params);
+          const res: TransportFetchHistoryResult =
+            this.handlers.onFetchHistory !== undefined
+              ? await this.handlers.onFetchHistory(cmd.params)
+              : { received: 0, timedOut: false };
           this.sendOk(cmd.requestId, res);
           return;
         }

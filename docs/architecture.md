@@ -205,6 +205,8 @@ sequenceDiagram
   end
 ```
 
+History sync keeps `syncFullHistory: false` but no longer rejects link-time batches: the transport keeps the history WhatsApp sends for a freshly linked account and re-emits every message through the same broker `inboundMessage` pipeline, so unregistered JIDs are still dropped, self-chat is still stripped, and storage stays deduplicated by message id. Owner-requested `ON_DEMAND` sync is still processed only while a step-up-gated `wa-owner chats backfill` fetch for one registered alias is in flight.
+
 Highlights:
 - **Untrusted Unicode Sanitization**: `sanitizeUntrustedText()` strips bidi controls (`U+202A–U+202E`, `U+2066–U+2069`, `U+200E–U+200F`, `U+061C`), zero-width characters (`U+200B–U+200D`, `U+FEFF`, `U+2060`), and Unicode Tag characters (`U+E0000–U+E007F`) both before and after `NFKC` normalization, and enforces code-point-safe truncation across all 11 inbound fields (`text`, `caption`, `pushName`, `groupSubject`, `groupDescription`, `fileName`, `quotedMessage`, `pollOptions`, `vcard`, `locationName`, `reaction`).
 - **Subscribe-Before-Query Long Polling**: `MessageWaitBus` registers the waiter (capped at `4` per token / `64` global -> `ERR_RATE_LIMITED`) *before* querying SQLite so messages committed concurrently with a `wa_messages_wait` call are never lost or duplicated. Client disconnects propagate via `AbortSignal` to release broker waiters immediately.
