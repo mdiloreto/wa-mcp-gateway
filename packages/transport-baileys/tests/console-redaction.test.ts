@@ -110,7 +110,7 @@ describe('installConsoleRedaction', () => {
 });
 
 describe('REDACTED_LOG_PATHS', () => {
-  it('redacts a history notification logged through a child logger', () => {
+  function captureChild(): { readonly log: pino.Logger; readonly output: () => string } {
     const lines: string[] = [];
     const sink = new Writable({
       write(chunk: Buffer, _encoding, cb) {
@@ -119,17 +119,42 @@ describe('REDACTED_LOG_PATHS', () => {
       },
     });
     const logger = pino({ redact: { paths: [...REDACTED_LOG_PATHS], censor: '[REDACTED]' } }, sink);
+    return { log: logger.child({ class: 'baileys' }), output: () => lines.join('') };
+  }
 
-    logger
-      .child({ class: 'baileys' })
-      .info(
-        { histNotification: { mediaKey: 'SENTINEL-MEDIA-KEY', directPath: 'SENTINEL-DIRECT-PATH' } },
-        'got history notification',
-      );
+  it('redacts a history notification logged through a child logger', () => {
+    const { log, output } = captureChild();
+    log.info(
+      { histNotification: { mediaKey: 'SENTINEL-MEDIA-KEY', directPath: 'SENTINEL-DIRECT-PATH' } },
+      'got history notification',
+    );
 
-    const output = lines.join('');
-    expect(output).toContain('[REDACTED]');
-    expect(output).not.toContain('SENTINEL-MEDIA-KEY');
-    expect(output).not.toContain('SENTINEL-DIRECT-PATH');
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-MEDIA-KEY');
+    expect(output()).not.toContain('SENTINEL-DIRECT-PATH');
+  });
+
+  it('redacts a history sync notification nested in a logged protocol message', () => {
+    const { log, output } = captureChild();
+    log.info(
+      { protocolMsg: { historySyncNotification: { mediaKey: 'SENTINEL-PROTO-KEY' } } },
+      'got empty app state key share',
+    );
+
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-PROTO-KEY');
+  });
+
+  it('redacts only the signed download URL of a failed-download error, not the whole error', () => {
+    const { log, output } = captureChild();
+    const error = Object.assign(new Error('media download failed'), {
+      data: { url: 'https://cdn.example/SENTINEL-URL?sig=abc' },
+    });
+    log.error({ error }, 'failed to handle history');
+
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-URL');
+    // Plain pino never serializes an Error's message under an `error` key; only `data.url` is censored.
+    expect(output()).toContain('"error":{"data":{"url":"[REDACTED]"}}');
   });
 });
