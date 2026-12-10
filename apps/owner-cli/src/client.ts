@@ -618,6 +618,7 @@ export class OwnerSocketClient {
   public enrollStepUpFactor(input: {
     readonly factor: OwnerFactorEnrollPayload;
     readonly deactivateExisting: boolean;
+    readonly passphraseSaltHex?: string;
     readonly stepUp?: OwnerStepUpCredential;
   }): Promise<{
     readonly factor: OwnerStepUpFactorView;

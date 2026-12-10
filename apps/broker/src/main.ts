@@ -248,6 +248,11 @@ export function buildBrokerOptionsFromEnv(
     false,
     'WA_PASSKEY_REQUIRE_DEVICE_BOUND',
   );
+  const resetLocksOnStartup = parseBooleanEnv(
+    env.WA_STEPUP_RESET_LOCKS,
+    false,
+    'WA_STEPUP_RESET_LOCKS',
+  );
   // #13: Never merge implicit localhost origins into passkeyAllowedOrigins; require explicit config.
   const configuredPasskeyOrigins = mergeStringLists(
     parseCommaListEnv(env.BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS),
@@ -270,6 +275,7 @@ export function buildBrokerOptionsFromEnv(
     logLevel,
     allowAcrFallback,
     requireDeviceBoundPasskey,
+    resetLocksOnStartup,
     ...(configuredPasskeyOrigins !== undefined
       ? { passkeyAllowedOrigins: configuredPasskeyOrigins }
       : {}),

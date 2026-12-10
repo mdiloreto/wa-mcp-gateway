@@ -581,6 +581,18 @@ const BatchOutboxApproveParamsSchema = z.strictObject({
   outboxId: z.string().min(1),
 });
 
+export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
+  'alias:add': BatchAliasAddParamsSchema,
+  'alias:update': BatchAliasUpdateParamsSchema,
+  'blacklist:add': BatchBlacklistAddParamsSchema,
+  'policy:set': BatchPolicySetParamsSchema,
+  'token:issue': BatchTokenIssueParamsSchema,
+  'mandate:create': BatchMandateCreateParamsSchema,
+  'mandate:renew': BatchMandateRenewParamsSchema,
+  'elevation:grant': BatchElevationGrantParamsSchema,
+  'outbox:approve': BatchOutboxApproveParamsSchema,
+});
+
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
 function hasAsciiControlChar(value: string): boolean {
@@ -2092,6 +2104,7 @@ export class BrokerCore {
   public ownerEnrollStepUpFactor(input: {
     readonly factor: BrokerFactorEnrollmentInput;
     readonly deactivateExisting: boolean;
+    readonly passphraseSaltHex?: string;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): StepUpEnrollResponse {
     return this.stepUp.enrollFactorWithStepUp(input);

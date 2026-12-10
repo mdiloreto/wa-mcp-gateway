@@ -2056,13 +2056,15 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     expect((validAfterLockClear.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
 
     // 2. Enroll TOTP factor and verify 5 wrong TOTP codes lock out even before a valid 6th code
+    const clientLockoutTotpSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
     const totpEnrollParams = {
       factorType: 'totp',
       label: 'lockout-totp',
       deactivateExisting: true,
+      secretBase32: clientLockoutTotpSecret,
     };
     const totpEnrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
-      factor: { factorType: 'totp', label: 'lockout-totp' },
+      factor: { factorType: 'totp', label: 'lockout-totp', secretBase32: clientLockoutTotpSecret },
       deactivateExisting: true,
       stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', totpEnrollParams),
     });

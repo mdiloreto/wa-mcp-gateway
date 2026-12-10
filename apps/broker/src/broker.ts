@@ -33,6 +33,7 @@ export interface BrokerDaemonOptions {
   readonly ownerHttpBridge?: OwnerHttpBridgeConfig;
   readonly allowAcrFallback?: boolean;
   readonly requireDeviceBoundPasskey?: boolean;
+  readonly resetLocksOnStartup?: boolean;
   readonly passkeyAllowedOrigins?: readonly string[];
   readonly passkeyAllowedRpIds?: readonly string[];
   readonly factorChallengeRateLimitMax?: number;
@@ -140,6 +141,9 @@ export class BrokerDaemon {
         : {}),
       ...(options.requireDeviceBoundPasskey !== undefined
         ? { requireDeviceBoundPasskey: options.requireDeviceBoundPasskey }
+        : {}),
+      ...(options.resetLocksOnStartup !== undefined
+        ? { resetLocksOnStartup: options.resetLocksOnStartup }
         : {}),
       ...(options.passkeyAllowedOrigins !== undefined
         ? { passkeyAllowedOrigins: options.passkeyAllowedOrigins }

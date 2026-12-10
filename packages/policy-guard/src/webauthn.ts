@@ -502,7 +502,9 @@ export function verifyWebAuthnAssertion(
   }
 
   if (!signatureValid) {
-    throw new GatewayError('ERR_STEP_UP_INVALID', 'WebAuthn assertion signature verification failed');
+    throw new GatewayError('ERR_STEP_UP_INVALID', 'WebAuthn assertion signature verification failed', {
+      reason: 'signature_invalid',
+    });
   }
 
   if (input.requireDeviceBound === true && backupEligible) {

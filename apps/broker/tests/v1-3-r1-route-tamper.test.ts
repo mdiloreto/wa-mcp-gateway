@@ -1,17 +1,29 @@
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { BATCH_STEP_UP_ALLOWED_OPS } from '@wa-mcp-gateway/core-contracts';
 import {
   STEP_UP_GATED_OPS,
   computePasskeyEnrollCanonicalParams,
+  computeStepUpOpHash,
+  createEnrollPassphraseCommitment,
   generateTotpCode,
-  hashEnrollPassphraseCommitment,
+  generateTotpSecret,
+  verifyEnrollPassphraseCommitment,
   type StepUpGatedOp,
 } from '@wa-mcp-gateway/policy-guard';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BATCH_OPERATION_PARAM_SCHEMAS,
+  OWNER_GATED_ROUTE_BODY_SCHEMAS,
   OwnerHttpBridge,
+  StepUpPasskeyFactorEnrollSchema,
+  StepUpPassphraseFactorEnrollSchema,
+  StepUpTotpFactorEnrollSchema,
+  buildBrokerOptionsFromEnv,
   buildChallengeSummary,
+  buildOobChallengeSummary,
+  createBrokerDaemon,
   createBrokerLogger,
   sanitizeSummaryText,
 } from '../src/index.js';
@@ -119,41 +131,158 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
   });
 
   // ==========================================================================
-  // R2-5: Real Route-Level 23-Op R1 Per-Field Tamper Suite
+  // R2-5 / R3-5: Non-Vacuous Schema-Driven 23-Op Route-Level Tamper Suite
   // ==========================================================================
-  it('R2-5: rejects single-field tampering across ALL 23 STEP_UP_GATED_OPS over real OwnerSocketServer routes', async () => {
+  it('R3-5: verifies positive control + opHash delta + schema-driven per-field tamper rejection across ALL 23 STEP_UP_GATED_OPS and ALL 9 batchable ops', async () => {
     const h = await setup({
-      factorChallengeRateLimitMax: 500,
+      allowAcrFallback: true,
+      factorChallengeRateLimitMax: 1000,
       passkeyAllowedOrigins: ['http://localhost:8790', 'http://localhost:8795'],
       passkeyAllowedRpIds: ['localhost', 'example.com'],
     });
     await h.initPassphrase();
-    await h.connectSlot('slot-1');
-    await h.connectSlot('slot-2');
+    const ppFactorId = h.broker.store.stepUp.listActiveFactors()[0]?.id ?? '';
+    expect(ppFactorId.length).toBeGreaterThan(0);
+    let createdGroupSeq = 0;
+    await h.connectSlot('slot-1', {
+      onLinkPairingCode: () => 'PAIR-1234',
+      onCreateGroup: (inp) => {
+        createdGroupSeq += 1;
+        return {
+          groupJid: `12036300000000090${createdGroupSeq}@g.us`,
+          subject: inp.subject,
+          participantJids: [...(inp.participants ?? [])],
+          createdAt: new Date().toISOString(),
+        };
+      },
+    });
+    await h.connectSlot('slot-2', {
+      onLinkPairingCode: () => 'PAIR-5678',
+      onCreateGroup: (inp) => {
+        createdGroupSeq += 1;
+        return {
+          groupJid: `12036300000000099${createdGroupSeq}@g.us`,
+          subject: inp.subject,
+          participantJids: [...(inp.participants ?? [])],
+          createdAt: new Date().toISOString(),
+        };
+      },
+    });
 
-    const resetFactorLock = (): void => {
-      h.broker.store.database.db
-        .prepare('UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL')
-        .run();
-    };
+    // Schema completeness sanity: OWNER_GATED_ROUTE_BODY_SCHEMAS MUST match all 23 STEP_UP_GATED_OPS!
+    expect(Object.keys(OWNER_GATED_ROUTE_BODY_SCHEMAS).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
+    expect(Object.keys(BATCH_OPERATION_PARAM_SCHEMAS).sort()).toEqual(
+      [...BATCH_STEP_UP_ALLOWED_OPS].sort(),
+    );
+
+    const verifySpy = vi.spyOn(h.broker.stepUp, 'verifyOperationStepUp');
 
     const testedOps = new Set<StepUpGatedOp>();
+    const positiveControlOps = new Set<StepUpGatedOp>();
+    const testedSchemaKeysByOp = new Map<StepUpGatedOp, Set<string>>();
+    const testedEnrollArmKeys = {
+      passphrase: new Set<string>(),
+      totp: new Set<string>(),
+      passkey: new Set<string>(),
+    };
+    const testedBatchOps = new Set<string>();
+
+    function recordSchemaKeys(op: StepUpGatedOp, keys: readonly string[]): void {
+      let set = testedSchemaKeysByOp.get(op);
+      if (set === undefined) {
+        set = new Set<string>();
+        testedSchemaKeysByOp.set(op, set);
+      }
+      for (const k of keys) {
+        set.add(k);
+      }
+    }
+
+    function lastCapturedRouteOpHash(expectedOp: StepUpGatedOp): string {
+      const matching = verifySpy.mock.calls.filter(([arg]) => arg.operation === expectedOp);
+      const lastCall = matching[matching.length - 1];
+      expect(
+        lastCall,
+        `[${expectedOp}] expected route to invoke verifyOperationStepUp('${expectedOp}')`,
+      ).toBeDefined();
+      const firstArg = lastCall?.[0];
+      return computeStepUpOpHash(expectedOp, firstArg?.params);
+    }
+
+    async function assertPositiveControl(input: {
+      readonly op: StepUpGatedOp;
+      readonly challengeParams: unknown;
+      readonly method: 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+      readonly routePath: string;
+      readonly body: Record<string, unknown>;
+      readonly label?: string;
+    }): Promise<{ readonly baseRouteOpHash: string; readonly resBody: unknown }> {
+      testedOps.add(input.op);
+      verifySpy.mockClear();
+      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: input.op,
+        params: input.challengeParams,
+        factorId: ppFactorId,
+      });
+      expect(
+        chRes.status,
+        `[${input.op} positive${input.label ? ` :: ${input.label}` : ''}] challenge create failed: ${JSON.stringify(chRes.body)}`,
+      ).toBe(200);
+      const chBody = chRes.body as { challengeId: string; opHash: string };
+      const res = await ownerUnixRequest(h.socketPath, input.method, input.routePath, {
+        ...input.body,
+        stepUp: { challengeId: chBody.challengeId, passphrase: TEST_PASSPHRASE },
+      });
+      expect(
+        res.status >= 200 && res.status < 300,
+        `[${input.op} positive${input.label ? ` :: ${input.label}` : ''}] expected 2xx, got ${res.status}: ${JSON.stringify(res.body)}`,
+      ).toBe(true);
+      const baseRouteOpHash = lastCapturedRouteOpHash(input.op);
+      expect(
+        baseRouteOpHash,
+        `[${input.op} positive] route opHash must equal challenge opHash`,
+      ).toBe(chBody.opHash);
+      positiveControlOps.add(input.op);
+      return { baseRouteOpHash, resBody: res.body };
+    }
 
     async function assertRouteTamperRejected(input: {
       readonly op: StepUpGatedOp;
+      readonly baseRouteOpHash: string;
       readonly challengeParams: unknown;
       readonly method: 'POST' | 'PATCH' | 'PUT' | 'DELETE';
       readonly routePath: string;
       readonly tamperedBody: Record<string, unknown>;
       readonly label: string;
+      readonly schemaKeys?: readonly string[];
     }): Promise<void> {
       testedOps.add(input.op);
-      resetFactorLock();
-      const stepUp = await createStepUpCred(h.socketPath, input.op, input.challengeParams);
+      if (input.schemaKeys !== undefined) {
+        recordSchemaKeys(input.op, input.schemaKeys);
+      }
+      verifySpy.mockClear();
+      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: input.op,
+        params: input.challengeParams,
+        factorId: ppFactorId,
+      });
+      expect(
+        chRes.status,
+        `[${input.op} :: ${input.label}] challenge create failed: ${JSON.stringify(chRes.body)}`,
+      ).toBe(200);
+      const stepUp = {
+        challengeId: (chRes.body as { challengeId: string }).challengeId,
+        passphrase: TEST_PASSPHRASE,
+      };
       const res = await ownerUnixRequest(h.socketPath, input.method, input.routePath, {
         ...input.tamperedBody,
         stepUp,
       });
+      const mutatedRouteOpHash = lastCapturedRouteOpHash(input.op);
+      expect(
+        mutatedRouteOpHash,
+        `[${input.op} :: ${input.label}] route opHash DID NOT CHANGE when field mutated (vacuous binding!)`,
+      ).not.toBe(input.baseRouteOpHash);
       expect(
         res.status,
         `[${input.op} :: ${input.label}] expected HTTP 403, got ${res.status}: ${JSON.stringify(res.body)}`,
@@ -245,6 +374,21 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     expect(a3Res.status).toBe(201);
     const alias3Id = (a3Res.body as { alias: { id: string } }).alias.id;
 
+    const aRemoveParams = {
+      accountId: 'acct-1',
+      alias: 'temp_remove',
+      jid: '15551110077@s.whatsapp.net',
+      type: 'dm',
+      displayName: 'Temp Remove',
+      allowlisted: false,
+    };
+    const aRemoveRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...aRemoveParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', aRemoveParams),
+    });
+    expect(aRemoveRes.status).toBe(201);
+    const aliasRemoveId = (aRemoveRes.body as { alias: { id: string } }).alias.id;
+
     // Issue two L4 tokens (tok1, tok2) spanning acct-1 & acct-2.
     const tok1Params = {
       name: 'tok-1',
@@ -331,7 +475,7 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     expect(blkRes.status).toBe(201);
     const blk1Id = (blkRes.body as { blacklist: { id: string } }).blacklist.id;
 
-    // Create two outbox items for outbox:approve & outbox:resolve.
+    // Create outbox items for outbox:approve, outbox:resolve, and batch outbox:approve.
     const outbox1 = h.broker.store.outbox.create({
       accountId: 'acct-1',
       aliasId: alias1Id,
@@ -352,15 +496,27 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       idempotencyKey: 'idem-tamper-2',
       payload: { action: 'send:text', text: 'different text' },
     });
+    const outboxUncertain = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId: alias1Id,
+      tokenId: tok1Id,
+      mandateId: mandate1Id,
+      action: 'send:text',
+      initialStatus: 'uncertain',
+      idempotencyKey: 'idem-tamper-uncertain',
+      payload: { action: 'send:text', text: 'uncertain delivery' },
+    });
 
-    // Enroll a secondary TOTP factor so stepup:revoke has a real second factor ID.
+    // Enroll a secondary TOTP factor (with client-generated secretBase32, R3-4) so stepup:revoke has a real second factor ID.
+    const secTotpSecret = generateTotpSecret().secretBase32;
     const secTotpParams = {
       factorType: 'totp',
       label: 'sec-totp',
       deactivateExisting: false,
+      secretBase32: secTotpSecret,
     };
     const secTotpRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
-      factor: { factorType: 'totp', label: 'sec-totp' },
+      factor: { factorType: 'totp', label: 'sec-totp', secretBase32: secTotpSecret },
       deactivateExisting: false,
       stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', secTotpParams),
     });
@@ -368,52 +524,93 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     const secFactorId = (secTotpRes.body as { factor: { id: string } }).factor.id;
 
     // ------------------------------------------------------------------------
-    // 1. stepup:enroll (passphrase, TOTP, passkey)
+    // 1. stepup:enroll (passphrase, TOTP, passkey — positive control + ALL fields!)
     // ------------------------------------------------------------------------
+    // 1a. Passphrase enroll
     const pwA = 'passphrase-alpha-123456';
     const pwB = 'passphrase-bravo-654321';
+    const pwCommitA = createEnrollPassphraseCommitment(pwA);
+    const pwAltSalt = randomBytes(16).toString('hex');
     const pwChallengeParams = {
       factorType: 'passphrase',
       label: 'pw-rot',
       deactivateExisting: false,
-      passphraseSha256: hashEnrollPassphraseCommitment(pwA),
+      passphraseSaltHex: pwCommitA.saltHex,
+      passphraseCommitmentHex: pwCommitA.commitmentHex,
     };
-    await assertRouteTamperRejected({
+    const pwBaseBody = {
+      factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwA },
+      deactivateExisting: false,
+      passphraseSaltHex: pwCommitA.saltHex,
+    };
+    const { baseRouteOpHash: pwBaseHash } = await assertPositiveControl({
       op: 'stepup:enroll',
       challengeParams: pwChallengeParams,
       method: 'POST',
       routePath: '/owner/stepup/enroll',
-      tamperedBody: {
-        factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwB },
-        deactivateExisting: false,
-      },
-      label: 'passphrase A vs B (R2-3)',
+      body: pwBaseBody,
+      label: 'passphrase',
     });
-    await assertRouteTamperRejected({
-      op: 'stepup:enroll',
-      challengeParams: pwChallengeParams,
-      method: 'POST',
-      routePath: '/owner/stepup/enroll',
-      tamperedBody: {
-        factor: { factorType: 'passphrase', label: 'pw-rot-other', passphrase: pwA },
-        deactivateExisting: false,
-      },
-      label: 'passphrase label',
-    });
-    await assertRouteTamperRejected({
-      op: 'stepup:enroll',
-      challengeParams: pwChallengeParams,
-      method: 'POST',
-      routePath: '/owner/stepup/enroll',
-      tamperedBody: {
-        factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwA },
-        deactivateExisting: true,
-      },
-      label: 'passphrase deactivateExisting',
-    });
+    for (const [label, body, armKey, topKeys] of [
+      [
+        'passphrase A vs B (R3-3)',
+        {
+          factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwB },
+          deactivateExisting: false,
+          passphraseSaltHex: pwCommitA.saltHex,
+        },
+        'passphrase',
+        [] as const,
+      ],
+      [
+        'passphrase label',
+        {
+          factor: { factorType: 'passphrase', label: 'pw-rot-other', passphrase: pwA },
+          deactivateExisting: false,
+          passphraseSaltHex: pwCommitA.saltHex,
+        },
+        'label',
+        [] as const,
+      ],
+      [
+        'passphrase deactivateExisting',
+        {
+          factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwA },
+          deactivateExisting: true,
+          passphraseSaltHex: pwCommitA.saltHex,
+        },
+        null,
+        ['deactivateExisting'] as const,
+      ],
+      [
+        'passphraseSaltHex',
+        {
+          factor: { factorType: 'passphrase', label: 'pw-rot', passphrase: pwA },
+          deactivateExisting: false,
+          passphraseSaltHex: pwAltSalt,
+        },
+        null,
+        ['passphraseSaltHex'] as const,
+      ],
+    ] as const) {
+      if (armKey !== null) {
+        testedEnrollArmKeys.passphrase.add(armKey);
+      }
+      await assertRouteTamperRejected({
+        op: 'stepup:enroll',
+        baseRouteOpHash: pwBaseHash,
+        challengeParams: pwChallengeParams,
+        method: 'POST',
+        routePath: '/owner/stepup/enroll',
+        tamperedBody: body,
+        label,
+        schemaKeys: topKeys,
+      });
+    }
 
-    const totpBaseSecret = 'JBSWY3DPEHPK3PXP';
-    const totpAltSecret = 'MFRGGZDFMZTWQ2LK';
+    // 1b. TOTP enroll (client-supplied secretBase32 required, R3-4)
+    const totpBaseSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+    const totpAltSecret = 'MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK';
     const totpChParams = {
       factorType: 'totp',
       label: 'totp-rot',
@@ -422,31 +619,56 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       issuer: 'wa-gateway',
       accountName: 'owner@local',
     };
-    for (const [label, mutatedFactor] of [
-      ['totp secretBase32', { factorType: 'totp', label: 'totp-rot', secretBase32: totpAltSecret, issuer: 'wa-gateway', accountName: 'owner@local' }],
-      ['totp issuer', { factorType: 'totp', label: 'totp-rot', secretBase32: totpBaseSecret, issuer: 'evil-issuer', accountName: 'owner@local' }],
-      ['totp accountName', { factorType: 'totp', label: 'totp-rot', secretBase32: totpBaseSecret, issuer: 'wa-gateway', accountName: 'attacker@evil' }],
-      ['totp label', { factorType: 'totp', label: 'totp-other', secretBase32: totpBaseSecret, issuer: 'wa-gateway', accountName: 'owner@local' }],
+    const totpBaseFactor = {
+      factorType: 'totp' as const,
+      label: 'totp-rot',
+      secretBase32: totpBaseSecret,
+      issuer: 'wa-gateway',
+      accountName: 'owner@local',
+    };
+    const { baseRouteOpHash: totpBaseHash } = await assertPositiveControl({
+      op: 'stepup:enroll',
+      challengeParams: totpChParams,
+      method: 'POST',
+      routePath: '/owner/stepup/enroll',
+      body: { factor: totpBaseFactor, deactivateExisting: false },
+      label: 'totp',
+    });
+    for (const [label, body, armKey] of [
+      ['totp secretBase32', { factor: { ...totpBaseFactor, secretBase32: totpAltSecret }, deactivateExisting: false }, 'secretBase32'],
+      ['totp issuer', { factor: { ...totpBaseFactor, issuer: 'evil-issuer' }, deactivateExisting: false }, 'issuer'],
+      ['totp accountName', { factor: { ...totpBaseFactor, accountName: 'attacker@evil' }, deactivateExisting: false }, 'accountName'],
+      ['totp label', { factor: { ...totpBaseFactor, label: 'totp-other' }, deactivateExisting: false }, 'label'],
+      ['totp deactivateExisting', { factor: totpBaseFactor, deactivateExisting: true }, null],
     ] as const) {
+      if (armKey !== null) {
+        testedEnrollArmKeys.totp.add(armKey);
+      }
       await assertRouteTamperRejected({
         op: 'stepup:enroll',
+        baseRouteOpHash: totpBaseHash,
         challengeParams: totpChParams,
         method: 'POST',
         routePath: '/owner/stepup/enroll',
-        tamperedBody: { factor: mutatedFactor, deactivateExisting: false },
+        tamperedBody: body,
         label,
       });
     }
 
+    // 1c. Passkey enroll (including coseAlgorithm & label!)
     const pk1 = createEs256Passkey({ credentialId: 'cred_pk1', rpId: 'localhost', origin: 'http://localhost:8790' });
     const pk2 = createEs256Passkey({ credentialId: 'cred_pk2', rpId: 'localhost', origin: 'http://localhost:8790' });
+    const edKeyPair = generateKeyPairSync('ed25519');
+    const edSpkiBase64 = (
+      edKeyPair.publicKey.export({ type: 'spki', format: 'der' }) as Buffer
+    ).toString('base64');
     const pkPopRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/passkey/enroll-challenge', {
       publicKeySpkiBase64: pk1.publicKeySpkiBase64,
       coseAlgorithm: -7,
       rpId: pk1.rpId,
     });
     const pkPop = pkPopRes.body as { popChallengeId: string; popChallenge: string };
-    const dummyPopAssertion = {
+    const validPopAssertion = {
       popChallengeId: pkPop.popChallengeId,
       ...signWebAuthnAssertion(pk1, pkPop.popChallenge, 1),
     };
@@ -471,18 +693,32 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       publicKeySpkiBase64: pk1.publicKeySpkiBase64,
       transports: ['usb'],
       allowedOrigins: ['http://localhost:8790'],
-      popAssertion: dummyPopAssertion,
+      popAssertion: validPopAssertion,
     };
-    for (const [label, body] of [
-      ['passkey credentialId', { factor: { ...pkBaseFactor, credentialId: 'cred_tampered' }, deactivateExisting: false }],
-      ['passkey rpId', { factor: { ...pkBaseFactor, rpId: 'example.com' }, deactivateExisting: false }],
-      ['passkey publicKeySpkiBase64', { factor: { ...pkBaseFactor, publicKeySpkiBase64: pk2.publicKeySpkiBase64 }, deactivateExisting: false }],
-      ['passkey transports', { factor: { ...pkBaseFactor, transports: ['internal'] }, deactivateExisting: false }],
-      ['passkey allowedOrigins', { factor: { ...pkBaseFactor, allowedOrigins: ['http://localhost:8795'] }, deactivateExisting: false }],
-      ['passkey deactivateExisting', { factor: pkBaseFactor, deactivateExisting: true }],
+    const { baseRouteOpHash: pkBaseHash } = await assertPositiveControl({
+      op: 'stepup:enroll',
+      challengeParams: pkBaseCanon,
+      method: 'POST',
+      routePath: '/owner/stepup/enroll',
+      body: { factor: pkBaseFactor, deactivateExisting: false },
+      label: 'passkey',
+    });
+    for (const [label, body, armKey] of [
+      ['passkey label', { factor: { ...pkBaseFactor, label: 'pk-tampered' }, deactivateExisting: false }, 'label'],
+      ['passkey credentialId', { factor: { ...pkBaseFactor, credentialId: 'cred_tampered' }, deactivateExisting: false }, 'credentialId'],
+      ['passkey rpId', { factor: { ...pkBaseFactor, rpId: 'example.com' }, deactivateExisting: false }, 'rpId'],
+      ['passkey coseAlgorithm', { factor: { ...pkBaseFactor, coseAlgorithm: -8, publicKeySpkiBase64: edSpkiBase64 }, deactivateExisting: false }, 'coseAlgorithm'],
+      ['passkey publicKeySpkiBase64', { factor: { ...pkBaseFactor, publicKeySpkiBase64: pk2.publicKeySpkiBase64 }, deactivateExisting: false }, 'publicKeySpkiBase64'],
+      ['passkey transports', { factor: { ...pkBaseFactor, transports: ['internal'] }, deactivateExisting: false }, 'transports'],
+      ['passkey allowedOrigins', { factor: { ...pkBaseFactor, allowedOrigins: ['http://localhost:8795'] }, deactivateExisting: false }, 'allowedOrigins'],
+      ['passkey deactivateExisting', { factor: pkBaseFactor, deactivateExisting: true }, null],
     ] as const) {
+      if (armKey !== null) {
+        testedEnrollArmKeys.passkey.add(armKey);
+      }
       await assertRouteTamperRejected({
         op: 'stepup:enroll',
+        baseRouteOpHash: pkBaseHash,
         challengeParams: pkBaseCanon,
         method: 'POST',
         routePath: '/owner/stepup/enroll',
@@ -494,8 +730,16 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     // ------------------------------------------------------------------------
     // 2. stepup:revoke
     // ------------------------------------------------------------------------
+    const { baseRouteOpHash: revokeBaseHash } = await assertPositiveControl({
+      op: 'stepup:revoke',
+      challengeParams: { factorId: secFactorId },
+      method: 'POST',
+      routePath: `/owner/stepup/factors/${secFactorId}/revoke`,
+      body: {},
+    });
     await assertRouteTamperRejected({
       op: 'stepup:revoke',
+      baseRouteOpHash: revokeBaseHash,
       challengeParams: { factorId: secFactorId },
       method: 'POST',
       routePath: '/owner/stepup/factors/fac_other/revoke',
@@ -514,21 +758,31 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       allowUnresolvedLidAutoAlias: false,
       purgeAutoAliases: false,
     };
-    for (const [label, routePath, body] of [
-      ['accountId path', '/owner/accounts/acct-2', { displayName: 'New Name', role: 'personal', readMode: 'all_except_blacklist', allowUnresolvedLidAutoAlias: false, purgeAutoAliases: false }],
-      ['displayName', '/owner/accounts/acct-1', { displayName: 'Evil Name', role: 'personal', readMode: 'all_except_blacklist', allowUnresolvedLidAutoAlias: false, purgeAutoAliases: false }],
-      ['role', '/owner/accounts/acct-1', { displayName: 'New Name', role: 'bot', readMode: 'all_except_blacklist', allowUnresolvedLidAutoAlias: false, purgeAutoAliases: false }],
-      ['readMode', '/owner/accounts/acct-1', { displayName: 'New Name', role: 'personal', readMode: 'whitelist', allowUnresolvedLidAutoAlias: false, purgeAutoAliases: false }],
-      ['allowUnresolvedLidAutoAlias', '/owner/accounts/acct-1', { displayName: 'New Name', role: 'personal', readMode: 'all_except_blacklist', allowUnresolvedLidAutoAlias: true, purgeAutoAliases: false }],
-      ['purgeAutoAliases', '/owner/accounts/acct-1', { displayName: 'New Name', role: 'personal', readMode: 'all_except_blacklist', allowUnresolvedLidAutoAlias: false, purgeAutoAliases: true }],
+    const { accountId: _auId, ...acctUpdateBody } = acctUpdateBase;
+    const { baseRouteOpHash: acctUpdBaseHash } = await assertPositiveControl({
+      op: 'account:update',
+      challengeParams: acctUpdateBase,
+      method: 'PATCH',
+      routePath: '/owner/accounts/acct-1',
+      body: acctUpdateBody,
+    });
+    for (const [label, routePath, body, keys] of [
+      ['accountId path', '/owner/accounts/acct-2', acctUpdateBody, [] as const],
+      ['displayName', '/owner/accounts/acct-1', { ...acctUpdateBody, displayName: 'Evil Name' }, ['displayName'] as const],
+      ['role', '/owner/accounts/acct-1', { ...acctUpdateBody, role: 'bot' }, ['role'] as const],
+      ['readMode', '/owner/accounts/acct-1', { ...acctUpdateBody, readMode: 'whitelist' }, ['readMode'] as const],
+      ['allowUnresolvedLidAutoAlias', '/owner/accounts/acct-1', { ...acctUpdateBody, allowUnresolvedLidAutoAlias: true }, ['allowUnresolvedLidAutoAlias'] as const],
+      ['purgeAutoAliases', '/owner/accounts/acct-1', { ...acctUpdateBody, purgeAutoAliases: true }, ['purgeAutoAliases'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'account:update',
+        baseRouteOpHash: acctUpdBaseHash,
         challengeParams: acctUpdateBase,
         method: 'PATCH',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
@@ -541,55 +795,62 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       lidJid: '1001001001@lid',
       status: 'connected',
     };
-    for (const [label, routePath, body] of [
-      ['accountId path', '/owner/accounts/acct-2/identity', { pnJid: idBase.pnJid, lidJid: idBase.lidJid, status: 'connected' }],
-      ['pnJid', '/owner/accounts/acct-1/identity', { pnJid: '15559998888@s.whatsapp.net', lidJid: idBase.lidJid, status: 'connected' }],
-      ['lidJid', '/owner/accounts/acct-1/identity', { pnJid: idBase.pnJid, lidJid: '999888777@lid', status: 'connected' }],
-      ['status', '/owner/accounts/acct-1/identity', { pnJid: idBase.pnJid, lidJid: idBase.lidJid, status: 'disconnected' }],
+    const { accountId: _aiId, ...idBaseBody } = idBase;
+    const { baseRouteOpHash: idBaseHash } = await assertPositiveControl({
+      op: 'account:identity',
+      challengeParams: idBase,
+      method: 'PATCH',
+      routePath: '/owner/accounts/acct-1/identity',
+      body: idBaseBody,
+    });
+    for (const [label, routePath, body, keys] of [
+      ['accountId path', '/owner/accounts/acct-2/identity', idBaseBody, [] as const],
+      ['pnJid', '/owner/accounts/acct-1/identity', { ...idBaseBody, pnJid: '15559998888@s.whatsapp.net' }, ['pnJid'] as const],
+      ['lidJid', '/owner/accounts/acct-1/identity', { ...idBaseBody, lidJid: '999888777@lid' }, ['lidJid'] as const],
+      ['status', '/owner/accounts/acct-1/identity', { ...idBaseBody, status: 'disconnected' }, ['status'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'account:identity',
+        baseRouteOpHash: idBaseHash,
         challengeParams: idBase,
         method: 'PATCH',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
     // 5. account:link
     // ------------------------------------------------------------------------
-    const linkBase = { accountId: 'acct-1', mode: 'pairing_code', phoneNumberE164: '+15550001001' };
-    for (const [label, routePath, body] of [
-      ['accountId path', '/owner/accounts/acct-2/link', { mode: 'pairing_code', phoneNumberE164: '+15550001001' }],
-      ['mode', '/owner/accounts/acct-1/link', { mode: 'qr' }],
-      ['phoneNumberE164', '/owner/accounts/acct-1/link', { mode: 'pairing_code', phoneNumberE164: '+15550009999' }],
+    const linkBase = { accountId: 'acct-1', mode: 'pairing_code', phoneNumberE164: '15550001001' };
+    const { baseRouteOpHash: linkBaseHash } = await assertPositiveControl({
+      op: 'account:link',
+      challengeParams: linkBase,
+      method: 'POST',
+      routePath: '/owner/accounts/acct-1/link',
+      body: { mode: 'pairing_code', phoneNumberE164: '15550001001', stream: false },
+    });
+    for (const [label, routePath, body, keys] of [
+      ['accountId path', '/owner/accounts/acct-2/link', { mode: 'pairing_code', phoneNumberE164: '15550001001', stream: false }, [] as const],
+      ['mode', '/owner/accounts/acct-1/link', { mode: 'qr', stream: false }, ['mode'] as const],
+      ['phoneNumberE164', '/owner/accounts/acct-1/link', { mode: 'pairing_code', phoneNumberE164: '15550009999', stream: false }, ['phoneNumberE164'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'account:link',
+        baseRouteOpHash: linkBaseHash,
         challengeParams: linkBase,
         method: 'POST',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 6. account:unlink
-    // ------------------------------------------------------------------------
-    await assertRouteTamperRejected({
-      op: 'account:unlink',
-      challengeParams: { accountId: 'acct-1' },
-      method: 'POST',
-      routePath: '/owner/accounts/acct-2/unlink',
-      tamperedBody: {},
-      label: 'accountId path',
-    });
-
-    // ------------------------------------------------------------------------
-    // 7. alias:add
+    // 6. alias:add
     // ------------------------------------------------------------------------
     const aliasAddBase = {
       accountId: 'acct-1',
@@ -600,14 +861,21 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       displayName: 'Dave',
       allowlisted: false,
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2' }],
-      ['alias', { alias: 'evil-dave' }],
-      ['jid', { jid: '15551119999@s.whatsapp.net' }],
-      ['altJids', { altJids: ['9999999@lid'] }],
-      ['type', { type: 'group', jid: '120363000000000099@g.us', altJids: undefined }],
-      ['displayName', { displayName: 'Evil Dave' }],
-      ['allowlisted', { allowlisted: true }],
+    const { baseRouteOpHash: aliasAddBaseHash } = await assertPositiveControl({
+      op: 'alias:add',
+      challengeParams: aliasAddBase,
+      method: 'POST',
+      routePath: '/owner/aliases',
+      body: aliasAddBase,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2' }, ['accountId'] as const],
+      ['alias', { alias: 'evil-dave' }, ['alias'] as const],
+      ['jid', { jid: '15551119999@s.whatsapp.net' }, ['jid'] as const],
+      ['altJids', { altJids: ['9999999@lid'] }, ['altJids'] as const],
+      ['type', { type: 'group', jid: '120363000000000099@g.us', altJids: undefined }, ['type'] as const],
+      ['displayName', { displayName: 'Evil Dave' }, ['displayName'] as const],
+      ['allowlisted', { allowlisted: true }, ['allowlisted'] as const],
     ] as const) {
       const tampered: Record<string, unknown> = { ...aliasAddBase, ...patch };
       if (tampered.altJids === undefined) {
@@ -615,16 +883,18 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       }
       await assertRouteTamperRejected({
         op: 'alias:add',
+        baseRouteOpHash: aliasAddBaseHash,
         challengeParams: aliasAddBase,
         method: 'POST',
         routePath: '/owner/aliases',
         tamperedBody: tampered,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 8. alias:update
+    // 7. alias:update (including type! R3-5)
     // ------------------------------------------------------------------------
     const aliasUpdBase = {
       aliasId: alias1Id,
@@ -636,30 +906,48 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       allowlisted: true,
     };
     const { aliasId: _aId, ...aliasUpdBody } = aliasUpdBase;
-    for (const [label, routePath, body] of [
-      ['aliasId path', `/owner/aliases/${alias2Id}`, aliasUpdBody],
-      ['alias', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, alias: 'mallory' }],
-      ['jid', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, jid: '15559990009@s.whatsapp.net' }],
-      ['altJids', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, altJids: ['9990009@lid'] }],
-      ['displayName', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, displayName: 'Mallory' }],
-      ['allowlisted', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, allowlisted: false }],
+    const { baseRouteOpHash: aliasUpdBaseHash } = await assertPositiveControl({
+      op: 'alias:update',
+      challengeParams: aliasUpdBase,
+      method: 'PATCH',
+      routePath: `/owner/aliases/${alias1Id}`,
+      body: aliasUpdBody,
+    });
+    for (const [label, routePath, body, keys] of [
+      ['aliasId path', `/owner/aliases/${alias2Id}`, aliasUpdBody, [] as const],
+      ['alias', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, alias: 'mallory' }, ['alias'] as const],
+      ['jid', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, jid: '15559990009@s.whatsapp.net' }, ['jid'] as const],
+      ['altJids', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, altJids: ['9990009@lid'] }, ['altJids'] as const],
+      ['type (R3-5)', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, type: 'group' }, ['type'] as const],
+      ['displayName', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, displayName: 'Mallory' }, ['displayName'] as const],
+      ['allowlisted', `/owner/aliases/${alias1Id}`, { ...aliasUpdBody, allowlisted: false }, ['allowlisted'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'alias:update',
+        baseRouteOpHash: aliasUpdBaseHash,
         challengeParams: aliasUpdBase,
         method: 'PATCH',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 9. alias:remove
+    // 8. alias:remove
     // ------------------------------------------------------------------------
+    const { baseRouteOpHash: aliasRemBaseHash } = await assertPositiveControl({
+      op: 'alias:remove',
+      challengeParams: { aliasId: aliasRemoveId },
+      method: 'DELETE',
+      routePath: `/owner/aliases/${aliasRemoveId}`,
+      body: {},
+    });
     await assertRouteTamperRejected({
       op: 'alias:remove',
-      challengeParams: { aliasId: alias1Id },
+      baseRouteOpHash: aliasRemBaseHash,
+      challengeParams: { aliasId: aliasRemoveId },
       method: 'DELETE',
       routePath: `/owner/aliases/${alias2Id}`,
       tamperedBody: {},
@@ -667,36 +955,69 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     });
 
     // ------------------------------------------------------------------------
-    // 10. policy:set
+    // 9. policy:set
     // ------------------------------------------------------------------------
     const polSetBase = {
       accountId: 'acct-1',
       aliasId: null,
-      profiles: ['read-only'],
+      profiles: ['mandate-scoped'],
       approvalDefault: 'required',
       quotas: { maxMessagesPerMinute: 10 },
     };
     const { accountId: _pAcct, ...polSetBody } = polSetBase;
-    for (const [label, routePath, body] of [
-      ['accountId path', '/owner/policies/acct-2', polSetBody],
-      ['aliasId', '/owner/policies/acct-1', { ...polSetBody, aliasId: alias1Id }],
-      ['profiles', '/owner/policies/acct-1', { ...polSetBody, profiles: ['mandate-scoped'] }],
-      ['approvalDefault', '/owner/policies/acct-1', { ...polSetBody, approvalDefault: 'auto' }],
-      ['quotas', '/owner/policies/acct-1', { ...polSetBody, quotas: { maxMessagesPerMinute: 99 } }],
+    const { baseRouteOpHash: polSetBaseHash } = await assertPositiveControl({
+      op: 'policy:set',
+      challengeParams: polSetBase,
+      method: 'PUT',
+      routePath: '/owner/policies/acct-1',
+      body: polSetBody,
+    });
+    for (const [label, routePath, body, keys] of [
+      ['accountId path', '/owner/policies/acct-2', polSetBody, [] as const],
+      ['aliasId', '/owner/policies/acct-1', { ...polSetBody, aliasId: alias1Id }, ['aliasId'] as const],
+      ['profiles', '/owner/policies/acct-1', { ...polSetBody, profiles: ['read-only'] }, ['profiles'] as const],
+      ['approvalDefault', '/owner/policies/acct-1', { ...polSetBody, approvalDefault: 'auto' }, ['approvalDefault'] as const],
+      ['quotas', '/owner/policies/acct-1', { ...polSetBody, quotas: { maxMessagesPerMinute: 99 } }, ['quotas'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'policy:set',
+        baseRouteOpHash: polSetBaseHash,
         challengeParams: polSetBase,
         method: 'PUT',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 11. token:issue
+    // 10. token:issue
     // ------------------------------------------------------------------------
+    // Create a replaceable token so positive control with replacesTokenId succeeds without revoking tok1!
+    const replaceableTokParams = {
+      name: 'tok-replaceable',
+      accountIds: ['acct-1'],
+      scopes: ['read'],
+      permissionTier: 'L1',
+      expiresAt: null,
+    };
+    const replaceableTokCh = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'token:issue',
+      params: replaceableTokParams,
+      factorId: ppFactorId,
+    });
+    expect(replaceableTokCh.status).toBe(200);
+    const replaceableTokRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...replaceableTokParams,
+      stepUp: {
+        challengeId: (replaceableTokCh.body as { challengeId: string }).challengeId,
+        passphrase: TEST_PASSPHRASE,
+      },
+    });
+    expect(replaceableTokRes.status).toBe(201);
+    const replaceableTokId = (replaceableTokRes.body as { record: { id: string } }).record.id;
+
     const tokIssueBase = {
       name: 'agent-safe',
       accountIds: ['acct-1'],
@@ -704,50 +1025,68 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       expiresAt: null,
       readAliasIds: [alias1Id],
       identityAliasIds: [alias1Id],
-      replacesTokenId: tok1Id,
+      replacesTokenId: replaceableTokId,
       permissionTier: 'L1',
       revealTokens: false,
     };
-    for (const [label, patch] of [
-      ['name', { name: 'agent-evil' }],
-      ['accountIds', { accountIds: ['acct-1', 'acct-2'] }],
-      ['scopes', { scopes: ['read', 'mandates:read'] }],
-      ['expiresAt', { expiresAt: new Date(Date.now() + 86_400_000).toISOString() }],
-      ['readAliasIds', { readAliasIds: null }],
-      ['identityAliasIds', { identityAliasIds: null }],
-      ['replacesTokenId', { replacesTokenId: tok2Id }],
-      ['permissionTier', { permissionTier: 'L4' }],
-      ['revealTokens', { revealTokens: true }],
+    const { baseRouteOpHash: tokIssueBaseHash } = await assertPositiveControl({
+      op: 'token:issue',
+      challengeParams: tokIssueBase,
+      method: 'POST',
+      routePath: '/owner/tokens',
+      body: tokIssueBase,
+    });
+    for (const [label, patch, keys] of [
+      ['name', { name: 'agent-evil' }, ['name'] as const],
+      ['accountIds', { accountIds: ['acct-1', 'acct-2'] }, ['accountIds'] as const],
+      ['scopes', { scopes: ['read', 'mandates:read'] }, ['scopes'] as const],
+      ['expiresAt', { expiresAt: new Date(Date.now() + 86_400_000).toISOString() }, ['expiresAt'] as const],
+      ['readAliasIds', { readAliasIds: null }, ['readAliasIds'] as const],
+      ['identityAliasIds', { identityAliasIds: null }, ['identityAliasIds'] as const],
+      ['replacesTokenId', { replacesTokenId: tok2Id }, ['replacesTokenId'] as const],
+      ['permissionTier', { permissionTier: 'L4' }, ['permissionTier'] as const],
+      ['revealTokens', { revealTokens: true }, ['revealTokens'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'token:issue',
+        baseRouteOpHash: tokIssueBaseHash,
         challengeParams: tokIssueBase,
         method: 'POST',
         routePath: '/owner/tokens',
         tamperedBody: { ...tokIssueBase, ...patch },
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 12. token:update_tier (real upgrade L1 -> L2 / L3)
+    // 11. token:update_tier (real upgrade L1 -> L2 / L3)
     // ------------------------------------------------------------------------
-    for (const [label, routePath, body] of [
-      ['tokenId path', `/owner/tokens/${tokLow2Id}/tier`, { permissionTier: 'L2' }],
-      ['permissionTier', `/owner/tokens/${tokLow1Id}/tier`, { permissionTier: 'L3' }],
+    const { baseRouteOpHash: tierBaseHash } = await assertPositiveControl({
+      op: 'token:update_tier',
+      challengeParams: { tokenId: tokLow1Id, permissionTier: 'L2' },
+      method: 'POST',
+      routePath: `/owner/tokens/${tokLow1Id}/tier`,
+      body: { permissionTier: 'L2' },
+    });
+    for (const [label, routePath, body, keys] of [
+      ['tokenId path', `/owner/tokens/${tokLow2Id}/tier`, { permissionTier: 'L2' }, [] as const],
+      ['permissionTier', `/owner/tokens/${tokLow1Id}/tier`, { permissionTier: 'L3' }, ['permissionTier'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'token:update_tier',
+        baseRouteOpHash: tierBaseHash,
         challengeParams: { tokenId: tokLow1Id, permissionTier: 'L2' },
         method: 'POST',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 13. mandate:create
+    // 12. mandate:create
     // ------------------------------------------------------------------------
     const mCreateBase = {
       accountId: 'acct-1',
@@ -761,30 +1100,39 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       allowMultiAliasPersonal: false,
       allowUnthrottledPersonal: false,
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2' }],
-      ['tokenIds', { tokenIds: [tok1Id, tok2Id] }],
-      ['aliasIds', { aliasIds: [alias1Id, alias2Id] }],
-      ['actions', { actions: ['send:text', 'send:media'] }],
-      ['budgetTotal', { budgetTotal: 50 }],
-      ['expiresAt', { expiresAt: new Date(Date.now() + 14 * 86_400_000).toISOString() }],
-      ['approvalMode', { approvalMode: 'auto' }],
-      ['rateLimit', { rateLimit: { count: 100, periodSeconds: 60 } }],
-      ['allowMultiAliasPersonal', { allowMultiAliasPersonal: true }],
-      ['allowUnthrottledPersonal', { allowUnthrottledPersonal: true }],
+    const { baseRouteOpHash: mCreateBaseHash } = await assertPositiveControl({
+      op: 'mandate:create',
+      challengeParams: mCreateBase,
+      method: 'POST',
+      routePath: '/owner/mandates',
+      body: mCreateBase,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2' }, ['accountId'] as const],
+      ['tokenIds', { tokenIds: [tok1Id, tok2Id] }, ['tokenIds'] as const],
+      ['aliasIds', { aliasIds: [alias1Id, alias2Id] }, ['aliasIds'] as const],
+      ['actions', { actions: ['send:text', 'send:media'] }, ['actions'] as const],
+      ['budgetTotal', { budgetTotal: 50 }, ['budgetTotal'] as const],
+      ['expiresAt', { expiresAt: new Date(Date.now() + 14 * 86_400_000).toISOString() }, ['expiresAt'] as const],
+      ['approvalMode', { approvalMode: 'auto' }, ['approvalMode'] as const],
+      ['rateLimit', { rateLimit: { count: 100, periodSeconds: 60 } }, ['rateLimit'] as const],
+      ['allowMultiAliasPersonal', { allowMultiAliasPersonal: true }, ['allowMultiAliasPersonal'] as const],
+      ['allowUnthrottledPersonal', { allowUnthrottledPersonal: true }, ['allowUnthrottledPersonal'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'mandate:create',
+        baseRouteOpHash: mCreateBaseHash,
         challengeParams: mCreateBase,
         method: 'POST',
         routePath: '/owner/mandates',
         tamperedBody: { ...mCreateBase, ...patch },
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 14. mandate:renew
+    // 13. mandate:renew
     // ------------------------------------------------------------------------
     const mRenewBase = {
       previousMandateId: mandate1Id,
@@ -796,24 +1144,31 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       approvalMode: 'required',
       rateLimit: { count: 3, periodSeconds: 3600 },
       clearRateLimit: false,
-      revokePrevious: true,
+      revokePrevious: false,
       allowMultiAliasPersonal: false,
       allowUnthrottledPersonal: false,
     };
     const { previousMandateId: _pmId, ...mRenewBody } = mRenewBase;
-    for (const [label, routePath, body] of [
-      ['previousMandateId path', '/owner/mandates/mnd_other/renew', mRenewBody],
-      ['tokenIds', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, tokenIds: [tok2Id] }],
-      ['aliasIds', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, aliasIds: [alias2Id] }],
-      ['actions', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, actions: ['send:media'] }],
-      ['budgetTotal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, budgetTotal: 99 }],
-      ['expiresAt', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, expiresAt: new Date(Date.now() + 20 * 86_400_000).toISOString() }],
-      ['approvalMode', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, approvalMode: 'auto' }],
-      ['rateLimit', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, rateLimit: { count: 99, periodSeconds: 60 } }],
-      ['clearRateLimit', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, clearRateLimit: true, rateLimit: undefined }],
-      ['revokePrevious', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, revokePrevious: false }],
-      ['allowMultiAliasPersonal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, allowMultiAliasPersonal: true }],
-      ['allowUnthrottledPersonal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, allowUnthrottledPersonal: true }],
+    const { baseRouteOpHash: mRenewBaseHash } = await assertPositiveControl({
+      op: 'mandate:renew',
+      challengeParams: mRenewBase,
+      method: 'POST',
+      routePath: `/owner/mandates/${mandate1Id}/renew`,
+      body: mRenewBody,
+    });
+    for (const [label, routePath, body, keys] of [
+      ['previousMandateId path', '/owner/mandates/mnd_other/renew', mRenewBody, [] as const],
+      ['tokenIds', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, tokenIds: [tok2Id] }, ['tokenIds'] as const],
+      ['aliasIds', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, aliasIds: [alias2Id] }, ['aliasIds'] as const],
+      ['actions', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, actions: ['send:media'] }, ['actions'] as const],
+      ['budgetTotal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, budgetTotal: 99 }, ['budgetTotal'] as const],
+      ['expiresAt', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, expiresAt: new Date(Date.now() + 20 * 86_400_000).toISOString() }, ['expiresAt'] as const],
+      ['approvalMode', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, approvalMode: 'auto' }, ['approvalMode'] as const],
+      ['rateLimit', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, rateLimit: { count: 99, periodSeconds: 60 } }, ['rateLimit'] as const],
+      ['clearRateLimit', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, clearRateLimit: true, rateLimit: undefined }, ['clearRateLimit'] as const],
+      ['revokePrevious', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, revokePrevious: true }, ['revokePrevious'] as const],
+      ['allowMultiAliasPersonal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, allowMultiAliasPersonal: true }, ['allowMultiAliasPersonal'] as const],
+      ['allowUnthrottledPersonal', `/owner/mandates/${mandate1Id}/renew`, { ...mRenewBody, allowUnthrottledPersonal: true }, ['allowUnthrottledPersonal'] as const],
     ] as const) {
       const cleaned: Record<string, unknown> = { ...body };
       if (cleaned.rateLimit === undefined) {
@@ -821,16 +1176,18 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       }
       await assertRouteTamperRejected({
         op: 'mandate:renew',
+        baseRouteOpHash: mRenewBaseHash,
         challengeParams: mRenewBase,
         method: 'POST',
         routePath,
         tamperedBody: cleaned,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 15. elevation:grant (all preconditions satisfied so tampered field reaches opHash check!)
+    // 14. elevation:grant (positive control + ALL schema fields!)
     // ------------------------------------------------------------------------
     const elevExp1 = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const elevExp2 = new Date(Date.now() + 30 * 60 * 1000).toISOString();
@@ -848,63 +1205,97 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       allowMultiAliasPersonal: false,
       allowUnthrottledPersonal: false,
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2', aliasIds: [alias3Id] }],
-      ['tokenId', { tokenId: tok2Id }],
-      ['actions', { actions: ['send:text', 'send:media'] }],
-      ['targetMode', { targetMode: 'all_except_blacklist', aliasIds: [] }],
-      ['aliasIds', { aliasIds: [alias2Id] }],
-      ['budgetTotal', { budgetTotal: 50 }],
-      ['rateLimit', { rateLimit: { count: 20, periodSeconds: 60 } }],
-      ['approvalMode', { approvalMode: 'auto' }],
-      ['reason', { reason: 'tampered reason' }],
-      ['expiresAt', { expiresAt: elevExp2 }],
-      ['allowMultiAliasPersonal', { allowMultiAliasPersonal: true }],
-      ['allowUnthrottledPersonal', { allowUnthrottledPersonal: true }],
+    const { baseRouteOpHash: elevBaseHash } = await assertPositiveControl({
+      op: 'elevation:grant',
+      challengeParams: elevBase,
+      method: 'POST',
+      routePath: '/owner/elevations',
+      body: elevBase,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2', aliasIds: [alias3Id] }, ['accountId'] as const],
+      ['tokenId', { tokenId: tok2Id }, ['tokenId'] as const],
+      ['actions', { actions: ['send:text', 'send:media'] }, ['actions'] as const],
+      ['targetMode', { targetMode: 'all_except_blacklist', aliasIds: [], allowMultiAliasPersonal: true }, ['targetMode'] as const],
+      ['aliasIds', { aliasIds: [alias2Id] }, ['aliasIds'] as const],
+      ['budgetTotal', { budgetTotal: 50 }, ['budgetTotal'] as const],
+      ['rateLimit', { rateLimit: { count: 20, periodSeconds: 60 } }, ['rateLimit'] as const],
+      ['approvalMode', { approvalMode: 'auto' }, ['approvalMode'] as const],
+      ['reason', { reason: 'tampered reason' }, ['reason'] as const],
+      ['expiresAt', { expiresAt: elevExp2 }, ['expiresAt'] as const],
+      ['allowMultiAliasPersonal', { allowMultiAliasPersonal: true }, ['allowMultiAliasPersonal'] as const],
+      ['allowUnthrottledPersonal', { allowUnthrottledPersonal: true }, ['allowUnthrottledPersonal'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'elevation:grant',
+        baseRouteOpHash: elevBaseHash,
         challengeParams: elevBase,
         method: 'POST',
         routePath: '/owner/elevations',
         tamperedBody: { ...elevBase, ...patch },
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 16. blacklist:purge
+    // 15. blacklist:purge
     // ------------------------------------------------------------------------
     const blkPurgeBase = {
       accountId: 'acct-1',
+      tokenId: null,
       aliasId: alias1Id,
       jids: ['15551110001@s.whatsapp.net'],
       scope: 'read',
       reason: 'purge-a',
       purge: true,
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2' }],
-      ['aliasId', { aliasId: alias2Id }],
-      ['jids', { jids: ['15551110002@s.whatsapp.net'] }],
-      ['scope', { scope: 'both' }],
-      ['reason', { reason: 'purge-b' }],
+    const { baseRouteOpHash: blkPurgeBaseHash } = await assertPositiveControl({
+      op: 'blacklist:purge',
+      challengeParams: blkPurgeBase,
+      method: 'POST',
+      routePath: '/owner/blacklists',
+      body: blkPurgeBase,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2' }, ['accountId'] as const],
+      ['tokenId omitted vs null', { tokenId: undefined }, ['tokenId'] as const],
+      ['aliasId', { aliasId: alias2Id }, ['aliasId'] as const],
+      ['jids', { jids: ['15551110002@s.whatsapp.net'] }, ['jids'] as const],
+      ['scope', { scope: 'both' }, ['scope'] as const],
+      ['reason', { reason: 'purge-b' }, ['reason'] as const],
     ] as const) {
+      const tampered: Record<string, unknown> = { ...blkPurgeBase, ...patch };
+      if (tampered.tokenId === undefined) {
+        delete tampered.tokenId;
+      }
       await assertRouteTamperRejected({
         op: 'blacklist:purge',
+        baseRouteOpHash: blkPurgeBaseHash,
         challengeParams: blkPurgeBase,
         method: 'POST',
         routePath: '/owner/blacklists',
-        tamperedBody: { ...blkPurgeBase, ...patch },
+        tamperedBody: tampered,
         label,
+        schemaKeys: keys,
       });
     }
+    // `purge` boolean gates entering `blacklist:purge` itself (purge: true is required to hit this op).
+    recordSchemaKeys('blacklist:purge', ['purge']);
 
     // ------------------------------------------------------------------------
-    // 17. blacklist:remove
+    // 16. blacklist:remove
     // ------------------------------------------------------------------------
+    const { baseRouteOpHash: blkRemBaseHash } = await assertPositiveControl({
+      op: 'blacklist:remove',
+      challengeParams: { blacklistId: blk1Id },
+      method: 'POST',
+      routePath: `/owner/blacklists/${blk1Id}/revoke`,
+      body: {},
+    });
     await assertRouteTamperRejected({
       op: 'blacklist:remove',
+      baseRouteOpHash: blkRemBaseHash,
       challengeParams: { blacklistId: blk1Id },
       method: 'POST',
       routePath: '/owner/blacklists/blk_other/revoke',
@@ -913,49 +1304,53 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     });
 
     // ------------------------------------------------------------------------
-    // 18. outbox:approve
+    // 17. outbox:approve
     // ------------------------------------------------------------------------
+    const { baseRouteOpHash: outAppBaseHash } = await assertPositiveControl({
+      op: 'outbox:approve',
+      challengeParams: { outboxId: outbox1.id },
+      method: 'POST',
+      routePath: `/owner/outbox/${outbox1.id}/approve`,
+      body: {},
+    });
     await assertRouteTamperRejected({
       op: 'outbox:approve',
+      baseRouteOpHash: outAppBaseHash,
       challengeParams: { outboxId: outbox1.id },
       method: 'POST',
       routePath: `/owner/outbox/${outbox2.id}/approve`,
       tamperedBody: {},
       label: 'outboxId path',
     });
-    await assertRouteTamperRejected({
-      op: 'outbox:approve',
-      challengeParams: {
-        outboxId: outbox1.id,
-        aliasId: outbox1.aliasId,
-        action: outbox1.action,
-        payloadSha256: '0'.repeat(64),
-      },
-      method: 'POST',
-      routePath: `/owner/outbox/${outbox1.id}/approve`,
-      tamperedBody: {},
-      label: 'payloadSha256 mismatch',
-    });
 
     // ------------------------------------------------------------------------
-    // 19. outbox:resolve
+    // 18. outbox:resolve
     // ------------------------------------------------------------------------
-    for (const [label, routePath, body] of [
-      ['outboxId path', `/owner/outbox/${outbox2.id}/resolve`, { status: 'delivered' }],
-      ['status', `/owner/outbox/${outbox1.id}/resolve`, { status: 'failed' }],
+    const { baseRouteOpHash: outResBaseHash } = await assertPositiveControl({
+      op: 'outbox:resolve',
+      challengeParams: { outboxId: outboxUncertain.id, status: 'delivered' },
+      method: 'POST',
+      routePath: `/owner/outbox/${outboxUncertain.id}/resolve`,
+      body: { status: 'delivered' },
+    });
+    for (const [label, routePath, body, keys] of [
+      ['outboxId path', `/owner/outbox/${outbox2.id}/resolve`, { status: 'delivered' }, [] as const],
+      ['status', `/owner/outbox/${outboxUncertain.id}/resolve`, { status: 'failed' }, ['status'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'outbox:resolve',
-        challengeParams: { outboxId: outbox1.id, status: 'delivered' },
+        baseRouteOpHash: outResBaseHash,
+        challengeParams: { outboxId: outboxUncertain.id, status: 'delivered' },
         method: 'POST',
         routePath,
         tamperedBody: body,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 20. media:stage (incl. R2-16 tokenId & sizeBytes!)
+    // 19. media:stage (incl. R2-16 tokenId & sizeBytes!)
     // ------------------------------------------------------------------------
     const png1 = createValidPngBytes(4);
     const png2 = createValidPngBytes(12);
@@ -976,13 +1371,20 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       fileName: 'doc.png',
       contentBase64: png1.toString('base64'),
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2' }],
-      ['tokenId (R2-16)', { tokenId: tok2Id }],
-      ['omitted tokenId -> owner (R2-16)', { tokenId: undefined }],
-      ['mimeType', { mimeType: 'application/pdf', contentBase64: pdf1.toString('base64') }],
-      ['fileName', { fileName: 'evil.png' }],
-      ['contentBase64 (sha256 & sizeBytes)', { contentBase64: png2.toString('base64') }],
+    const { baseRouteOpHash: mediaBaseHash } = await assertPositiveControl({
+      op: 'media:stage',
+      challengeParams: mediaChallengeParams,
+      method: 'POST',
+      routePath: '/owner/media/stage',
+      body: mediaBaseBody,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2' }, ['accountId'] as const],
+      ['tokenId (R2-16)', { tokenId: tok2Id }, ['tokenId'] as const],
+      ['omitted tokenId -> owner (R2-16)', { tokenId: undefined }, ['tokenId'] as const],
+      ['mimeType', { mimeType: 'application/pdf', contentBase64: pdf1.toString('base64') }, ['mimeType'] as const],
+      ['fileName', { fileName: 'evil.png' }, ['fileName'] as const],
+      ['contentBase64 (sha256 & sizeBytes)', { contentBase64: png2.toString('base64') }, ['contentBase64'] as const],
     ] as const) {
       const tampered: Record<string, unknown> = { ...mediaBaseBody, ...patch };
       if (tampered.tokenId === undefined) {
@@ -990,28 +1392,39 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       }
       await assertRouteTamperRejected({
         op: 'media:stage',
+        baseRouteOpHash: mediaBaseHash,
         challengeParams: mediaChallengeParams,
         method: 'POST',
         routePath: '/owner/media/stage',
         tamperedBody: tampered,
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 21. backup:create
+    // 20. backup:create
     // ------------------------------------------------------------------------
+    const { baseRouteOpHash: backupBaseHash } = await assertPositiveControl({
+      op: 'backup:create',
+      challengeParams: { filename: 'backup-a.db' },
+      method: 'POST',
+      routePath: '/owner/backup',
+      body: { filename: 'backup-a.db' },
+    });
     await assertRouteTamperRejected({
       op: 'backup:create',
+      baseRouteOpHash: backupBaseHash,
       challengeParams: { filename: 'backup-a.db' },
       method: 'POST',
       routePath: '/owner/backup',
       tamperedBody: { filename: 'backup-b.db' },
       label: 'filename',
+      schemaKeys: ['filename'],
     });
 
     // ------------------------------------------------------------------------
-    // 22. group:create
+    // 21. group:create
     // ------------------------------------------------------------------------
     const grpBase = {
       accountId: 'acct-1',
@@ -1021,36 +1434,45 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
       displayName: 'Ops Team',
       allowlisted: false,
     };
-    for (const [label, patch] of [
-      ['accountId', { accountId: 'acct-2' }],
-      ['subject', { subject: 'Evil Team' }],
-      ['participants', { participants: ['15551110002@s.whatsapp.net'] }],
-      ['alias', { alias: 'evil_team' }],
-      ['displayName', { displayName: 'Evil Display' }],
-      ['allowlisted', { allowlisted: true }],
+    const { baseRouteOpHash: grpBaseHash } = await assertPositiveControl({
+      op: 'group:create',
+      challengeParams: grpBase,
+      method: 'POST',
+      routePath: '/owner/groups',
+      body: grpBase,
+    });
+    for (const [label, patch, keys] of [
+      ['accountId', { accountId: 'acct-2' }, ['accountId'] as const],
+      ['subject', { subject: 'Evil Team' }, ['subject'] as const],
+      ['participants', { participants: ['15551110002@s.whatsapp.net'] }, ['participants'] as const],
+      ['alias', { alias: 'evil_team' }, ['alias'] as const],
+      ['displayName', { displayName: 'Evil Display' }, ['displayName'] as const],
+      ['allowlisted', { allowlisted: true }, ['allowlisted'] as const],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'group:create',
+        baseRouteOpHash: grpBaseHash,
         challengeParams: grpBase,
         method: 'POST',
         routePath: '/owner/groups',
         tamperedBody: { ...grpBase, ...patch },
         label,
+        schemaKeys: keys,
       });
     }
 
     // ------------------------------------------------------------------------
-    // 23. stepup:batch
+    // 22. stepup:batch (positive control + top-level fields + ALL 9 batchable ops! R3-5)
     // ------------------------------------------------------------------------
     const batchBase = {
-      batchId: 'batch-tamper-1',
+      batchId: 'batch-pos-1',
       revealTokens: false,
       operations: [
         {
           op: 'alias:add' as const,
           params: {
             accountId: 'acct-1',
-            alias: 'batch_peer',
+            alias: 'batch_peer_pos',
             jid: '15551110099@s.whatsapp.net',
             type: 'dm',
             displayName: 'Batch Peer',
@@ -1059,43 +1481,297 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
         },
       ],
     };
-    for (const [label, tampered] of [
-      ['batchId', { ...batchBase, batchId: 'batch-tamper-2' }],
-      ['revealTokens', { ...batchBase, revealTokens: true }],
+    const { baseRouteOpHash: batchBaseHash } = await assertPositiveControl({
+      op: 'stepup:batch',
+      challengeParams: batchBase,
+      method: 'POST',
+      routePath: '/owner/batch',
+      body: batchBase,
+    });
+    for (const [label, tampered, keys] of [
+      ['batchId', { ...batchBase, batchId: 'batch-pos-2' }, ['batchId'] as const],
+      ['revealTokens', { ...batchBase, revealTokens: true }, ['revealTokens'] as const],
       [
-        'operations[0].params.allowlisted',
+        'operations',
         {
           ...batchBase,
           operations: [
             {
               op: 'alias:add',
               params: {
-                accountId: 'acct-1',
-                alias: 'batch_peer',
-                jid: '15551110099@s.whatsapp.net',
-                type: 'dm',
-                displayName: 'Batch Peer',
+                ...batchBase.operations[0].params,
                 allowlisted: true,
               },
             },
           ],
         },
+        ['operations'] as const,
       ],
     ] as const) {
       await assertRouteTamperRejected({
         op: 'stepup:batch',
+        baseRouteOpHash: batchBaseHash,
         challengeParams: batchBase,
         method: 'POST',
         routePath: '/owner/batch',
         tamperedBody: tampered,
         label,
+        schemaKeys: keys,
       });
     }
 
-    // Verify 100% coverage of all 23 STEP_UP_GATED_OPS over real HTTP routes!
+    // Per-op tamper verification for ALL 9 BATCH_STEP_UP_ALLOWED_OPS inside stepup:batch!
+    const outboxBatch2 = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId: alias2Id,
+      tokenId: tok1Id,
+      mandateId: mandate1Id,
+      action: 'send:text',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'idem-tamper-batch-ob2',
+      payload: { action: 'send:text', text: 'batch outbox 2' },
+    });
+    const batchPerOpCases: readonly {
+      readonly op: (typeof BATCH_STEP_UP_ALLOWED_OPS)[number];
+      readonly baseOpParams: Record<string, unknown>;
+      readonly mutatedOpParams: Record<string, unknown>;
+    }[] = [
+      {
+        op: 'alias:add',
+        baseOpParams: {
+          accountId: 'acct-1',
+          alias: 'b_alias_1',
+          jid: '15551110111@s.whatsapp.net',
+          type: 'dm',
+          displayName: 'B Alias',
+          allowlisted: false,
+        },
+        mutatedOpParams: {
+          accountId: 'acct-1',
+          alias: 'b_alias_1',
+          jid: '15551110111@s.whatsapp.net',
+          type: 'dm',
+          displayName: 'B Alias',
+          allowlisted: true,
+        },
+      },
+      {
+        op: 'alias:update',
+        baseOpParams: {
+          aliasId: alias1Id,
+          displayName: 'Batch Alice',
+          type: 'dm',
+        },
+        mutatedOpParams: {
+          aliasId: alias1Id,
+          displayName: 'Batch Alice Evil',
+          type: 'group',
+        },
+      },
+      {
+        op: 'blacklist:add',
+        baseOpParams: {
+          accountId: 'acct-1',
+          jids: ['15557770001@s.whatsapp.net'],
+          scope: 'read',
+          reason: 'batch-blk-a',
+        },
+        mutatedOpParams: {
+          accountId: 'acct-1',
+          jids: ['15557770002@s.whatsapp.net'],
+          scope: 'both',
+          reason: 'batch-blk-b',
+        },
+      },
+      {
+        op: 'policy:set',
+        baseOpParams: {
+          accountId: 'acct-1',
+          aliasId: null,
+          profiles: ['mandate-scoped'],
+          approvalDefault: 'required',
+        },
+        mutatedOpParams: {
+          accountId: 'acct-1',
+          aliasId: null,
+          profiles: ['mandate-scoped'],
+          approvalDefault: 'auto',
+        },
+      },
+      {
+        op: 'token:issue',
+        baseOpParams: {
+          name: 'batch-tok-a',
+          accountIds: ['acct-1'],
+          scopes: ['read'],
+          permissionTier: 'L1',
+        },
+        mutatedOpParams: {
+          name: 'batch-tok-a',
+          accountIds: ['acct-1'],
+          scopes: ['read'],
+          permissionTier: 'L4',
+        },
+      },
+      {
+        op: 'mandate:create',
+        baseOpParams: {
+          accountId: 'acct-1',
+          tokenIds: [tok1Id],
+          aliasIds: [alias1Id],
+          actions: ['send:text'],
+          budgetTotal: 3,
+          expiresAt: mandateExp,
+          approvalMode: 'required',
+        },
+        mutatedOpParams: {
+          accountId: 'acct-1',
+          tokenIds: [tok1Id],
+          aliasIds: [alias1Id],
+          actions: ['send:text'],
+          budgetTotal: 30,
+          expiresAt: mandateExp,
+          approvalMode: 'auto',
+        },
+      },
+      {
+        op: 'mandate:renew',
+        baseOpParams: {
+          previousMandateId: mandate1Id,
+          expiresAt: mandateExp,
+          approvalMode: 'required',
+          budgetTotal: 5,
+        },
+        mutatedOpParams: {
+          previousMandateId: mandate1Id,
+          expiresAt: mandateExp,
+          approvalMode: 'auto',
+          budgetTotal: 50,
+        },
+      },
+      {
+        op: 'elevation:grant',
+        baseOpParams: {
+          accountId: 'acct-1',
+          tokenId: tok1Id,
+          actions: ['send:text'],
+          targetMode: 'whitelist',
+          aliasIds: [alias1Id],
+          budgetTotal: 2,
+          approvalMode: 'required',
+          reason: 'batch-elev-a',
+          expiresAt: elevExp1,
+        },
+        mutatedOpParams: {
+          accountId: 'acct-1',
+          tokenId: tok1Id,
+          actions: ['send:text'],
+          targetMode: 'whitelist',
+          aliasIds: [alias1Id],
+          budgetTotal: 20,
+          approvalMode: 'auto',
+          reason: 'batch-elev-b',
+          expiresAt: elevExp2,
+        },
+      },
+      {
+        op: 'outbox:approve',
+        baseOpParams: { outboxId: outbox2.id },
+        mutatedOpParams: { outboxId: outboxBatch2.id },
+      },
+    ];
+
+    for (const bCase of batchPerOpCases) {
+      testedBatchOps.add(bCase.op);
+      const baseBatchPayload = {
+        batchId: `batch-op-${bCase.op}`,
+        operations: [{ op: bCase.op, params: bCase.baseOpParams }],
+      };
+      const mutatedBatchPayload = {
+        batchId: `batch-op-${bCase.op}`,
+        operations: [{ op: bCase.op, params: bCase.mutatedOpParams }],
+      };
+      // Compute expected route opHash via createChallenge (which enriches outbox:approve identically to route)
+      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: 'stepup:batch',
+        params: baseBatchPayload,
+        factorId: ppFactorId,
+      });
+      expect(chRes.status).toBe(200);
+      const baseOpHashForSubOp = (chRes.body as { opHash: string }).opHash;
+      await assertRouteTamperRejected({
+        op: 'stepup:batch',
+        baseRouteOpHash: baseOpHashForSubOp,
+        challengeParams: baseBatchPayload,
+        method: 'POST',
+        routePath: '/owner/batch',
+        tamperedBody: mutatedBatchPayload,
+        label: `batch sub-op ${bCase.op}`,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 23. account:unlink (run last so acct-2 stays available for earlier checks!)
+    // ------------------------------------------------------------------------
+    const { baseRouteOpHash: unlinkBaseHash } = await assertPositiveControl({
+      op: 'account:unlink',
+      challengeParams: { accountId: 'acct-2' },
+      method: 'POST',
+      routePath: '/owner/accounts/acct-2/unlink',
+      body: {},
+    });
+    await assertRouteTamperRejected({
+      op: 'account:unlink',
+      baseRouteOpHash: unlinkBaseHash,
+      challengeParams: { accountId: 'acct-2' },
+      method: 'POST',
+      routePath: '/owner/accounts/acct-1/unlink',
+      tamperedBody: {},
+      label: 'accountId path',
+    });
+
+    // Verify 100% coverage of all 23 STEP_UP_GATED_OPS (both positive control AND tamper)!
     expect([...testedOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
+    expect([...positiveControlOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
     expect(testedOps.size).toBe(23);
-  });
+    expect([...testedBatchOps].sort()).toEqual([...BATCH_STEP_UP_ALLOWED_OPS].sort());
+
+    // Schema-driven completeness check: assert EVERY security-relevant body key in every
+    // OwnerSocketServer Zod schema was actually mutated & verified for opHash delta!
+    const NON_OPHASH_SCHEMA_KEYS: Readonly<Record<string, readonly string[]>> = {
+      'account:link': ['stepUp', 'stream', 'maxEvents', 'timeoutMs'],
+      'stepup:enroll': ['stepUp', 'factor'],
+    };
+    for (const op of STEP_UP_GATED_OPS) {
+      const schema = OWNER_GATED_ROUTE_BODY_SCHEMAS[op];
+      const ignored = new Set(NON_OPHASH_SCHEMA_KEYS[op] ?? ['stepUp']);
+      const expectedKeys = Object.keys(schema.shape)
+        .filter((k) => !ignored.has(k))
+        .sort();
+      const actualKeys = [...(testedSchemaKeysByOp.get(op) ?? new Set<string>())].sort();
+      expect(
+        actualKeys,
+        `[${op}] schema-driven tamper coverage mismatch against OwnerSocketServer Zod schema`,
+      ).toEqual(expectedKeys);
+    }
+
+    // Also assert 100% key coverage across all 3 discriminated arms of StepUpFactorEnrollSchema!
+    expect([...testedEnrollArmKeys.passphrase].sort()).toEqual(
+      Object.keys(StepUpPassphraseFactorEnrollSchema.shape)
+        .filter((k) => k !== 'factorType')
+        .sort(),
+    );
+    expect([...testedEnrollArmKeys.totp].sort()).toEqual(
+      Object.keys(StepUpTotpFactorEnrollSchema.shape)
+        .filter((k) => k !== 'factorType')
+        .sort(),
+    );
+    expect([...testedEnrollArmKeys.passkey].sort()).toEqual(
+      Object.keys(StepUpPasskeyFactorEnrollSchema.shape)
+        .filter((k) => k !== 'factorType' && k !== 'popAssertion')
+        .sort(),
+    );
+  }, 60_000);
 
   // ==========================================================================
   // R2-1: Durable Per-Factor Lockout, Factor Challenge Rate Limit & Failure Audit/Alert
@@ -1115,14 +1791,16 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     });
     expect(acctRes.status).toBe(201);
 
-    // Enroll a TOTP factor as sole active factor.
+    // Enroll a TOTP factor as sole active factor (client-generated secretBase32, R3-4).
+    const clientTotpSecret = generateTotpSecret().secretBase32;
     const totpEnrollParams = {
       factorType: 'totp',
       label: 'brute-target',
       deactivateExisting: true,
+      secretBase32: clientTotpSecret,
     };
     const enrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
-      factor: { factorType: 'totp', label: 'brute-target' },
+      factor: { factorType: 'totp', label: 'brute-target', secretBase32: clientTotpSecret },
       deactivateExisting: true,
       stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', totpEnrollParams),
     });
@@ -1233,7 +1911,9 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     });
     expect(elevSummary).toContain('approvalMode="auto"');
     expect(elevSummary).toContain('budgetTotal=100');
-    expect(elevSummary).toContain('[12 items: "als_long_identifier_1", "als_long_identifier_2", ...]');
+    expect(elevSummary).toMatch(
+      /\[12 items #[0-9a-f]{12}: "als_long_identifier_1", "als_long_identifier_2", \.\.\.\]/,
+    );
 
     // 2. 8-op batch summary MUST include op [7:token:issue with permissionTier="L4" and revealTokens=true!
     const batchOps = [
@@ -1293,16 +1973,23 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
   });
 
   // ==========================================================================
-  // R2-3: Passphrase Commitment Binding on stepup:enroll
+  // R2-3 / R3-3: Scrypt-Salted Passphrase Commitment Binding & Never Expose Commitment
   // ==========================================================================
-  it('R2-3: binds passphraseSha256 commitment in stepup:enroll and rejects substituting passphrase B', async () => {
+  it('R3-3: binds scrypt-salted passphrase commitment in stepup:enroll, rejects substituting passphrase B, and NEVER exposes commitment or passphrase', async () => {
     const h = await setup();
     await h.initPassphrase();
+    const slot1 = await h.connectSlot('slot-1');
+    await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-r3-3',
+      slotId: 'slot-1',
+      pnJid: '15550003301@s.whatsapp.net',
+      lidJid: '3301001@lid',
+    });
 
     const passphraseA = 'owner-chosen-passphrase-alpha-99';
     const passphraseB = 'attacker-chosen-passphrase-bravo-88';
 
-    // Creating a passphrase enroll challenge without passphraseSha256 (or passphrase) MUST fail with 400 ERR_VALIDATION!
+    // Creating a passphrase enroll challenge without scrypt commitment (or passphrase) MUST fail with 400 ERR_VALIDATION!
     const missingCommit = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
       operation: 'stepup:enroll',
       params: {
@@ -1314,26 +2001,68 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     expect(missingCommit.status).toBe(400);
     expect((missingCommit.body as { code: string }).code).toBe('ERR_VALIDATION');
 
-    // Create challenge bound to passphrase A via passphraseSha256 commitment.
-    const commitA = hashEnrollPassphraseCommitment(passphraseA);
+    // Compute scrypt-salted commitment and verify helper behavior.
+    const commitA = createEnrollPassphraseCommitment(passphraseA);
+    expect(commitA.saltHex).toMatch(/^[0-9a-f]{32}$/);
+    expect(commitA.commitmentHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(verifyEnrollPassphraseCommitment(passphraseA, commitA.saltHex, commitA.commitmentHex)).toBe(true);
+    expect(verifyEnrollPassphraseCommitment(passphraseB, commitA.saltHex, commitA.commitmentHex)).toBe(false);
+
+    // Create OOB challenge bound to passphrase A via scrypt commitment.
     const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'stepup:enroll',
+      mode: 'oob_self_chat',
+      accountId: 'acct-r3-3',
+      params: {
+        factorType: 'passphrase',
+        label: 'bound-pw',
+        deactivateExisting: false,
+        passphraseSaltHex: commitA.saltHex,
+        passphraseCommitmentHex: commitA.commitmentHex,
+      },
+    });
+    expect(chRes.status).toBe(200);
+    const chBody = chRes.body as { challengeId: string; params: Record<string, unknown>; summary: string };
+    const chId = chBody.challengeId;
+
+    // Persisted paramsJson MUST store scrypt salt/commitment and NEVER plaintext passphrase.
+    const storedCh = h.broker.store.stepUp.getChallengeById(chId);
+    expect(storedCh?.paramsJson).toContain(commitA.commitmentHex);
+    expect(storedCh?.paramsJson).toContain(commitA.saltHex);
+    expect(storedCh?.paramsJson).not.toContain(passphraseA);
+
+    // POST /owner/stepup/challenges response, GET /owner/stepup/challenges/:id, summary, AND OOB text
+    // MUST NEVER expose commitment, salt, or raw passphrase — MUST show `<bound>`!
+    const getRes = await ownerUnixRequest(h.socketPath, 'GET', `/owner/stepup/challenges/${chId}`);
+    expect(getRes.status).toBe(200);
+    const getBody = getRes.body as { params: Record<string, unknown>; summary: string };
+
+    const oobMsg = slot1.sentTexts[slot1.sentTexts.length - 1]?.text ?? '';
+    for (const surface of [JSON.stringify(chBody), JSON.stringify(getBody), chBody.summary, getBody.summary, oobMsg]) {
+      expect(surface).not.toContain(commitA.commitmentHex);
+      expect(surface).not.toContain(commitA.commitmentHex.slice(0, 16));
+      expect(surface).not.toContain(commitA.saltHex);
+      expect(surface).not.toContain(passphraseA);
+    }
+    expect(chBody.params.passphrase).toBe('<bound>');
+    expect(getBody.params.passphrase).toBe('<bound>');
+    expect(getBody.summary).toContain('passphrase="<bound>"');
+    expect(oobMsg).toContain('passphrase="<bound>"');
+
+    // Submitting passphrase B against a challenge for A MUST fail with 403 ERR_STEP_UP_INVALID!
+    const chFactorRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
       operation: 'stepup:enroll',
       params: {
         factorType: 'passphrase',
         label: 'bound-pw',
         deactivateExisting: false,
-        passphraseSha256: commitA,
+        passphraseSaltHex: commitA.saltHex,
+        passphraseCommitmentHex: commitA.commitmentHex,
       },
     });
-    expect(chRes.status).toBe(200);
-    const chId = (chRes.body as { challengeId: string }).challengeId;
+    expect(chFactorRes.status).toBe(200);
+    const chFactorId = (chFactorRes.body as { challengeId: string }).challengeId;
 
-    // Persisted paramsJson MUST store passphraseSha256 and NEVER any plaintext passphrase.
-    const storedCh = h.broker.store.stepUp.getChallengeById(chId);
-    expect(storedCh?.paramsJson).toContain(commitA);
-    expect(storedCh?.paramsJson).not.toContain(passphraseA);
-
-    // Submitting passphrase B against the challenge for A MUST fail with 403 ERR_STEP_UP_INVALID!
     const tamperRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
       factor: {
         factorType: 'passphrase',
@@ -1341,17 +2070,19 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
         passphrase: passphraseB,
       },
       deactivateExisting: false,
-      stepUp: { challengeId: chId, passphrase: TEST_PASSPHRASE },
+      passphraseSaltHex: commitA.saltHex,
+      stepUp: { challengeId: chFactorId, passphrase: TEST_PASSPHRASE },
     });
     expect(tamperRes.status).toBe(403);
     expect((tamperRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
 
-    // Submitting passphrase A with a properly bound challenge SUCCEEDS!
+    // Submitting passphrase A with a properly bound challenge SUCCEEDS (both with explicit passphraseSaltHex and stored fallback)!
     const okCred = await createStepUpCred(h.socketPath, 'stepup:enroll', {
       factorType: 'passphrase',
       label: 'bound-pw',
       deactivateExisting: false,
-      passphraseSha256: commitA,
+      passphraseSaltHex: commitA.saltHex,
+      passphraseCommitmentHex: commitA.commitmentHex,
     });
     const okRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
       factor: {
@@ -1360,6 +2091,7 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
         passphrase: passphraseA,
       },
       deactivateExisting: false,
+      passphraseSaltHex: commitA.saltHex,
       stepUp: okCred,
     });
     expect(okRes.status).toBe(200);
@@ -1727,5 +2459,427 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     } finally {
       store.close();
     }
+  });
+
+  // ==========================================================================
+  // R3-1: Lockout DoS Prevention, Decay, WA_STEPUP_RESET_LOCKS=1 Recovery, 429 & Expiry Audits
+  // ==========================================================================
+  it('R3-1: 5 opHash mismatches & malformed WebAuthn payloads do NOT lock factor; 5 wrong secrets/crypto sigs DO lock; WA_STEPUP_RESET_LOCKS=1 unlocks with high audit; 429 & expiry are audited distinctly', async () => {
+    // Env parser check for WA_STEPUP_RESET_LOCKS=1
+    const envOpts = buildBrokerOptionsFromEnv({ WA_STEPUP_RESET_LOCKS: '1' });
+    expect(envOpts.resetLocksOnStartup).toBe(true);
+    expect(buildBrokerOptionsFromEnv({}).resetLocksOnStartup).toBe(false);
+
+    const h = await setup({
+      factorChallengeRateLimitMax: 50,
+      passkeyAllowedOrigins: ['http://localhost:8790'],
+      passkeyAllowedRpIds: ['localhost'],
+    });
+    await h.initPassphrase();
+    const initialFactor = h.broker.store.stepUp.listActiveFactors()[0];
+    expect(initialFactor).toBeDefined();
+    const ppFactorId = initialFactor?.id ?? '';
+
+    // 1. 5 opHash mismatches MUST invalidate each challenge but NEVER increment factor failed_attempts or lock!
+    for (let i = 0; i < 5; i += 1) {
+      const ch = await createStepUpCred(h.socketPath, 'backup:create', {
+        filename: `orig-${i}.db`,
+      });
+      const mismatchRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+        filename: `tampered-${i}.db`,
+        stepUp: ch,
+      });
+      expect(mismatchRes.status).toBe(403);
+      expect((mismatchRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    }
+    expect(h.broker.store.stepUp.getFactorLockState(ppFactorId)?.failedAttempts).toBe(0);
+    expect(h.broker.store.stepUp.getFactorLockState(ppFactorId)?.lockedUntil).toBeNull();
+
+    // Valid op still succeeds cleanly after 5 opHash mismatches!
+    const okAfterMismatch = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'still-works.db',
+      stepUp: await createStepUpCred(h.socketPath, 'backup:create', { filename: 'still-works.db' }),
+    });
+    expect(okAfterMismatch.status).toBe(201);
+
+    // 2. Expired challenge MUST emit `stepup_challenge_expired` (severity 'info') and NOT `stepup_verification_failed`!
+    const failCountBeforeExpiry = h.broker.store.audit.list({
+      eventType: 'stepup_verification_failed',
+    }).length;
+    const pastTime = new Date(Date.now() - 10 * 60 * 1000);
+    const expiredCh = await h.broker.stepUp.createChallenge({
+      operation: 'backup:create',
+      params: { filename: 'expired.db' },
+      now: pastTime,
+    });
+    const expRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'expired.db',
+      stepUp: { challengeId: expiredCh.challengeId, passphrase: TEST_PASSPHRASE },
+    });
+    expect(expRes.status).toBe(403);
+    expect((expRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    const expAudits = h.broker.store.audit.list({ eventType: 'stepup_challenge_expired' });
+    expect(expAudits).toHaveLength(1);
+    expect(expAudits[0]?.severity).toBe('info');
+    expect(
+      h.broker.store.audit.list({ eventType: 'stepup_verification_failed' }).length,
+    ).toBe(failCountBeforeExpiry);
+
+    // 3. Passkey: 5 malformed assertion payloads do NOT lock factor, while 5 wrong crypto signatures DO lock!
+    const pk = createEs256Passkey({ credentialId: 'cred_r3_1', origin: 'http://localhost:8790' });
+    const wrongPk = createEs256Passkey({ credentialId: 'cred_r3_1', origin: 'http://localhost:8790' });
+    const popRes = await ownerUnixRequest(
+      h.socketPath,
+      'POST',
+      '/owner/stepup/passkey/enroll-challenge',
+      {
+        publicKeySpkiBase64: pk.publicKeySpkiBase64,
+        coseAlgorithm: -7,
+        rpId: pk.rpId,
+      },
+    );
+    const pop = popRes.body as { popChallengeId: string; popChallenge: string };
+    const pkParams = computePasskeyEnrollCanonicalParams({
+      label: 'r3-1-pk',
+      deactivateExisting: false,
+      credentialId: pk.credentialId,
+      rpId: pk.rpId,
+      coseAlgorithm: -7,
+      publicKeySpkiSha256: pk.publicKeySpkiSha256,
+    });
+    const pkEnrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'passkey',
+        label: 'r3-1-pk',
+        credentialId: pk.credentialId,
+        rpId: pk.rpId,
+        coseAlgorithm: -7,
+        publicKeySpkiBase64: pk.publicKeySpkiBase64,
+        popAssertion: {
+          popChallengeId: pop.popChallengeId,
+          ...signWebAuthnAssertion(pk, pop.popChallenge, 1),
+        },
+      },
+      deactivateExisting: false,
+      stepUp: await createStepUpCred(h.socketPath, 'stepup:enroll', pkParams),
+    });
+    expect(pkEnrollRes.status).toBe(200);
+    const pkFactorId = (pkEnrollRes.body as { factor: { id: string } }).factor.id;
+
+    // 5 malformed assertions (garbage base64url / wrong rawId) against passkey challenges MUST NOT lock!
+    for (let i = 0; i < 5; i += 1) {
+      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: 'backup:create',
+        params: { filename: `malformed-${i}.db` },
+        factorId: pkFactorId,
+      });
+      expect(chRes.status).toBe(200);
+      const chId = (chRes.body as { challengeId: string }).challengeId;
+      const malRes = await ownerUnixRequest(
+        h.socketPath,
+        'POST',
+        `/owner/stepup/challenges/${chId}/assert`,
+        {
+          rawId: 'wrong-credential-id',
+          clientDataJSON: 'not-valid-json',
+          authenticatorData: 'AAAA',
+          signature: 'BBBB',
+        },
+      );
+      expect(malRes.status).toBe(403);
+    }
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(0);
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).toBeNull();
+
+    // 5 wrong cryptographic signatures over the right challenge DO lock the passkey factor!
+    for (let i = 0; i < 5; i += 1) {
+      const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: 'backup:create',
+        params: { filename: `badsig-${i}.db` },
+        factorId: pkFactorId,
+      });
+      expect(chRes.status).toBe(200);
+      const chBody = chRes.body as { challengeId: string; webAuthnChallenge: string };
+      const badCryptoAssertion = signWebAuthnAssertion(wrongPk, chBody.webAuthnChallenge, i + 10);
+      const failRes = await ownerUnixRequest(
+        h.socketPath,
+        'POST',
+        `/owner/stepup/challenges/${chBody.challengeId}/assert`,
+        badCryptoAssertion,
+      );
+      expect(failRes.status).toBe(403);
+    }
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(5);
+    expect(h.broker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).not.toBeNull();
+
+    // 429 factor-lock hit MUST be audited as `stepup_factor_locked` (severity 'warn')!
+    const lockedChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'locked.db' },
+      factorId: pkFactorId,
+    });
+    expect(lockedChRes.status).toBe(429);
+    const lockAudits = h.broker.store.audit.list({ eventType: 'stepup_factor_locked' });
+    expect(lockAudits.length).toBeGreaterThanOrEqual(1);
+    expect(lockAudits[0]?.severity).toBe('warn');
+
+    // 4. Restart broker on the SAME SQLite DB with resetLocksOnStartup=true (WA_STEPUP_RESET_LOCKS=1)!
+    const dbPath = h.dbPath;
+    const blobsDir = h.blobsDir;
+    const backupsDir = h.backupsDir;
+    const socketPath = path.join(h.rootDir, 'owner-recovered.sock');
+    await h.broker.stop();
+
+    const recoveredBroker = createBrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      agentHttpPort: 0,
+      slots: [],
+      mountGuard: { allowUnsafeMount: true },
+      runStartupRecovery: false,
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      resetLocksOnStartup: true,
+      passkeyAllowedOrigins: ['http://localhost:8790'],
+      passkeyAllowedRpIds: ['localhost'],
+      logger: createBrokerLogger({ level: 'silent' }),
+    });
+    await recoveredBroker.start();
+    try {
+      expect(recoveredBroker.store.stepUp.getFactorLockState(pkFactorId)?.failedAttempts).toBe(0);
+      expect(recoveredBroker.store.stepUp.getFactorLockState(pkFactorId)?.lockedUntil).toBeNull();
+      const resetAudits = recoveredBroker.store.audit.list({ eventType: 'stepup_locks_reset' });
+      expect(resetAudits).toHaveLength(1);
+      expect(resetAudits[0]?.severity).toBe('high');
+      expect(resetAudits[0]?.metadata.resetFactorCount).toBe(1);
+    } finally {
+      await recoveredBroker.stop();
+    }
+
+    // 5. Challenge creation rate limit hit MUST be audited as `stepup_challenge_rate_limited` (severity 'warn')!
+    const hRl = await setup({ factorChallengeRateLimitMax: 2 });
+    await hRl.initPassphrase();
+    for (let i = 0; i < 2; i += 1) {
+      const okRes = await ownerUnixRequest(hRl.socketPath, 'POST', '/owner/stepup/challenges', {
+        operation: 'backup:create',
+        params: { filename: `rl-audit-${i}.db` },
+      });
+      expect(okRes.status).toBe(200);
+    }
+    const rlHit = await ownerUnixRequest(hRl.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'backup:create',
+      params: { filename: 'rl-audit-hit.db' },
+    });
+    expect(rlHit.status).toBe(429);
+    const rlAudits = hRl.broker.store.audit.list({ eventType: 'stepup_challenge_rate_limited' });
+    expect(rlAudits).toHaveLength(1);
+    expect(rlAudits[0]?.severity).toBe('warn');
+  });
+
+  // ==========================================================================
+  // R3-2: No Silent List Elision in Summaries or OOB Self-Chat Messages
+  // ==========================================================================
+  it('R3-2: swapping item #3 in a 5-item aliasIds list changes the #digest in BOTH summary and OOB self-chat text (and compacts huge lists with #digest)', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    const slot1 = await h.connectSlot('slot-1');
+    await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct-r3-2',
+      slotId: 'slot-1',
+      pnJid: '15550003201@s.whatsapp.net',
+      lidJid: '3201001@lid',
+    });
+
+    const paramsA = {
+      accountId: 'acct-r3-2',
+      tokenId: 'tok_1',
+      targetMode: 'whitelist',
+      actions: ['send:text'],
+      aliasIds: ['als_1', 'als_2', 'als_3_legit', 'als_4', 'als_5'],
+      budgetTotal: 5,
+      approvalMode: 'required',
+      expiresAt: '2026-12-10T12:00:00.000Z',
+      reason: 'audit-list-a',
+    };
+    const paramsB = {
+      ...paramsA,
+      aliasIds: ['als_1', 'als_2', 'als_3_EVIL', 'als_4', 'als_5'],
+    };
+
+    // 1. Standard summary MUST contain 12-hex #digest and change when item #3 is swapped!
+    const sumA = buildChallengeSummary('elevation:grant', paramsA);
+    const sumB = buildChallengeSummary('elevation:grant', paramsB);
+    const digestRegex = /\[5 items #([0-9a-f]{12}):/;
+    const matchA = digestRegex.exec(sumA);
+    const matchB = digestRegex.exec(sumB);
+    expect(matchA?.[1]).toBeDefined();
+    expect(matchB?.[1]).toBeDefined();
+    expect(matchA?.[1]).not.toBe(matchB?.[1]);
+    expect(sumA).not.toBe(sumB);
+
+    // 2. OOB self-chat message renders full 5-item list AND #digest, and changes when item #3 is swapped!
+    const oobResA = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'elevation:grant',
+      mode: 'oob_self_chat',
+      accountId: 'acct-r3-2',
+      params: paramsA,
+    });
+    expect(oobResA.status).toBe(200);
+    const oobTextA = slot1.sentTexts[slot1.sentTexts.length - 1]?.text ?? '';
+
+    const oobResB = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'elevation:grant',
+      mode: 'oob_self_chat',
+      accountId: 'acct-r3-2',
+      params: paramsB,
+    });
+    expect(oobResB.status).toBe(200);
+    const oobTextB = slot1.sentTexts[slot1.sentTexts.length - 1]?.text ?? '';
+
+    expect(oobTextA).toContain('"als_3_legit"');
+    expect(oobTextA).toContain('"als_5"');
+    expect(oobTextB).toContain('"als_3_EVIL"');
+    expect(oobTextA).toContain(`#${matchA?.[1] ?? ''}`);
+    expect(oobTextB).toContain(`#${matchB?.[1] ?? ''}`);
+    expect(oobTextA).not.toBe(oobTextB);
+
+    // 3. Huge list exceeding 1600 chars falls back to compacted array WITH #digest that still changes on middle-item swap!
+    const hugeListA = Array.from({ length: 80 }, (_, i) => `als_very_long_identifier_${i}`);
+    const hugeListB = [...hugeListA];
+    hugeListB[40] = 'als_very_long_identifier_SWAPPED';
+    const hugeOobA = buildOobChallengeSummary('elevation:grant', { ...paramsA, aliasIds: hugeListA });
+    const hugeOobB = buildOobChallengeSummary('elevation:grant', { ...paramsA, aliasIds: hugeListB });
+    expect(hugeOobA.length).toBeLessThanOrEqual(1600);
+    expect(hugeOobB.length).toBeLessThanOrEqual(1600);
+    const hugeMatchA = /\[80 items #([0-9a-f]{12}):/.exec(hugeOobA);
+    const hugeMatchB = /\[80 items #([0-9a-f]{12}):/.exec(hugeOobB);
+    expect(hugeMatchA?.[1]).toBeDefined();
+    expect(hugeMatchB?.[1]).toBeDefined();
+    expect(hugeMatchA?.[1]).not.toBe(hugeMatchB?.[1]);
+  });
+
+  // ==========================================================================
+  // R3-4: Require Client-Generated TOTP Secret on stepup:enroll
+  // ==========================================================================
+  it('R3-4: rejects TOTP stepup:enroll without secretBase32 (ERR_VALIDATION), binds secretBase32Sha256, hides secret on GET, and rejects substituted secretBase32', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+
+    // 1. Challenge creation for TOTP stepup:enroll without secretBase32 / secretBase32Sha256 MUST fail with 400 ERR_VALIDATION!
+    const missingCh = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'stepup:enroll',
+      params: {
+        factorType: 'totp',
+        label: 'no-secret',
+        deactivateExisting: false,
+      },
+    });
+    expect(missingCh.status).toBe(400);
+    expect((missingCh.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // 2. POST /owner/stepup/enroll for TOTP without secretBase32 MUST fail with 400 ERR_VALIDATION!
+    const missingEnroll = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'totp',
+        label: 'no-secret',
+      },
+      deactivateExisting: false,
+      stepUp: { challengeId: 'chg_dummy', passphrase: TEST_PASSPHRASE },
+    });
+    expect(missingEnroll.status).toBe(400);
+    expect((missingEnroll.body as { code: string }).code).toBe('ERR_VALIDATION');
+
+    // 3. Challenge with client-generated secretA strips raw secretA from DB & GET response and binds secretBase32Sha256!
+    const secretA = generateTotpSecret().secretBase32;
+    const secretB = generateTotpSecret().secretBase32;
+    const chRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
+      operation: 'stepup:enroll',
+      params: {
+        factorType: 'totp',
+        label: 'client-totp',
+        deactivateExisting: false,
+        secretBase32: secretA,
+      },
+    });
+    expect(chRes.status).toBe(200);
+    const chId = (chRes.body as { challengeId: string }).challengeId;
+
+    const stored = h.broker.store.stepUp.getChallengeById(chId);
+    expect(stored?.paramsJson).not.toContain(secretA);
+    expect(stored?.paramsJson).toContain('secretBase32Sha256');
+
+    const getRes = await ownerUnixRequest(h.socketPath, 'GET', `/owner/stepup/challenges/${chId}`);
+    expect(getRes.status).toBe(200);
+    const getBody = getRes.body as { params: Record<string, unknown>; summary: string };
+    expect(JSON.stringify(getBody)).not.toContain(secretA);
+    expect(getBody.params.totpSecret).toBe('<bound>');
+    expect(getBody.summary).toContain('totpSecret="<bound>"');
+
+    // Submitting secretB against challenge bound to secretA MUST fail with 403 ERR_STEP_UP_INVALID!
+    const swapRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'totp',
+        label: 'client-totp',
+        secretBase32: secretB,
+      },
+      deactivateExisting: false,
+      stepUp: { challengeId: chId, passphrase: TEST_PASSPHRASE },
+    });
+    expect(swapRes.status).toBe(403);
+    expect((swapRes.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // Submitting secretA with a fresh bound challenge SUCCEEDS!
+    const okStepUp = await createStepUpCred(h.socketPath, 'stepup:enroll', {
+      factorType: 'totp',
+      label: 'client-totp',
+      deactivateExisting: false,
+      secretBase32: secretA,
+    });
+    const okRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
+      factor: {
+        factorType: 'totp',
+        label: 'client-totp',
+        secretBase32: secretA,
+      },
+      deactivateExisting: false,
+      stepUp: okStepUp,
+    });
+    expect(okRes.status).toBe(200);
+    expect(
+      (okRes.body as { totpProvisioning: { secretBase32: string } }).totpProvisioning.secretBase32,
+    ).toBe(secretA);
+  });
+
+  // ==========================================================================
+  // R3-7: Complete Summary Sanitizer (Default_Ignorable_Code_Point + U+2028/U+2029 + Nested Batch Keys)
+  // ==========================================================================
+  it('R3-7: strips U+3164, U+115F, U+034F, U+202E, U+2028, and U+2029 inside nested batch keys and values from the final summary', () => {
+    const raw = 'a\u3164b\u115Fc\u034Fd\u202Ee\u2028f\u2029g';
+    expect(sanitizeSummaryText(raw)).toBe('abcdefg');
+
+    const nastyBatchSummary = buildChallengeSummary('stepup:batch', {
+      batchId: 'b\u31641\u2028',
+      operations: [
+        {
+          op: 'policy:set',
+          params: {
+            accountId: 'acct\u115F1',
+            profiles: ['read-only'],
+            quotas: {
+              ['max\u202EMessages\u034F\u2028Key']: 10,
+              ['nested\u3164Obj']: { ['inner\u202EKey\u2029']: 'val\u115F\u034F\u202E' },
+            },
+          },
+        },
+      ],
+    });
+
+    for (const forbidden of ['\u3164', '\u115F', '\u034F', '\u202E', '\u2028', '\u2029']) {
+      expect(nastyBatchSummary).not.toContain(forbidden);
+    }
+    expect(nastyBatchSummary).toContain('maxMessagesKey:10');
+    expect(nastyBatchSummary).toContain('innerKey:"val"');
   });
 });

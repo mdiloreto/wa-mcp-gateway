@@ -38,7 +38,7 @@ const MAX_OWNER_MEDIA_BODY_BYTES = 96 * 1024 * 1024; // ~64 MiB decoded base64 +
 
 const StepUpCredentialSchema = OwnerStepUpCredentialSchema;
 
-const FactorEnrollSchema = z.discriminatedUnion('factorType', [
+const BootstrapFactorEnrollSchema = z.discriminatedUnion('factorType', [
   z.strictObject({
     factorType: z.literal('totp'),
     label: z.string().min(1).max(128),
@@ -64,9 +64,41 @@ const FactorEnrollSchema = z.discriminatedUnion('factorType', [
   }),
 ]);
 
+export const StepUpTotpFactorEnrollSchema = z.strictObject({
+  factorType: z.literal('totp'),
+  label: z.string().min(1).max(128),
+  secretBase32: z.string().min(1),
+  issuer: z.string().min(1).max(128).optional(),
+  accountName: z.string().min(1).max(128).optional(),
+});
+
+export const StepUpPassphraseFactorEnrollSchema = z.strictObject({
+  factorType: z.literal('passphrase'),
+  label: z.string().min(1).max(128),
+  passphrase: z.string().min(1),
+});
+
+export const StepUpPasskeyFactorEnrollSchema = z.strictObject({
+  factorType: z.literal('passkey'),
+  label: z.string().min(1).max(128),
+  credentialId: z.string().min(1),
+  rpId: z.string().min(1).max(255),
+  coseAlgorithm: WebAuthnCoseAlgorithmSchema,
+  publicKeySpkiBase64: z.string().min(1),
+  transports: z.array(z.string().min(1).max(64)).max(16).optional(),
+  popAssertion: WebAuthnPopAssertionSchema,
+  allowedOrigins: z.array(z.string().min(1)).max(16).optional(),
+});
+
+export const StepUpFactorEnrollSchema = z.discriminatedUnion('factorType', [
+  StepUpTotpFactorEnrollSchema,
+  StepUpPassphraseFactorEnrollSchema,
+  StepUpPasskeyFactorEnrollSchema,
+]);
+
 const OwnerInitBodySchema = z.strictObject({
   bootstrapSecret: z.string().min(1),
-  factor: FactorEnrollSchema,
+  factor: BootstrapFactorEnrollSchema,
 });
 
 const OwnerChallengeBodySchema = z.strictObject({
@@ -84,9 +116,10 @@ const OwnerPasskeyPopChallengeBodySchema = z.strictObject({
   rpId: z.string().min(1).max(255),
 });
 
-const OwnerEnrollFactorBodySchema = z.strictObject({
-  factor: FactorEnrollSchema,
+export const OwnerEnrollFactorBodySchema = z.strictObject({
+  factor: StepUpFactorEnrollSchema,
   deactivateExisting: z.boolean(),
+  passphraseSaltHex: z.string().min(32).max(128).optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -217,6 +250,36 @@ const OwnerMediaStageBodySchema = z.strictObject({
 const OwnerBackupBodySchema = z.strictObject({
   filename: z.string().min(1),
   stepUp: StepUpCredentialSchema.optional(),
+});
+
+/**
+ * Authoritative map of every step-up-gated Owner Plane operation to the Zod schema
+ * used by `OwnerSocketServer` to validate its HTTP request body (R3-5).
+ */
+export const OWNER_GATED_ROUTE_BODY_SCHEMAS = Object.freeze({
+  'mandate:create': OwnerMandateCreateBodySchema,
+  'mandate:renew': OwnerMandateRenewBodySchema,
+  'policy:set': OwnerPolicySetBodySchema,
+  'token:issue': OwnerTokenIssueBodySchema,
+  'outbox:approve': OwnerStepUpOnlyBodySchema,
+  'account:link': OwnerAccountLinkBodySchema,
+  'alias:add': OwnerAliasAddBodySchema,
+  'alias:update': OwnerAliasUpdateBodySchema,
+  'alias:remove': OwnerStepUpOnlyBodySchema,
+  'account:unlink': OwnerStepUpOnlyBodySchema,
+  'media:stage': OwnerMediaStageBodySchema,
+  'backup:create': OwnerBackupBodySchema,
+  'outbox:resolve': OwnerOutboxResolveBodySchema,
+  'stepup:enroll': OwnerEnrollFactorBodySchema,
+  'group:create': OwnerGroupCreateBodySchema,
+  'account:update': OwnerAccountUpdateBodySchema,
+  'blacklist:remove': OwnerStepUpOnlyBodySchema,
+  'blacklist:purge': OwnerBlacklistAddBodySchema,
+  'elevation:grant': OwnerElevationGrantBodySchema,
+  'stepup:batch': OwnerBatchStepUpBodySchema,
+  'stepup:revoke': OwnerStepUpOnlyBodySchema,
+  'token:update_tier': OwnerTokenTierUpdateBodySchema,
+  'account:identity': OwnerAccountIdentityBodySchema,
 });
 
 const AuditSeveritySchema = z.enum(['info', 'warn', 'high', 'critical']);
@@ -407,6 +470,9 @@ export class OwnerSocketServer {
         const result = this.core.ownerEnrollStepUpFactor({
           factor: body.factor,
           deactivateExisting: body.deactivateExisting,
+          ...(body.passphraseSaltHex !== undefined
+            ? { passphraseSaltHex: body.passphraseSaltHex }
+            : {}),
           stepUp: body.stepUp,
         });
         sendJson(res, 200, result);

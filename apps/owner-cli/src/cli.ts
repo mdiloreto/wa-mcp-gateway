@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -235,6 +235,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'deactivate-existing',
     'confirm-deactivate-passkey',
     'passphrase',
+    'secret',
   ]),
   'stepup revoke': new Set([...STEPUP_FLAGS, 'id']),
   'account add': new Set(['id', 'name', 'role', 'slot', 'pn-jid', 'lid-jid']),
@@ -903,12 +904,46 @@ function delayMs(ms: number): Promise<void> {
   });
 }
 
-const CLI_UNSAFE_DISPLAY_CHARS = /[\p{Cc}\p{Cf}\uFE0E\uFE0F]/gu;
+const CLI_UNSAFE_DISPLAY_CHARS =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]|[\uFE0E\uFE0F]/gu;
 const CLI_DISPLAY_TRUNCATED_MARKER = ' ... [TRUNCATED]';
 const CLI_MAX_PARAMS_DISPLAY_LENGTH = 4096;
+const CLI_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
-function hashEnrollPassphraseCommitment(passphrase: string): string {
-  return createHash('sha256').update(`wa-passphrase-enroll:${passphrase}`, 'utf8').digest('hex');
+function createLocalEnrollPassphraseCommitment(passphrase: string): {
+  readonly saltHex: string;
+  readonly commitmentHex: string;
+} {
+  const saltBuf = randomBytes(16);
+  const derived = scryptSync(passphrase, saltBuf, 32, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 64 * 1024 * 1024,
+  });
+  return {
+    saltHex: saltBuf.toString('hex'),
+    commitmentHex: derived.toString('hex'),
+  };
+}
+
+function generateLocalTotpSecretBase32(): string {
+  const bytes = randomBytes(20); // 160-bit RFC 4226 / RFC 6238 secret
+  let output = '';
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += CLI_BASE32_ALPHABET[(value >>> (bits - 5)) & 0x1f] ?? '';
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += CLI_BASE32_ALPHABET[(value << (5 - bits)) & 0x1f] ?? '';
+  }
+  return output;
 }
 
 function formatSanitizedServerDisplay(text: string, maxLen = CLI_MAX_PARAMS_DISPLAY_LENGTH): string {
@@ -942,7 +977,7 @@ function shellQuoteArg(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-function buildElevationGrantRerunCommand(
+export function buildElevationGrantRerunCommand(
   argv: readonly string[],
   challengeId: string,
   expiresAt: string,
@@ -953,6 +988,11 @@ function buildElevationGrantRerunCommand(
     '--expires',
     '--stepup-challenge-id',
     '--stepup-challenge',
+    '--bridge-secret',
+    '--passphrase',
+    '--stepup-passphrase',
+    '--stepup-code',
+    '--secret',
   ]);
   const boolFlagsToStrip = new Set(['--stepup-passkey', '--wait-passkey']);
   const kept: string[] = [];
@@ -1790,13 +1830,58 @@ export async function runOwnerCli(
         const deactivateExisting: boolean = deactivateExplicit ?? false;
 
         let factor:
-          | { readonly factorType: 'totp'; readonly label: string }
-          | { readonly factorType: 'passphrase'; readonly label: string; readonly passphrase: string };
+          | { readonly factorType: 'totp'; readonly label: string; readonly secretBase32: string }
+          | {
+              readonly factorType: 'passphrase';
+              readonly label: string;
+              readonly passphrase: string;
+            };
+        let generatedLocalTotpSecret = false;
+        let passphraseSaltHexForRequest: string | undefined;
+        let canonicalParams: Record<string, unknown>;
+        const existingChallengeId = getOptionalAliasFlag(
+          parsed,
+          'stepup-challenge-id',
+          'stepup-challenge',
+        );
+
         if (factorType === 'totp') {
-          factor = { factorType: 'totp', label };
+          const providedSecret = getFlag(parsed, 'secret');
+          const secretBase32 =
+            providedSecret !== undefined ? providedSecret.trim() : generateLocalTotpSecretBase32();
+          if (secretBase32.length === 0) {
+            throw new GatewayError('ERR_VALIDATION', 'Flag --secret must not be empty', {
+              field: 'secret',
+            });
+          }
+          generatedLocalTotpSecret = providedSecret === undefined;
+          factor = { factorType: 'totp', label, secretBase32 };
+          canonicalParams = {
+            factorType: 'totp',
+            label,
+            deactivateExisting,
+            secretBase32Sha256: createHash('sha256').update(secretBase32, 'utf8').digest('hex'),
+          };
         } else if (factorType === 'passphrase') {
           const passphrase = requireFlag(parsed, 'passphrase');
           factor = { factorType: 'passphrase', label, passphrase };
+          if (existingChallengeId === undefined) {
+            const commitment = createLocalEnrollPassphraseCommitment(passphrase);
+            passphraseSaltHexForRequest = commitment.saltHex;
+            canonicalParams = {
+              factorType: 'passphrase',
+              label,
+              deactivateExisting,
+              passphraseSaltHex: commitment.saltHex,
+              passphraseCommitmentHex: commitment.commitmentHex,
+            };
+          } else {
+            canonicalParams = {
+              factorType: 'passphrase',
+              label,
+              deactivateExisting,
+            };
+          }
         } else {
           throw new GatewayError('ERR_VALIDATION', `Invalid factor --type '${factorType}'`);
         }
@@ -1813,15 +1898,6 @@ export async function runOwnerCli(
           }
         }
 
-        const canonicalParams =
-          factor.factorType === 'passphrase'
-            ? {
-                factorType: factor.factorType,
-                label,
-                deactivateExisting,
-                passphraseSha256: hashEnrollPassphraseCommitment(factor.passphrase),
-              }
-            : { factorType, label, deactivateExisting };
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
@@ -1830,15 +1906,31 @@ export async function runOwnerCli(
           stepUpCtx,
         );
         if (stepUpRes.kind !== 'credential') {
+          if (factor.factorType === 'totp' && generatedLocalTotpSecret) {
+            stderr(
+              `Generated local TOTP secret (save securely and pass via --secret when completing enrollment): ${factor.secretBase32}\n`,
+            );
+          }
           return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.enrollStepUpFactor({
           factor,
           deactivateExisting,
+          ...(passphraseSaltHexForRequest !== undefined
+            ? { passphraseSaltHex: passphraseSaltHexForRequest }
+            : {}),
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
-        return emitSuccess(data);
+        const humanText =
+          data.totpProvisioning !== undefined
+            ? [
+                `Enrolled TOTP step-up factor '${data.factor.label}' (${data.factor.id})`,
+                `  Secret (Base32): ${data.totpProvisioning.secretBase32}`,
+                `  otpauth URI:     ${data.totpProvisioning.otpauthUri}`,
+              ].join('\n') + '\n'
+            : undefined;
+        return emitSuccess(data, humanText);
       }
 
       if (action === 'revoke') {

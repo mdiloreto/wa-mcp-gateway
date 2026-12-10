@@ -16,7 +16,12 @@ import {
   type WebAuthnAssertion,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
-import { OwnerSocketClient, runOwnerCli, type OwnerCliResult } from '../src/index.js';
+import {
+  OwnerSocketClient,
+  buildElevationGrantRerunCommand,
+  runOwnerCli,
+  type OwnerCliResult,
+} from '../src/index.js';
 
 function createEs256PasskeyFixture(rpId = 'localhost', origin = 'http://localhost:8795'): {
   readonly credentialId: string;
@@ -3517,5 +3522,181 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(timeoutRes.exitCode).toBe(1);
     const timeoutJson = JSON.parse(timeoutStdout.join('')) as { error: { code: string } };
     expect(timeoutJson.error.code).toBe('ERR_STEP_UP_INVALID');
+  });
+
+  it('R3-8 & R3-3/R3-4: strips secret-bearing flags from CLI rerun hint and enrolls TOTP (client-generated secret) & passphrase (scrypt commitment) via CLI', async () => {
+    // 1. R3-8: buildElevationGrantRerunCommand strips --bridge-secret, --passphrase, --stepup-passphrase, --stepup-code, --secret (both space and = forms)
+    const rerunSeparate = buildElevationGrantRerunCommand(
+      [
+        '--bridge-url',
+        'http://127.0.0.1:8790',
+        '--bridge-secret',
+        'SUPER_SECRET_BRIDGE_TOKEN',
+        'elevation',
+        'grant',
+        '--account',
+        'work',
+        '--token',
+        'tok_1',
+        '--actions',
+        'send:text',
+        '--ttl',
+        '5m',
+        '--passphrase',
+        'SECRET_PW_1',
+        '--stepup-passphrase',
+        'SECRET_STEPUP_PW',
+        '--stepup-code',
+        '654321',
+        '--secret',
+        'SECRET_TOTP_BASE32',
+        '--stepup-passkey',
+      ],
+      'chg_abc123',
+      '2026-12-10T12:00:00.000Z',
+    );
+    for (const secret of [
+      '--bridge-secret',
+      'SUPER_SECRET_BRIDGE_TOKEN',
+      '--passphrase',
+      'SECRET_PW_1',
+      '--stepup-passphrase',
+      'SECRET_STEPUP_PW',
+      '--stepup-code',
+      '654321',
+      '--secret',
+      'SECRET_TOTP_BASE32',
+      '--ttl',
+      '--stepup-passkey',
+    ]) {
+      expect(rerunSeparate).not.toContain(secret);
+    }
+    expect(rerunSeparate).toContain('--bridge-url http://127.0.0.1:8790');
+    expect(rerunSeparate).toContain('--expires-at 2026-12-10T12:00:00.000Z');
+    expect(rerunSeparate).toContain('--stepup-challenge-id chg_abc123');
+
+    const rerunEquals = buildElevationGrantRerunCommand(
+      [
+        '--bridge-secret=EQ_BRIDGE_SECRET',
+        '--passphrase=EQ_PW',
+        '--stepup-passphrase=EQ_STEPUP_PW',
+        '--stepup-code=999999',
+        '--secret=EQ_TOTP_SECRET',
+        'elevation',
+        'grant',
+        '--ttl=5m',
+        '--account',
+        'work',
+      ],
+      'chg_eq1',
+      '2026-12-10T13:00:00.000Z',
+    );
+    for (const secret of [
+      'bridge-secret',
+      'EQ_BRIDGE_SECRET',
+      'passphrase',
+      'EQ_PW',
+      'stepup-passphrase',
+      'EQ_STEPUP_PW',
+      'stepup-code',
+      '999999',
+      '--secret',
+      'EQ_TOTP_SECRET',
+      '--ttl',
+    ]) {
+      expect(rerunEquals).not.toContain(secret);
+    }
+
+    // 2. CLI `stepup enroll --type totp` (auto-generates 160-bit Base32 secret locally) and `--type passphrase` (scrypt commitment)
+    const dir = mkdtempSync(path.join(tmpdir(), 'wa-cli-r3-'));
+    const dbPath = path.join(dir, 'broker.db');
+    const blobsDir = path.join(dir, 'blobs');
+    const backupsDir = path.join(dir, 'backups');
+    const socketPath = path.join(dir, 'owner.sock');
+    const bootstrapSecretFilePath = path.join(dir, 'bootstrap-secret');
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath,
+      agentHttpPort: 0,
+      slots: [],
+      mountGuard: { allowUnsafeMount: true },
+      runStartupRecovery: false,
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      logLevel: 'silent',
+    });
+    await broker.start();
+    cleanups.push(async () => {
+      await broker.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFilePath,
+      '--type',
+      'passphrase',
+      '--label',
+      'init-pp',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    // TOTP enroll without --secret generates 160-bit Base32 secret locally and prints provisioning once!
+    const totpHumanOut: string[] = [];
+    const totpRun = await runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'stepup',
+        'enroll',
+        '--type',
+        'totp',
+        '--label',
+        'cli-totp-local',
+        '--keep-existing',
+        '--stepup-passphrase',
+        PASSPHRASE,
+      ],
+      {
+        stdout: (t) => totpHumanOut.push(t),
+        stderr: () => undefined,
+        env: {},
+      },
+    );
+    expect(totpRun.exitCode).toBe(0);
+    const totpData = totpRun.data as {
+      factor: { id: string; factorType: string };
+      totpProvisioning: { secretBase32: string; otpauthUri: string };
+    };
+    expect(totpData.factor.factorType).toBe('totp');
+    expect(totpData.totpProvisioning.secretBase32).toMatch(/^[A-Z2-7]{32}$/);
+    expect(totpHumanOut.join('')).toContain(totpData.totpProvisioning.secretBase32);
+    expect(totpHumanOut.join('')).toContain(totpData.totpProvisioning.otpauthUri);
+
+    // Passphrase enroll computes scrypt commitment locally and succeeds!
+    const ppRun = await execCli(socketPath, [
+      'stepup',
+      'enroll',
+      '--type',
+      'passphrase',
+      '--label',
+      'cli-pp-scrypt',
+      '--passphrase',
+      'new-strong-cli-passphrase-2026',
+      '--keep-existing',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(ppRun.result.exitCode).toBe(0);
+    expect((ppRun.json as { factor: { factorType: string } }).factor.factorType).toBe('passphrase');
   });
 });

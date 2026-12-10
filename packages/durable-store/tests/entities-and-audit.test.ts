@@ -274,16 +274,35 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
         expect(isGatewayError(err) && err.code === 'ERR_STEP_UP_INVALID').toBe(true);
       }
       expect(store.stepUp.getChallengeById(c1.id)?.invalidatedAt).not.toBeNull();
-      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(1);
+      // R3-1: opHash mismatch invalidates challenge but does NOT increment factor failed_attempts!
+      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(0);
 
-      // 4 more failed attempts on c2 bring the cumulative factor failures to 5, triggering durable lockout!
+      // R3-1: countFactorFailure: false records challenge attempts++ without incrementing factor failed_attempts!
+      const cNonSecret = store.stepUp.createChallenge({
+        factorId: factor.id,
+        operation: 'token.issue',
+        opHash: opHashA,
+        maxAttempts: 5,
+      });
+      expect(() =>
+        store.stepUp.recordChallengeAttempt({
+          challengeId: cNonSecret.id,
+          expectedOpHash: opHashA,
+          verified: false,
+          countFactorFailure: false,
+        }),
+      ).toThrow();
+      expect(store.stepUp.getChallengeById(cNonSecret.id)?.attempts).toBe(1);
+      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(0);
+
+      // 5 wrong secret attempts on c2 bring the cumulative factor failures to 5, triggering durable lockout!
       const c2 = store.stepUp.createChallenge({
         factorId: factor.id,
         operation: 'token.issue',
         opHash: opHashA,
         maxAttempts: 5,
       });
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         expect(() =>
           store.stepUp.recordChallengeAttempt({
             challengeId: c2.id,
@@ -307,6 +326,33 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
       } catch (err) {
         expect(isGatewayError(err) && err.code === 'ERR_RATE_LIMITED').toBe(true);
       }
+
+      // R3-1: Quiet-window decay (> 1h past locked_until) resets failed_attempts = 0 before evaluating!
+      const lockedUntilMs = Date.parse(lockState?.lockedUntil ?? '');
+      const afterQuietWindow = new Date(lockedUntilMs + 3_600_000 + 1000);
+      const cDecay = store.stepUp.createChallenge({
+        factorId: factor.id,
+        operation: 'token.issue',
+        opHash: opHashA,
+        maxAttempts: 5,
+        now: afterQuietWindow,
+      });
+      expect(() =>
+        store.stepUp.recordChallengeAttempt({
+          challengeId: cDecay.id,
+          expectedOpHash: opHashA,
+          verified: false,
+          now: afterQuietWindow,
+        }),
+      ).toThrow();
+      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(1);
+      expect(store.stepUp.getFactorLockState(factor.id)?.lockedUntil).toBeNull();
+
+      // R3-1: resetAllFactorLocks() clears failed_attempts / locked_until across all factors!
+      const resetCount = store.stepUp.resetAllFactorLocks();
+      expect(resetCount).toBe(1);
+      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(0);
+      expect(store.stepUp.getFactorLockState(factor.id)?.lockedUntil).toBeNull();
 
       // On a clean factor, 5 failed attempts on a single challenge also invalidate the challenge itself.
       const factor2 = store.stepUp.enrollFactor({

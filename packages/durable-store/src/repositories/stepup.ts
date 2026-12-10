@@ -23,6 +23,7 @@ export const DEFAULT_POP_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const STEPUP_FACTOR_LOCKOUT_THRESHOLD = 5;
 export const STEPUP_FACTOR_LOCKOUT_BASE_BACKOFF_MS = 30_000;
 export const STEPUP_FACTOR_LOCKOUT_MAX_BACKOFF_MS = 1_800_000;
+export const STEPUP_FACTOR_LOCKOUT_DECAY_MS = 3_600_000; // 1 hour quiet window after lockout expires
 
 export function computeFactorLockoutBackoffMs(failedAttempts: number): number | null {
   if (failedAttempts < STEPUP_FACTOR_LOCKOUT_THRESHOLD) {
@@ -342,6 +343,84 @@ export class StepUpRepository {
       .run(factorId);
   }
 
+  private evaluateFactorLockInTx(
+    factor: StepUpFactorRecord,
+    nowMs: number,
+  ):
+    | { readonly locked: true; readonly error: GatewayError }
+    | { readonly locked: false; readonly factor: StepUpFactorRecord } {
+    if (factor.lockedUntil !== null) {
+      const lockedUntilMs = Date.parse(factor.lockedUntil);
+      if (Number.isFinite(lockedUntilMs)) {
+        if (lockedUntilMs > nowMs) {
+          return {
+            locked: true,
+            error: new GatewayError(
+              'ERR_RATE_LIMITED',
+              'Step-up factor is temporarily locked due to repeated failed attempts',
+              { factorId: factor.id, lockedUntil: factor.lockedUntil },
+            ),
+          };
+        }
+        if (nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
+          this.resetFactorLockInTx(factor.id);
+          return {
+            locked: false,
+            factor: {
+              ...factor,
+              failedAttempts: 0,
+              lockedUntil: null,
+            },
+          };
+        }
+      }
+    }
+    return { locked: false, factor };
+  }
+
+  /**
+   * Decays `failed_attempts` / `locked_until` when a factor's lockout window has been in the past
+   * by at least `STEPUP_FACTOR_LOCKOUT_DECAY_MS` (1 hour) (R3-1).
+   */
+  public decayFactorLockIfExpired(
+    factorId: string,
+    nowMs: number = Date.now(),
+  ): StepUpFactorRecord | null {
+    return this.database.transaction(() => {
+      const factor = this.getFactorById(factorId);
+      if (factor === null) {
+        return null;
+      }
+      if (factor.lockedUntil !== null) {
+        const lockedUntilMs = Date.parse(factor.lockedUntil);
+        if (
+          Number.isFinite(lockedUntilMs) &&
+          nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
+        ) {
+          this.resetFactorLockInTx(factor.id);
+          return {
+            ...factor,
+            failedAttempts: 0,
+            lockedUntil: null,
+          };
+        }
+      }
+      return factor;
+    });
+  }
+
+  /**
+   * Resets `failed_attempts = 0, locked_until = NULL` across all step-up factors (host recovery, R3-1).
+   */
+  public resetAllFactorLocks(): number {
+    const result = this.database.db
+      .prepare(
+        'UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL WHERE failed_attempts > 0 OR locked_until IS NOT NULL',
+      )
+      .run();
+    return Number(result.changes);
+  }
+
   public listActiveFactors(): StepUpFactorRecord[] {
     const rows = this.database.db
       .prepare(
@@ -514,6 +593,7 @@ export class StepUpRepository {
     readonly challengeId: string;
     readonly expectedOpHash: string;
     readonly verified: boolean;
+    readonly countFactorFailure?: boolean;
     readonly now?: Date;
     readonly onVerified?: () => void;
   }): StepUpChallengeRecord {
@@ -546,19 +626,11 @@ export class StepUpRepository {
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor not found'),
           };
         }
-        if (factor.lockedUntil !== null) {
-          const lockedUntilMs = Date.parse(factor.lockedUntil);
-          if (Number.isFinite(lockedUntilMs) && lockedUntilMs > nowMs) {
-            return {
-              ok: false,
-              error: new GatewayError(
-                'ERR_RATE_LIMITED',
-                'Step-up factor is temporarily locked due to repeated failed attempts',
-                { factorId: factor.id, lockedUntil: factor.lockedUntil },
-              ),
-            };
-          }
+        const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
+        if (lockCheck.locked) {
+          return { ok: false, error: lockCheck.error };
         }
+        const effectiveFactor = lockCheck.factor;
         if (challenge.consumedAt !== null || challenge.invalidatedAt !== null) {
           return {
             ok: false,
@@ -574,7 +646,9 @@ export class StepUpRepository {
             .run(nowIso, challenge.id);
           return {
             ok: false,
-            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired'),
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired', {
+              reason: 'challenge_expired',
+            }),
           };
         }
         if (challenge.attempts >= challenge.maxAttempts) {
@@ -590,14 +664,14 @@ export class StepUpRepository {
           };
         }
 
-        // Cross-operation replay immediately invalidates the challenge and increments factor failure counter.
+        // Cross-operation replay immediately invalidates the challenge without incrementing
+        // factor failure counters (prevents zero-cost opHash-mismatch lockout DoS, R3-1).
         if (!timingSafeHexEqual(challenge.opHash, expectedOpHash)) {
           this.database.db
             .prepare(
               'UPDATE stepup_challenges SET attempts = attempts + 1, invalidated_at = ? WHERE id = ?',
             )
             .run(nowIso, challenge.id);
-          this.incrementFactorFailureInTx(factor, nowMs);
           return {
             ok: false,
             error: new GatewayError(
@@ -615,7 +689,9 @@ export class StepUpRepository {
               'UPDATE stepup_challenges SET attempts = ?, invalidated_at = ? WHERE id = ?',
             )
             .run(nextAttempts, invalidatedAt, challenge.id);
-          this.incrementFactorFailureInTx(factor, nowMs);
+          if (input.countFactorFailure !== false) {
+            this.incrementFactorFailureInTx(effectiveFactor, nowMs);
+          }
           return {
             ok: false,
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up confirmation code'),
@@ -627,7 +703,7 @@ export class StepUpRepository {
             'UPDATE stepup_challenges SET attempts = attempts + 1, consumed_at = ? WHERE id = ?',
           )
           .run(nowIso, challenge.id);
-        this.resetFactorLockInTx(factor.id);
+        this.resetFactorLockInTx(effectiveFactor.id);
 
         input.onVerified?.();
 
@@ -656,6 +732,7 @@ export class StepUpRepository {
     readonly expectedOpHash: string;
     readonly verified: boolean;
     readonly acr: StepUpAcr;
+    readonly countFactorFailure?: boolean;
     readonly verifiedTtlMs?: number;
     readonly now?: Date;
   }): StepUpChallengeRecord {
@@ -690,19 +767,11 @@ export class StepUpRepository {
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor not found'),
           };
         }
-        if (factor.lockedUntil !== null) {
-          const lockedUntilMs = Date.parse(factor.lockedUntil);
-          if (Number.isFinite(lockedUntilMs) && lockedUntilMs > nowMs) {
-            return {
-              ok: false,
-              error: new GatewayError(
-                'ERR_RATE_LIMITED',
-                'Step-up factor is temporarily locked due to repeated failed attempts',
-                { factorId: factor.id, lockedUntil: factor.lockedUntil },
-              ),
-            };
-          }
+        const lockCheck = this.evaluateFactorLockInTx(factor, nowMs);
+        if (lockCheck.locked) {
+          return { ok: false, error: lockCheck.error };
         }
+        const effectiveFactor = lockCheck.factor;
         if (
           challenge.consumedAt !== null ||
           challenge.invalidatedAt !== null ||
@@ -722,7 +791,9 @@ export class StepUpRepository {
             .run(nowIso, challenge.id);
           return {
             ok: false,
-            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired'),
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired', {
+              reason: 'challenge_expired',
+            }),
           };
         }
         if (challenge.attempts >= challenge.maxAttempts) {
@@ -743,7 +814,6 @@ export class StepUpRepository {
               'UPDATE stepup_challenges SET attempts = attempts + 1, invalidated_at = ? WHERE id = ?',
             )
             .run(nowIso, challenge.id);
-          this.incrementFactorFailureInTx(factor, nowMs);
           return {
             ok: false,
             error: new GatewayError(
@@ -760,7 +830,9 @@ export class StepUpRepository {
               'UPDATE stepup_challenges SET attempts = ?, invalidated_at = ? WHERE id = ?',
             )
             .run(nextAttempts, invalidatedAt, challenge.id);
-          this.incrementFactorFailureInTx(factor, nowMs);
+          if (input.countFactorFailure !== false) {
+            this.incrementFactorFailureInTx(effectiveFactor, nowMs);
+          }
           return {
             ok: false,
             error: new GatewayError('ERR_STEP_UP_INVALID', 'Invalid step-up assertion'),
@@ -777,7 +849,7 @@ export class StepUpRepository {
              WHERE id = ? AND verified_at IS NULL AND consumed_at IS NULL AND invalidated_at IS NULL`,
           )
           .run(nowIso, validatedAcr, verifiedExpiresAt, challenge.id);
-        this.resetFactorLockInTx(factor.id);
+        this.resetFactorLockInTx(effectiveFactor.id);
 
         const updated = this.getChallengeById(challenge.id);
         if (updated === null) {
@@ -847,7 +919,9 @@ export class StepUpRepository {
             .run(nowIso, challenge.id);
           return {
             ok: false,
-            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired'),
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired', {
+              reason: 'challenge_expired',
+            }),
           };
         }
         const verifiedExpiresMs = Date.parse(challenge.verifiedExpiresAt);
@@ -860,6 +934,7 @@ export class StepUpRepository {
             error: new GatewayError(
               'ERR_STEP_UP_INVALID',
               'Verified step-up challenge has expired',
+              { reason: 'challenge_expired' },
             ),
           };
         }

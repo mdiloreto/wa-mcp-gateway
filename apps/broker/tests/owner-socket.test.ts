@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { generateTotpCode, hashEnrollPassphraseCommitment } from '@wa-mcp-gateway/policy-guard';
+import {
+  createEnrollPassphraseCommitment,
+  generateTotpCode,
+  generateTotpSecret,
+} from '@wa-mcp-gateway/policy-guard';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   TEST_PASSPHRASE,
@@ -94,15 +98,17 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     const h = await setup();
     await h.initPassphrase();
 
-    // Enroll a TOTP factor using the passphrase factor
+    // Enroll a TOTP factor using the passphrase factor (client-generated secretBase32, R3-4)
+    const clientTotpSecret = generateTotpSecret().secretBase32;
     const enrollTotpParams = {
       factorType: 'totp',
       label: 'owner-totp',
       deactivateExisting: true,
+      secretBase32: clientTotpSecret,
     };
     const enrollStepUp = await createStepUpCred(h.socketPath, 'stepup:enroll', enrollTotpParams);
     const enrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
-      factor: { factorType: 'totp', label: 'owner-totp' },
+      factor: { factorType: 'totp', label: 'owner-totp', secretBase32: clientTotpSecret },
       deactivateExisting: true,
       stepUp: enrollStepUp,
     });
@@ -146,11 +152,13 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((missingStepUp.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
 
     // Now use valid TOTP code on properly bound `stepup:enroll` to rotate back to passphrase
+    const rotateCommitment = createEnrollPassphraseCommitment('new-rotated-passphrase-99');
     const rotateParams = {
       factorType: 'passphrase',
       label: 'rotated-passphrase',
       deactivateExisting: true,
-      passphraseSha256: hashEnrollPassphraseCommitment('new-rotated-passphrase-99'),
+      passphraseSaltHex: rotateCommitment.saltHex,
+      passphraseCommitmentHex: rotateCommitment.commitmentHex,
     };
     const totpCred = await createStepUpCred(h.socketPath, 'stepup:enroll', rotateParams, {
       code: validTotpCode,
@@ -162,6 +170,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
         passphrase: 'new-rotated-passphrase-99',
       },
       deactivateExisting: true,
+      passphraseSaltHex: rotateCommitment.saltHex,
       stepUp: totpCred,
     });
     expect(rotateRes.status).toBe(200);

@@ -102,13 +102,71 @@ export function computeStepUpOpHash(op: string, params: unknown): string {
   return createHash('sha256').update(`${op}\n${canonicalParams}`, 'utf8').digest('hex');
 }
 
+const ENROLL_PASSPHRASE_SALT_HEX_REGEX = /^[0-9a-f]{32,128}$/;
+
+export interface EnrollPassphraseCommitment {
+  readonly saltHex: string;
+  readonly commitmentHex: string;
+}
+
 /**
- * Computes a domain-separated SHA-256 commitment for a passphrase being enrolled via
- * `stepup:enroll` so the challenge's `opHash` cryptographically binds the target passphrase
- * without storing plaintext passphrase material in challenge records (R2-3).
+ * Computes a scrypt-salted commitment (`N=16384, r=8, p=1`, >=16-byte salt -> 32-byte key)
+ * for a passphrase being enrolled via `stepup:enroll` so offline cracking has the exact same
+ * scrypt work factor as the stored passphrase factor without persisting plaintext passphrase
+ * material in challenge records (R3-3).
  */
-export function hashEnrollPassphraseCommitment(passphrase: string): string {
-  return createHash('sha256').update(`wa-passphrase-enroll:${passphrase}`, 'utf8').digest('hex');
+export function createEnrollPassphraseCommitment(
+  passphrase: string,
+  saltHex?: string,
+): EnrollPassphraseCommitment {
+  if (saltHex !== undefined) {
+    const normalizedSalt = saltHex.trim().toLowerCase();
+    if (
+      normalizedSalt.length % 2 !== 0 ||
+      !ENROLL_PASSPHRASE_SALT_HEX_REGEX.test(normalizedSalt)
+    ) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'passphraseSaltHex must be an even-length hex string of 16 to 64 bytes',
+        { field: 'passphraseSaltHex' },
+      );
+    }
+    const derived = derivePassphraseKey(passphrase, {
+      saltHex: normalizedSalt,
+      minLength: 1,
+    });
+    return {
+      saltHex: derived.saltHex,
+      commitmentHex: derived.derivedKeyHex,
+    };
+  }
+  const derived = derivePassphraseKey(passphrase, { minLength: 1 });
+  return {
+    saltHex: derived.saltHex,
+    commitmentHex: derived.derivedKeyHex,
+  };
+}
+
+/**
+ * Verifies a plaintext passphrase against a scrypt-salted enrollment commitment in constant time (R3-3).
+ */
+export function verifyEnrollPassphraseCommitment(
+  passphrase: string,
+  saltHex: string,
+  commitmentHex: string,
+): boolean {
+  const normalizedSalt = saltHex.trim().toLowerCase();
+  const normalizedCommitment = commitmentHex.trim().toLowerCase();
+  if (
+    passphrase.length === 0 ||
+    normalizedSalt.length % 2 !== 0 ||
+    !ENROLL_PASSPHRASE_SALT_HEX_REGEX.test(normalizedSalt) ||
+    !SHA256_HEX_REGEX.test(normalizedCommitment)
+  ) {
+    return false;
+  }
+  const computed = createEnrollPassphraseCommitment(passphrase, normalizedSalt);
+  return timingSafeSha256HexEqual(computed.commitmentHex, normalizedCommitment);
 }
 
 export interface PasskeyEnrollCanonicalParamsInput {
