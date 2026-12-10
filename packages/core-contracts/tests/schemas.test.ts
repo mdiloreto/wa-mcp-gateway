@@ -1,25 +1,54 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
+  ACCOUNT_READ_MODES,
   ACCOUNT_ROLES,
+  ALIAS_SOURCES,
+  AUTO_ALIAS_PREFIX,
+  AccountReadModeSchema,
   AccountRoleSchema,
   AccountSchema,
   AgentAccountSummarySchema,
   AgentAliasSchema,
+  AgentElevationSummarySchema,
   AgentMessageSchema,
   AliasSchema,
+  AliasSourceSchema,
+  AutoAliasStateSchema,
+  BATCH_STEP_UP_ALLOWED_OPS,
+  BLACKLIST_SCOPES,
+  BatchStepUpOperationSchema,
+  BlacklistScopeSchema,
+  ChatBlacklistEntrySchema,
+  DEFAULT_ACCOUNT_READ_MODE,
   DEFAULT_ACCOUNT_ROLE,
+  DEFAULT_ALIAS_SOURCE,
   DEFAULT_DOCTOR_PROFILE,
   DOCTOR_PROFILES,
   DoctorProfileSchema,
   E164Schema,
+  ELEVATION_ACTIONS,
+  ELEVATION_TARGET_MODES,
+  ElevationActionSchema,
+  ElevationGrantSchema,
+  ElevationRateLimitSchema,
+  ElevationTargetModeSchema,
   GATEWAY_CAPABILITIES,
   GATEWAY_V1_1_CAPABILITIES,
   GATEWAY_V1_2_CAPABILITIES,
+  GATEWAY_V1_3_CAPABILITIES,
   GatewayCapabilitySchema,
   GatewayError,
   MANDATE_EXPIRING_SOON_DAYS,
   MANDATE_LOW_BUDGET_RATIO,
+  MAX_AUTO_ALIASES_PER_ACCOUNT,
+  MAX_AUTO_ALIASES_PER_HOUR,
+  MAX_BATCH_STEP_UP_OPS,
+  MAX_ELEVATION_BUDGET,
+  MAX_ELEVATION_PENDING_APPROVAL_TTL_MS,
+  MAX_ELEVATION_RATE_COUNT,
+  MAX_ELEVATION_RATE_PERIOD_SECONDS,
+  MAX_ELEVATION_TTL_SECONDS,
   MAX_MANDATE_RATE_COUNT,
   MAX_MANDATE_RATE_PERIOD_SECONDS,
   MAX_MANDATE_TTL_DAYS,
@@ -27,10 +56,14 @@ import {
   MCP_TOOL_INPUT_SCHEMAS,
   MCP_TOOL_NAMES,
   MCP_TOOL_OUTPUT_SCHEMAS,
+  MIN_ELEVATION_TTL_SECONDS,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
   MandateRateLimitSchema,
   MandateSchema,
+  OutboxItemSchema,
+  OutboxStatusViewSchema,
   OwnerAccountUpdateBodySchema,
+  OwnerBatchStepUpBodySchema,
   OwnerChatsListResponseSchema,
   OwnerCreatedGroupSchema,
   OwnerGroupCreateBodySchema,
@@ -39,8 +72,16 @@ import {
   OwnerMandateCreateBodySchema,
   OwnerMandateMutationResponseSchema,
   OwnerMandateRenewBodySchema,
+  OwnerStepUpCredentialSchema,
+  PERMISSION_TIERS,
+  PERMISSION_TIER_RANK,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
+  PermissionTierSchema,
   QUOTED_MESSAGE_ID_REGEX,
+  STEP_UP_ACRS,
+  STEP_UP_FACTOR_TYPES,
+  StepUpAcrSchema,
+  StepUpFactorTypeSchema,
   TOKEN_SCOPES,
   TOKEN_SCOPE_TOOL_MAP,
   TOOL_REQUIRED_SCOPE_MAP,
@@ -51,7 +92,11 @@ import {
   TransportKnownChatsEventPayloadSchema,
   UntrustedMenuOptionSchema,
   UntrustedMenuOptionsSchema,
+  WEBAUTHN_COSE_ALGORITHMS,
   WaAccountsListOutputSchema,
+  WaAliasesListInputSchema,
+  WaAliasesListOutputSchema,
+  WaMandatesListOutputSchema,
   WaMenuReplyOutputSchema,
   WaMessagesListInputSchema,
   WaMessagesListOutputSchema,
@@ -60,6 +105,8 @@ import {
   WaSendMediaOutputSchema,
   WaSendTextInputSchema,
   WaSendTextOutputSchema,
+  WebAuthnAssertionSchema,
+  WebAuthnPasskeyEnrollPayloadSchema,
   canonicalJson,
   canonicalSha256Hex,
   computeMandateExpiringSoon,
@@ -68,9 +115,11 @@ import {
   hasScopeForTool,
   isSelfChatJid,
   isTaintingScopeSet,
+  normalizeAccountReadMode,
   normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
+  resolvePermissionTierRank,
   resolveRequestedAliasFilter,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
@@ -785,11 +834,20 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       'structured_menu_options',
       'account_role_metadata',
     ]);
+    expect(GATEWAY_V1_3_CAPABILITIES).toEqual([
+      'permission_tiers',
+      'chat_blacklists',
+      'read_all_except_blacklist',
+      'passkey_stepup_acr',
+      'batch_stepup',
+      'jit_elevation_grants',
+    ]);
     expect(GATEWAY_CAPABILITIES).toEqual([
       ...GATEWAY_V1_1_CAPABILITIES,
       ...GATEWAY_V1_2_CAPABILITIES,
+      ...GATEWAY_V1_3_CAPABILITIES,
     ]);
-    expect(GATEWAY_CAPABILITIES).toHaveLength(11);
+    expect(GATEWAY_CAPABILITIES).toHaveLength(17);
     for (const cap of GATEWAY_CAPABILITIES) {
       expect(GatewayCapabilitySchema.parse(cap)).toBe(cap);
     }
@@ -950,6 +1008,303 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       TransportKnownChatsEventPayloadSchema,
     ];
     for (const schema of v12StrictSchemas) {
+      const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
+      expect(jsonSchema.type).toBe('object');
+      expect(jsonSchema.additionalProperties).toBe(false);
+    }
+  });
+
+  it('validates V1.3 permission tiers, read modes, auto-alias constants, blacklists, passkey WebAuthn, elevations, and batch step-up schemas', () => {
+    // Read modes & auto-alias constants
+    expect(ACCOUNT_READ_MODES).toEqual(['whitelist', 'all_except_blacklist']);
+    expect(DEFAULT_ACCOUNT_READ_MODE).toBe('whitelist');
+    expect(normalizeAccountReadMode()).toBe('whitelist');
+    expect(normalizeAccountReadMode(null)).toBe('whitelist');
+    expect(normalizeAccountReadMode('all_except_blacklist')).toBe('all_except_blacklist');
+    expect(AccountReadModeSchema.safeParse('none').success).toBe(false);
+
+    expect(ALIAS_SOURCES).toEqual(['owner', 'auto']);
+    expect(DEFAULT_ALIAS_SOURCE).toBe('owner');
+    expect(AliasSourceSchema.parse('auto')).toBe('auto');
+    expect(AUTO_ALIAS_PREFIX).toBe('auto_');
+    expect(MAX_AUTO_ALIASES_PER_ACCOUNT).toBe(500);
+    expect(MAX_AUTO_ALIASES_PER_HOUR).toBe(50);
+
+    // Permission tiers & R7 legacy rank (null/undefined -> 3)
+    expect(PERMISSION_TIERS).toEqual(['L0', 'L1', 'L2', 'L3', 'L4']);
+    expect(PERMISSION_TIER_RANK).toEqual({ L0: 0, L1: 1, L2: 2, L3: 3, L4: 4 });
+    expect(resolvePermissionTierRank('L0')).toBe(0);
+    expect(resolvePermissionTierRank('L1')).toBe(1);
+    expect(resolvePermissionTierRank('L2')).toBe(2);
+    expect(resolvePermissionTierRank('L3')).toBe(3);
+    expect(resolvePermissionTierRank('L4')).toBe(4);
+    expect(resolvePermissionTierRank(null)).toBe(3);
+    expect(resolvePermissionTierRank(undefined)).toBe(3);
+    expect(PermissionTierSchema.safeParse('L5').success).toBe(false);
+
+    // Blacklists
+    expect(BLACKLIST_SCOPES).toEqual(['read', 'write', 'both']);
+    expect(BlacklistScopeSchema.parse('both')).toBe('both');
+    const blEntry = {
+      id: 'blk_1',
+      accountId: 'acct_1',
+      tokenId: null,
+      aliasId: 'als_1',
+      jids: ['15551234567@s.whatsapp.net', '987654321@lid'],
+      scope: 'both' as const,
+      reason: 'Private chat',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      revokedAt: null,
+    };
+    expect(ChatBlacklistEntrySchema.parse(blEntry)).toEqual(blEntry);
+    expect(ChatBlacklistEntrySchema.safeParse({ ...blEntry, extra: 1 }).success).toBe(false);
+
+    // Step-up ACRs, factor types, WebAuthn
+    expect(STEP_UP_ACRS).toEqual(['mfa', 'phishing_resistant']);
+    expect(StepUpAcrSchema.parse('phishing_resistant')).toBe('phishing_resistant');
+    expect(STEP_UP_FACTOR_TYPES).toEqual(['totp', 'passphrase', 'passkey']);
+    expect(StepUpFactorTypeSchema.parse('passkey')).toBe('passkey');
+    expect(WEBAUTHN_COSE_ALGORITHMS).toEqual([-7, -8, -257]);
+
+    const assertion = {
+      rawId: 'Y3JlZF8x',
+      clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0',
+      authenticatorData: 'YXV0aGRhdGE',
+      signature: 'c2ln',
+    };
+    expect(WebAuthnAssertionSchema.parse(assertion)).toEqual(assertion);
+    expect(
+      OwnerStepUpCredentialSchema.parse({
+        challengeId: 'chg_1',
+        webAuthnAssertion: assertion,
+      }),
+    ).toEqual({
+      challengeId: 'chg_1',
+      webAuthnAssertion: assertion,
+    });
+    expect(
+      OwnerStepUpCredentialSchema.parse({
+        challengeId: 'chg_2',
+        code: '123456',
+      }),
+    ).toEqual({
+      challengeId: 'chg_2',
+      code: '123456',
+    });
+
+    const enrollPayload = {
+      credentialId: 'Y3JlZF8x',
+      rpId: 'gateway.tailnet.ts.net',
+      coseAlgorithm: -7 as const,
+      publicKeySpkiBase64: 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE',
+      transports: ['internal', 'hybrid'],
+      popAssertion: {
+        popChallengeId: 'pop_1',
+        ...assertion,
+      },
+    };
+    expect(WebAuthnPasskeyEnrollPayloadSchema.parse(enrollPayload)).toEqual(enrollPayload);
+    expect(
+      WebAuthnPasskeyEnrollPayloadSchema.safeParse({ ...enrollPayload, coseAlgorithm: -35 })
+        .success,
+    ).toBe(false);
+
+    // Elevation grants (NO media:download!)
+    expect(ELEVATION_ACTIONS).toEqual(['send:text', 'send:menu', 'send:media']);
+    expect(ElevationActionSchema.safeParse('media:download').success).toBe(false);
+    expect(ELEVATION_TARGET_MODES).toEqual(['whitelist', 'all_except_blacklist']);
+    expect(ElevationTargetModeSchema.parse('whitelist')).toBe('whitelist');
+    expect(MIN_ELEVATION_TTL_SECONDS).toBe(300);
+    expect(MAX_ELEVATION_TTL_SECONDS).toBe(3600);
+    expect(MAX_ELEVATION_BUDGET).toBe(100);
+    expect(MAX_ELEVATION_RATE_COUNT).toBe(1000);
+    expect(MAX_ELEVATION_RATE_PERIOD_SECONDS).toBe(3600);
+    expect(MAX_ELEVATION_PENDING_APPROVAL_TTL_MS).toBe(86_400_000);
+
+    const grant = {
+      id: 'elv_1',
+      accountId: 'acct_1',
+      tokenId: 'tok_1',
+      actions: ['send:text' as const],
+      targetMode: 'whitelist' as const,
+      aliasIds: ['als_1'],
+      budgetTotal: 5,
+      budgetRemaining: 5,
+      rateLimit: { count: 5, periodSeconds: 3600 },
+      approvalMode: 'required' as const,
+      approverAcr: 'phishing_resistant' as const,
+      reason: 'Urgent follow-up',
+      expiresAt: '2026-12-10T01:00:00.000Z',
+      revokedAt: null,
+      createdAt: '2026-12-10T00:00:00.000Z',
+    };
+    expect(ElevationGrantSchema.parse(grant)).toEqual(grant);
+    expect(ElevationGrantSchema.safeParse({ ...grant, budgetTotal: 101 }).success).toBe(false);
+
+    const agentElevation = {
+      id: 'elv_1',
+      accountId: 'acct_1',
+      actions: ['send:text' as const],
+      targetMode: 'whitelist' as const,
+      aliasIds: ['als_1'],
+      budgetTotal: 5,
+      budgetRemaining: 4,
+      rateLimit: { count: 5, periodSeconds: 3600 },
+      rateUsedInWindow: 1,
+      approvalMode: 'required' as const,
+      expiresAt: '2026-12-10T01:00:00.000Z',
+      createdAt: '2026-12-10T00:00:00.000Z',
+    };
+    expect(AgentElevationSummarySchema.parse(agentElevation)).toEqual(agentElevation);
+    expect(
+      WaMandatesListOutputSchema.parse({
+        accountId: 'acct_1',
+        mandates: [],
+        elevations: [agentElevation],
+      }).elevations,
+    ).toEqual([agentElevation]);
+
+    // Additive optional fields on existing schemas
+    expect(
+      AccountSchema.parse({
+        id: 'acct_1',
+        slotId: 'slot-1',
+        displayName: 'Personal',
+        role: 'personal',
+        readMode: 'all_except_blacklist',
+        allowUnresolvedLidAutoAlias: false,
+        autoAliasState: {
+          enabled: true,
+          disabledReason: null,
+          autoAliasCount: 3,
+          autoAliasCap: 500,
+        },
+        status: 'connected',
+        policyProfiles: ['mandate-scoped'],
+        pnJid: '15551234567@s.whatsapp.net',
+        lidJid: '987654321@lid',
+        linkedAt: '2026-12-10T00:00:00.000Z',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      }).readMode,
+    ).toBe('all_except_blacklist');
+
+    expect(
+      AgentAliasSchema.parse({
+        id: 'als_auto',
+        accountId: 'acct_1',
+        alias: 'auto_0123456789ab',
+        type: 'dm',
+        displayName: 'auto_0123456789ab',
+        allowlisted: false,
+        source: 'auto',
+      }).source,
+    ).toBe('auto');
+
+    expect(
+      TokenIntrospectResponseSchema.parse({
+        active: true,
+        tokenId: 'tok_1',
+        accountIds: ['acct_1'],
+        scopes: ['read'],
+        tainted: true,
+        expiresAt: null,
+        permissionTier: 'L1',
+      }).permissionTier,
+    ).toBe('L1');
+
+    expect(
+      OutboxItemSchema.parse({
+        id: 'obx_1',
+        accountId: 'acct_1',
+        aliasId: 'als_1',
+        tokenId: 'tok_1',
+        mandateId: null,
+        elevationGrantId: 'elv_1',
+        ownerApprovedAt: '2026-12-10T00:05:00.000Z',
+        action: 'send:text',
+        status: 'queued',
+        messageId: null,
+        idempotencyKey: 'idem-1',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:05:00.000Z',
+      }).elevationGrantId,
+    ).toBe('elv_1');
+
+    expect(
+      OutboxStatusViewSchema.parse({
+        outboxId: 'obx_1',
+        accountId: 'acct_1',
+        aliasId: 'als_1',
+        elevationGrantId: 'elv_1',
+        ownerApprovedAt: null,
+        action: 'send:text',
+        status: 'pending_approval',
+        messageId: null,
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      }).elevationGrantId,
+    ).toBe('elv_1');
+
+    expect(
+      OwnerAccountUpdateBodySchema.parse({
+        readMode: 'all_except_blacklist',
+        allowUnresolvedLidAutoAlias: true,
+        purgeAutoAliases: false,
+      }),
+    ).toEqual({
+      readMode: 'all_except_blacklist',
+      allowUnresolvedLidAutoAlias: true,
+      purgeAutoAliases: false,
+    });
+
+    expect(
+      WaAliasesListInputSchema.parse({ accountId: 'acct_1', limit: 50, cursor: 'cur_1' }),
+    ).toEqual({ accountId: 'acct_1', limit: 50, cursor: 'cur_1' });
+    expect(
+      WaAliasesListOutputSchema.parse({ accountId: 'acct_1', aliases: [], nextCursor: null }),
+    ).toEqual({ accountId: 'acct_1', aliases: [], nextCursor: null });
+
+    // Batch step-up schemas
+    expect(MAX_BATCH_STEP_UP_OPS).toBe(8);
+    expect(BATCH_STEP_UP_ALLOWED_OPS).not.toContain('blacklist:remove');
+    expect(BATCH_STEP_UP_ALLOWED_OPS).not.toContain('stepup:enroll');
+    expect(BATCH_STEP_UP_ALLOWED_OPS).not.toContain('account:unlink');
+    const batchBody = {
+      batchId: 'bat_1',
+      operations: [
+        { op: 'alias:add' as const, params: { accountId: 'acct_1', alias: 'bob' } },
+        { op: 'policy:set' as const, params: { accountId: 'acct_1', profiles: ['mandate-scoped'] } },
+      ],
+      revealTokens: false,
+      stepUp: { challengeId: 'chg_1', webAuthnAssertion: assertion },
+    };
+    expect(OwnerBatchStepUpBodySchema.parse(batchBody)).toEqual(batchBody);
+    expect(
+      OwnerBatchStepUpBodySchema.safeParse({
+        operations: Array.from({ length: 9 }, () => ({ op: 'alias:add', params: {} })),
+      }).success,
+    ).toBe(false);
+    expect(
+      BatchStepUpOperationSchema.safeParse({ op: 'blacklist:remove', params: {} }).success,
+    ).toBe(false);
+
+    // Every new V1.3 strict object schema exports pure JSON Schema with additionalProperties: false
+    const v13StrictSchemas = [
+      AutoAliasStateSchema,
+      ChatBlacklistEntrySchema,
+      WebAuthnAssertionSchema,
+      WebAuthnPasskeyEnrollPayloadSchema,
+      ElevationRateLimitSchema,
+      ElevationGrantSchema,
+      AgentElevationSummarySchema,
+      BatchStepUpOperationSchema,
+      OwnerBatchStepUpBodySchema,
+      OwnerStepUpCredentialSchema,
+      OutboxItemSchema,
+      OutboxStatusViewSchema,
+    ];
+    for (const schema of v13StrictSchemas) {
       const jsonSchema = z.toJSONSchema(schema) as Record<string, unknown>;
       expect(jsonSchema.type).toBe('object');
       expect(jsonSchema.additionalProperties).toBe(false);

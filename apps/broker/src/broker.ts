@@ -31,6 +31,13 @@ export interface BrokerDaemonOptions {
   readonly agentHttpHost?: string;
   readonly agentHttpPort?: number;
   readonly ownerHttpBridge?: OwnerHttpBridgeConfig;
+  readonly allowAcrFallback?: boolean;
+  readonly requireDeviceBoundPasskey?: boolean;
+  readonly resetLocksOnStartup?: boolean;
+  readonly passkeyAllowedOrigins?: readonly string[];
+  readonly passkeyAllowedRpIds?: readonly string[];
+  readonly factorChallengeRateLimitMax?: number;
+  readonly factorChallengeRateLimitWindowMs?: number;
   readonly egress?: BrokerEgressHealth;
   readonly slots: readonly SlotListenerConfig[];
   readonly mountGuard?: DurableStoreOptions['mountGuard'];
@@ -129,6 +136,27 @@ export class BrokerDaemon {
       slotRpc: this.slotRpc,
       logger: this.logger,
       bootstrapSecretFilePath: this.bootstrapSecretFilePath,
+      ...(options.allowAcrFallback !== undefined
+        ? { allowAcrFallback: options.allowAcrFallback }
+        : {}),
+      ...(options.requireDeviceBoundPasskey !== undefined
+        ? { requireDeviceBoundPasskey: options.requireDeviceBoundPasskey }
+        : {}),
+      ...(options.resetLocksOnStartup !== undefined
+        ? { resetLocksOnStartup: options.resetLocksOnStartup }
+        : {}),
+      ...(options.passkeyAllowedOrigins !== undefined
+        ? { passkeyAllowedOrigins: options.passkeyAllowedOrigins }
+        : {}),
+      ...(options.passkeyAllowedRpIds !== undefined
+        ? { passkeyAllowedRpIds: options.passkeyAllowedRpIds }
+        : {}),
+      ...(options.factorChallengeRateLimitMax !== undefined
+        ? { factorChallengeRateLimitMax: options.factorChallengeRateLimitMax }
+        : {}),
+      ...(options.factorChallengeRateLimitWindowMs !== undefined
+        ? { factorChallengeRateLimitWindowMs: options.factorChallengeRateLimitWindowMs }
+        : {}),
     });
 
     this.core = new BrokerCore({

@@ -734,12 +734,12 @@ describe('V1.2 Public Desktop Readiness — Cross-Workspace E2E & Static Desktop
     expect(toolNames).not.toContain('wa_group_create');
     expect(toolNames).not.toContain('wa_chats_list');
 
-    // Verify wa_accounts_list advertises all 11 V1.1 + V1.2 gatewayCapabilities + account.role
+    // Verify wa_accounts_list advertises all GATEWAY_CAPABILITIES (V1.1 + V1.2 + V1.3) + account.role
     const accountsOut = parseToolOk(
       await client.callTool({ name: 'wa_accounts_list', arguments: {} }),
       MCP_TOOL_OUTPUT_SCHEMAS.wa_accounts_list,
     );
-    expect(accountsOut.gatewayCapabilities).toHaveLength(11);
+    expect(accountsOut.gatewayCapabilities).toHaveLength(GATEWAY_CAPABILITIES.length);
     expect(accountsOut.gatewayCapabilities).toEqual([...GATEWAY_CAPABILITIES]);
     for (const v12Flag of GATEWAY_V1_2_CAPABILITIES) {
       expect(accountsOut.gatewayCapabilities).toContain(v12Flag);

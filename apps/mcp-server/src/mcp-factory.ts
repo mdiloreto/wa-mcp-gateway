@@ -20,6 +20,7 @@ import {
   UntrustedMenuOptionsSchema,
   type AgentMessage,
   type McpToolName,
+  type PermissionTier,
   type TokenIntrospectResponse,
   type TokenScope,
   type UntrustedInboundFields,
@@ -122,9 +123,24 @@ function isMcpToolName(name: string): name is McpToolName {
   return MCP_TOOL_NAME_SET.has(name);
 }
 
-function getAuthorizedTools(scopes: readonly TokenScope[]): ReadonlySet<McpToolName> {
+const L1_ALLOWED_SCOPES: ReadonlySet<TokenScope> = new Set<TokenScope>([
+  'read',
+  'mandates:read',
+  'media:download',
+]);
+
+function getAuthorizedTools(
+  scopes: readonly TokenScope[],
+  permissionTier?: PermissionTier | null,
+): ReadonlySet<McpToolName> {
+  if (permissionTier === 'L0') {
+    return new Set<McpToolName>();
+  }
   const authorized = new Set<McpToolName>();
   for (const scope of scopes) {
+    if (permissionTier === 'L1' && !L1_ALLOWED_SCOPES.has(scope)) {
+      continue;
+    }
     const tools = TOKEN_SCOPE_TOOL_MAP[scope] as readonly McpToolName[] | undefined;
     if (tools !== undefined) {
       for (const toolName of tools) {
@@ -441,7 +457,10 @@ export function createPerRequestMcpServer(context: RequestToolContext): McpServe
     },
   );
 
-  const authorizedTools = getAuthorizedTools(context.tokenInfo.scopes);
+  const authorizedTools = getAuthorizedTools(
+    context.tokenInfo.scopes,
+    context.tokenInfo.permissionTier,
+  );
 
   // Register ONLY the canonical tools authorized by the introspected token's scopes so `tools/list`
   // exports least-privilege JSON Schemas with `additionalProperties: false`.

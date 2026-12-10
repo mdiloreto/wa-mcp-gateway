@@ -1,35 +1,71 @@
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   ALLOWED_MEDIA_MIME_TYPES,
+  AccountStatusSchema,
+  BlacklistScopeSchema,
   DEFAULT_DOCTOR_PROFILE,
   DoctorProfileSchema,
+  ElevationActionSchema,
+  ElevationRateLimitSchema,
+  ElevationTargetModeSchema,
   GatewayError,
+  MAX_ELEVATION_BUDGET,
+  MAX_ELEVATION_TTL_SECONDS,
   MAX_GROUP_PARTICIPANTS_COUNT,
   MAX_GROUP_SUBJECT_LENGTH,
   MAX_MANDATE_RATE_COUNT,
   MAX_MANDATE_RATE_PERIOD_SECONDS,
   MAX_OWNER_MEDIA_BYTES,
+  MIN_ELEVATION_TTL_SECONDS,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
+  MandateApprovalModeSchema,
   MandateRateLimitSchema,
+  OwnerBatchStepUpBodySchema,
   PN_JID_DOMAIN,
+  PermissionTierSchema,
+  TokenScopeSchema,
   isGatewayError,
+  normalizeAccountReadMode,
   normalizeAccountRole,
   normalizeE164Digits,
   normalizeJid,
+  resolvePermissionTierRank,
   sanitizeUntrustedText,
+  type AccountReadMode,
   type AccountRole,
+  type AccountStatus,
+  type BatchStepUpOperation,
+  type BlacklistScope,
+  type ElevationAction,
+  type ElevationRateLimit,
+  type ElevationTargetMode,
   type Mandate,
+  type MandateApprovalMode,
   type MandateRateLimit,
   type OwnerChatsListResponse,
   type OwnerMandateMutationResponse,
+  type OwnerStepUpCredential,
+  type PermissionTier,
+  type TokenScope,
 } from '@wa-mcp-gateway/core-contracts';
 import qrcodeTerminal from 'qrcode-terminal';
 import {
   DEFAULT_OWNER_SOCKET_PATH,
   OwnerSocketClient,
   validateLoopbackBridgeUrl,
+  type OwnerOutboxItemView,
+  type OwnerStepUpChallengeResponse,
 } from './client.js';
 import {
   loadOwnerConfigFile,
@@ -38,12 +74,18 @@ import {
   type DoctorReport,
 } from './doctor.js';
 
+export const DEFAULT_APPROVAL_URL_BASE = 'http://localhost:8795';
+const MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS = 6 * 60 * 1000;
+const PASSKEY_EXPIRY_GRACE_MS = 5 * 1000;
+
 export interface OwnerCliIo {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly doctorProbes?: Partial<DoctorProbes>;
   readonly renderQr?: (qr: string) => string;
+  readonly passkeyPollIntervalMs?: number;
+  readonly passkeyMaxWaitMs?: number;
 }
 
 export interface OwnerCliResult {
@@ -71,7 +113,11 @@ const STEPUP_FLAGS = [
   'stepup-code',
   'stepup-passphrase',
   'stepup-challenge',
+  'stepup-challenge-id',
   'stepup-oob-account',
+  'stepup-passkey',
+  'wait-passkey',
+  'approval-url-base',
   'factor-id',
 ] as const;
 
@@ -79,14 +125,26 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'help',
   'keep-existing',
+  'confirm-deactivate-passkey',
   'revoke-previous',
   'active-only',
   'clear-rate-limit',
   'allow-multi-alias-personal',
   'allow-unthrottled-personal',
+  'stepup-passkey',
+  'wait-passkey',
+  'purge',
+  'purge-auto-aliases',
+  'include-revoked',
+  'include-inactive',
+  'reveal-tokens',
 ]);
 
-const OPTIONAL_VALUE_BOOL_FLAGS = new Set(['allowlisted']);
+const OPTIONAL_VALUE_BOOL_FLAGS = new Set([
+  'allowlisted',
+  'allow-unresolved-lid-auto-alias',
+  'deactivate-existing',
+]);
 
 const VALUE_FLAGS = new Set([
   'socket',
@@ -97,7 +155,9 @@ const VALUE_FLAGS = new Set([
   'stepup-code',
   'stepup-passphrase',
   'stepup-challenge',
+  'stepup-challenge-id',
   'stepup-oob-account',
+  'approval-url-base',
   'factor-id',
   'secret',
   'secret-file',
@@ -112,6 +172,7 @@ const VALUE_FLAGS = new Set([
   'name',
   'display-name',
   'role',
+  'read-mode',
   'slot',
   'pn-jid',
   'lid-jid',
@@ -128,21 +189,31 @@ const VALUE_FLAGS = new Set([
   'profile',
   'approval-default',
   'tokens',
+  'token',
   'aliases',
   'actions',
   'budget',
   'expires',
+  'expires-at',
+  'ttl',
+  'reason',
+  'target-mode',
+  'approval',
   'approval-mode',
+  'rate-limit',
   'rate-count',
   'rate-period-seconds',
   'expiring-within-days',
   'scope',
+  'tier',
   'read-aliases',
   'identity-aliases',
   'replaces',
   'status',
   'limit',
   'file',
+  'ops-json',
+  'batch-id',
   'mime',
   'file-name',
   'token-id',
@@ -156,13 +227,55 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   help: new Set<string>(),
   doctor: new Set(['agent-user', 'profile']),
   init: new Set(['secret', 'secret-file', 'type', 'label', 'passphrase']),
-  'stepup challenge': new Set(['op', 'params-json', 'mode', 'account', 'factor-id']),
-  'stepup enroll': new Set([...STEPUP_FLAGS, 'type', 'label', 'keep-existing', 'passphrase']),
+  'stepup challenge': new Set([
+    'op',
+    'params-json',
+    'mode',
+    'account',
+    'factor-id',
+    'approval-url-base',
+  ]),
+  'stepup factors': new Set(['include-revoked']),
+  'stepup enroll': new Set([
+    ...STEPUP_FLAGS,
+    'type',
+    'label',
+    'keep-existing',
+    'deactivate-existing',
+    'confirm-deactivate-passkey',
+    'passphrase',
+    'secret',
+    'secret-file',
+  ]),
+  'stepup revoke': new Set([...STEPUP_FLAGS, 'id']),
   'account add': new Set(['id', 'name', 'role', 'slot', 'pn-jid', 'lid-jid']),
-  'account update': new Set([...STEPUP_FLAGS, 'account', 'display-name', 'role']),
+  'account update': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'display-name',
+    'role',
+    'read-mode',
+    'allow-unresolved-lid-auto-alias',
+    'purge-auto-aliases',
+  ]),
+  'account identity': new Set([...STEPUP_FLAGS, 'account', 'pn-jid', 'lid-jid', 'status']),
   'account list': new Set<string>(),
   'account link': new Set([...STEPUP_FLAGS, 'account', 'pairing-code', 'max-events', 'timeout-ms']),
   'account unlink': new Set([...STEPUP_FLAGS, 'account']),
+  'blacklist add': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'jid',
+    'alias',
+    'alias-id',
+    'scope',
+    'token',
+    'token-id',
+    'reason',
+    'purge',
+  ]),
+  'blacklist list': new Set(['account', 'token', 'token-id', 'scope', 'include-revoked']),
+  'blacklist remove': new Set([...STEPUP_FLAGS, 'id']),
   'group create': new Set([
     ...STEPUP_FLAGS,
     'account',
@@ -229,18 +342,46 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   'mandate revoke': new Set(['id']),
   'mandate list': new Set(['account', 'active-only', 'expiring-within-days']),
+  'elevation grant': new Set([
+    ...STEPUP_FLAGS,
+    'account',
+    'token',
+    'token-id',
+    'actions',
+    'ttl',
+    'expires',
+    'expires-at',
+    'budget',
+    'reason',
+    'target-mode',
+    'aliases',
+    'approval',
+    'approval-mode',
+    'rate-limit',
+    'rate-count',
+    'rate-period-seconds',
+    'allow-multi-alias-personal',
+    'allow-unthrottled-personal',
+  ]),
+  'elevation list': new Set(['account', 'token', 'token-id', 'include-inactive']),
+  'elevation revoke': new Set(['id']),
   'token issue': new Set([
     ...STEPUP_FLAGS,
     'name',
     'account',
     'scope',
+    'tier',
     'expires',
     'read-aliases',
     'identity-aliases',
     'replaces',
+    'reveal-tokens',
   ]),
+  'token tier': new Set([...STEPUP_FLAGS, 'id', 'tier']),
   'token list': new Set<string>(),
   'token revoke': new Set(['id']),
+  batch: new Set([...STEPUP_FLAGS, 'file', 'ops-json', 'batch-id', 'reveal-tokens']),
+  'batch status': new Set(['id', 'batch-id']),
   'outbox list': new Set(['account', 'status', 'limit']),
   'outbox approve': new Set([...STEPUP_FLAGS, 'id']),
   'outbox reject': new Set(['id']),
@@ -271,6 +412,12 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
       if (name.length === 0) {
         throw new GatewayError('ERR_VALIDATION', `Invalid flag syntax '${arg}'`);
       }
+      if (name === 'json' && positionals[0] === 'batch') {
+        const list = flags.get('ops-json') ?? [];
+        list.push(val);
+        flags.set('ops-json', list);
+        continue;
+      }
       if (BOOLEAN_FLAGS.has(name)) {
         throw new GatewayError(
           'ERR_VALIDATION',
@@ -291,6 +438,22 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     const name = arg.slice(2);
     if (name.length === 0) {
       throw new GatewayError('ERR_VALIDATION', "Invalid bare '--' argument");
+    }
+
+    if (name === 'json' && positionals[0] === 'batch') {
+      const next = argv[i + 1];
+      const nextTrimmed = next?.trim() ?? '';
+      if (
+        next !== undefined &&
+        !next.startsWith('--') &&
+        (nextTrimmed.startsWith('[') || nextTrimmed.startsWith('{'))
+      ) {
+        const list = flags.get('ops-json') ?? [];
+        list.push(next);
+        flags.set('ops-json', list);
+        i += 1;
+        continue;
+      }
     }
 
     if (BOOLEAN_FLAGS.has(name)) {
@@ -555,38 +718,497 @@ function defaultRenderQr(qr: string): string {
   return rendered;
 }
 
-interface StepUpCredentialPayload {
-  readonly challengeId: string;
-  readonly code?: string;
-  readonly passphrase?: string;
+function requireTargetId(
+  parsed: ParsedArgs,
+  flagNames: readonly string[],
+  positionalIndex = 2,
+  label?: string,
+): string {
+  const positional = parsed.positionals[positionalIndex]?.trim();
+  let flagVal: string | undefined;
+  let matchedFlag: string | undefined;
+  for (const flagName of flagNames) {
+    const val = getFlag(parsed, flagName)?.trim();
+    if (val !== undefined) {
+      if (val.length === 0) {
+        throw new GatewayError('ERR_VALIDATION', `Flag --${flagName} must not be empty`, {
+          field: flagName,
+        });
+      }
+      if (flagVal !== undefined && flagVal !== val) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Conflicting values supplied for --${matchedFlag} and --${flagName}`,
+          { fields: [matchedFlag, flagName] },
+        );
+      }
+      flagVal = val;
+      matchedFlag = flagName;
+    }
+  }
+  if (positional !== undefined && positional.length > 0 && flagVal !== undefined && positional !== flagVal) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Conflicting positional ${label ?? flagNames[0] ?? 'id'} and --${matchedFlag}`,
+    );
+  }
+  const resolved = flagVal ?? (positional !== undefined && positional.length > 0 ? positional : undefined);
+  if (resolved === undefined) {
+    const primary = flagNames[0] ?? 'id';
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Missing required ${label ?? primary} (pass positional argument or --${primary})`,
+      { field: primary },
+    );
+  }
+  return resolved;
 }
 
-interface ChallengeCreateResponse {
-  readonly challengeId: string;
-  readonly factorId: string;
-  readonly factorType: 'totp' | 'passphrase';
-  readonly mode: 'factor' | 'oob_self_chat';
-  readonly operation: string;
-  readonly opHash: string;
-  readonly expiresAt: string;
+function getOptionalAliasFlag(
+  parsed: ParsedArgs,
+  primary: string,
+  secondary: string,
+): string | undefined {
+  const a = getFlag(parsed, primary)?.trim();
+  const b = getFlag(parsed, secondary)?.trim();
+  if (a !== undefined && b !== undefined && a !== b) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Conflicting values supplied for --${primary} and --${secondary}`,
+      { fields: [primary, secondary] },
+    );
+  }
+  const val = a ?? b;
+  if (val?.length === 0) {
+    throw new GatewayError('ERR_VALIDATION', `Flag --${a !== undefined ? primary : secondary} must not be empty`, {
+      field: a !== undefined ? primary : secondary,
+    });
+  }
+  return val;
 }
+
+function parseDurationSeconds(raw: string, field: string): number {
+  const trimmed = raw.trim().toLowerCase();
+  const match = /^(\d+)(s|m|h)?$/.exec(trimmed);
+  if (match?.[1] === undefined) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid duration '${raw}' for --${field} (expected integer seconds or suffix s/m/h, e.g. 900, 15m, 1h)`,
+      { field },
+    );
+  }
+  const amount = Number(match[1]);
+  const unit = match[2] ?? 's';
+  const multiplier = unit === 'h' ? 3600 : unit === 'm' ? 60 : 1;
+  return amount * multiplier;
+}
+
+function parseElevationTtlSeconds(raw: string): number {
+  const seconds = parseDurationSeconds(raw, 'ttl');
+  if (seconds < MIN_ELEVATION_TTL_SECONDS || seconds > MAX_ELEVATION_TTL_SECONDS) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Elevation --ttl must be between ${MIN_ELEVATION_TTL_SECONDS}s (5m) and ${MAX_ELEVATION_TTL_SECONDS}s (60m), got ${seconds}s`,
+      { field: 'ttl', minSeconds: MIN_ELEVATION_TTL_SECONDS, maxSeconds: MAX_ELEVATION_TTL_SECONDS },
+    );
+  }
+  return seconds;
+}
+
+function parseElevationRateLimitFlags(parsed: ParsedArgs): ElevationRateLimit | null | undefined {
+  const rateLimitRaw = getFlag(parsed, 'rate-limit');
+  const rateCount = parseIntFlag(parsed, 'rate-count');
+  const ratePeriodSeconds = parseIntFlag(parsed, 'rate-period-seconds');
+
+  if (rateLimitRaw !== undefined && (rateCount !== undefined || ratePeriodSeconds !== undefined)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Cannot combine --rate-limit with --rate-count or --rate-period-seconds',
+      { fields: ['rate-limit', 'rate-count', 'rate-period-seconds'] },
+    );
+  }
+
+  if (rateLimitRaw !== undefined) {
+    const trimmed = rateLimitRaw.trim().toLowerCase();
+    if (trimmed === 'none' || trimmed === 'null') {
+      return null;
+    }
+    const parts = trimmed.split('/');
+    if (parts.length !== 2 || parts[0] === undefined || parts[1] === undefined || !/^\d+$/.test(parts[0])) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Invalid --rate-limit '${rateLimitRaw}': expected <count>/<period> (e.g. 5/3600, 5/60m, 10/1h) or 'none'`,
+        { field: 'rate-limit' },
+      );
+    }
+    const count = Number(parts[0]);
+    const periodSeconds = parseDurationSeconds(parts[1], 'rate-limit');
+    const validated = ElevationRateLimitSchema.safeParse({ count, periodSeconds });
+    if (!validated.success) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Invalid elevation --rate-limit: count must be 1..1000 and period must be 60..3600 seconds',
+        { field: 'rate-limit' },
+      );
+    }
+    return validated.data;
+  }
+
+  if ((rateCount !== undefined) !== (ratePeriodSeconds !== undefined)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Flags --rate-count and --rate-period-seconds must be provided together',
+      { fields: ['rate-count', 'rate-period-seconds'] },
+    );
+  }
+
+  if (rateCount !== undefined && ratePeriodSeconds !== undefined) {
+    const validated = ElevationRateLimitSchema.safeParse({
+      count: rateCount,
+      periodSeconds: ratePeriodSeconds,
+    });
+    if (!validated.success) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Invalid elevation rate limit: count must be 1..1000 and period must be 60..3600 seconds',
+        { fields: ['rate-count', 'rate-period-seconds'] },
+      );
+    }
+    return validated.data;
+  }
+
+  return undefined;
+}
+
+function hasAnyStepUpFlags(parsed: ParsedArgs): boolean {
+  for (const name of STEPUP_FLAGS) {
+    if (parsed.flags.has(name) || parsed.booleans.has(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveApprovalUrlBase(
+  parsed: ParsedArgs,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  const raw =
+    getFlag(parsed, 'approval-url-base') ?? env.WA_APPROVAL_URL_BASE ?? DEFAULT_APPROVAL_URL_BASE;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (trimmed.length === 0) {
+    throw new GatewayError('ERR_VALIDATION', 'Flag --approval-url-base must not be empty', {
+      field: 'approval-url-base',
+    });
+  }
+  return trimmed;
+}
+
+function buildPasskeyApprovalUrl(approvalUrlBase: string, challengeId: string): string {
+  return `${approvalUrlBase}/approve/${encodeURIComponent(challengeId)}`;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+const CLI_UNSAFE_DISPLAY_CHARS =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]|[\uFE0E\uFE0F]/gu;
+const CLI_DISPLAY_TRUNCATED_MARKER = ' ... [TRUNCATED]';
+const CLI_MAX_PARAMS_DISPLAY_LENGTH = 4096;
+const CLI_BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function createLocalEnrollPassphraseCommitment(passphrase: string): {
+  readonly saltHex: string;
+  readonly commitmentHex: string;
+} {
+  const saltBuf = randomBytes(16);
+  const derived = scryptSync(passphrase, saltBuf, 32, {
+    N: 16384,
+    r: 8,
+    p: 1,
+    maxmem: 64 * 1024 * 1024,
+  });
+  return {
+    saltHex: saltBuf.toString('hex'),
+    commitmentHex: derived.toString('hex'),
+  };
+}
+
+const SAFE_PENDING_CHALLENGE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+
+function resolveOwnerStateDir(env: Readonly<Record<string, string | undefined>>): string {
+  const explicit = env.WA_OWNER_STATE_DIR?.trim();
+  if (explicit !== undefined && explicit.length > 0) {
+    return path.resolve(explicit);
+  }
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome !== undefined && xdgStateHome.length > 0) {
+    return path.join(path.resolve(xdgStateHome), 'wa-mcp-gateway');
+  }
+  const home = env.HOME?.trim();
+  const resolvedHome = home !== undefined && home.length > 0 ? home : os.homedir();
+  return path.join(resolvedHome, '.local', 'state', 'wa-mcp-gateway');
+}
+
+function resolvePendingTotpSecretPath(
+  env: Readonly<Record<string, string | undefined>>,
+  challengeId: string,
+): string {
+  const trimmed = challengeId.trim();
+  if (!SAFE_PENDING_CHALLENGE_ID_REGEX.test(trimmed)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Invalid --stepup-challenge-id format for pending TOTP seed lookup',
+      { field: 'stepup-challenge-id' },
+    );
+  }
+  return path.join(resolveOwnerStateDir(env), `pending-totp-${trimmed}.secret`);
+}
+
+function readStrictTotpSecretFile(filePath: string, sourceName: string): string {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Failed to read TOTP secret file from ${sourceName}: ${err instanceof Error ? err.message : 'read error'}`,
+      { field: 'secret-file' },
+    );
+  }
+  if (!stat.isFile()) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret path from ${sourceName} must be a regular file`,
+      { field: 'secret-file' },
+    );
+  }
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret file from ${sourceName} must have 0600 permissions (no group or world access)`,
+      { field: 'secret-file' },
+    );
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8').trim();
+  } catch (err) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Failed to read TOTP secret file from ${sourceName}: ${err instanceof Error ? err.message : 'read error'}`,
+      { field: 'secret-file' },
+    );
+  }
+  if (raw.length === 0 || /\s/.test(raw)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `TOTP secret file from ${sourceName} is empty or contains whitespace`,
+      { field: 'secret-file' },
+    );
+  }
+  return raw;
+}
+
+function writePendingTotpSecretFile(filePath: string, secretBase32: string): void {
+  const dir = path.dirname(filePath);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  writeFileSync(filePath, `${secretBase32}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (process.platform !== 'win32') {
+    chmodSync(filePath, 0o600);
+  }
+}
+
+function generateLocalTotpSecretBase32(): string {
+  const bytes = randomBytes(20); // 160-bit RFC 4226 / RFC 6238 secret
+  let output = '';
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += CLI_BASE32_ALPHABET[(value >>> (bits - 5)) & 0x1f] ?? '';
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    output += CLI_BASE32_ALPHABET[(value << (5 - bits)) & 0x1f] ?? '';
+  }
+  return output;
+}
+
+function formatSanitizedServerDisplay(text: string, maxLen = CLI_MAX_PARAMS_DISPLAY_LENGTH): string {
+  const cleaned = text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(CLI_UNSAFE_DISPLAY_CHARS, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) {
+    return cleaned;
+  }
+  const cut = Math.max(1, maxLen - CLI_DISPLAY_TRUNCATED_MARKER.length);
+  return `${cleaned.slice(0, cut).trimEnd()}${CLI_DISPLAY_TRUNCATED_MARKER}`;
+}
+
+function formatSanitizedChallengeParams(params: unknown): string | null {
+  if (params === undefined || params === null) {
+    return null;
+  }
+  try {
+    return formatSanitizedServerDisplay(JSON.stringify(params), CLI_MAX_PARAMS_DISPLAY_LENGTH);
+  } catch {
+    return null;
+  }
+}
+
+function shellQuoteArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:@=+-]+$/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildElevationGrantRerunCommand(
+  argv: readonly string[],
+  challengeId: string,
+  expiresAt: string,
+): string {
+  const flagsWithValueToStrip = new Set([
+    '--ttl',
+    '--expires-at',
+    '--expires',
+    '--stepup-challenge-id',
+    '--stepup-challenge',
+    '--bridge-secret',
+    '--passphrase',
+    '--stepup-passphrase',
+    '--stepup-code',
+    '--secret',
+  ]);
+  const boolFlagsToStrip = new Set(['--stepup-passkey', '--wait-passkey']);
+  const kept: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i] ?? '';
+    if (boolFlagsToStrip.has(token)) {
+      continue;
+    }
+    if (flagsWithValueToStrip.has(token)) {
+      i += 1;
+      continue;
+    }
+    const eqIndex = token.indexOf('=');
+    if (eqIndex > 0) {
+      const flagName = token.slice(0, eqIndex);
+      if (flagsWithValueToStrip.has(flagName) || boolFlagsToStrip.has(flagName)) {
+        continue;
+      }
+    }
+    kept.push(token);
+  }
+
+  kept.push('--expires-at', expiresAt, '--stepup-challenge-id', challengeId);
+  return `wa-owner ${kept.map(shellQuoteArg).join(' ')}`;
+}
+
+async function waitForPasskeyVerification(
+  client: OwnerSocketClient,
+  challengeId: string,
+  pollIntervalMs: number,
+  maxWaitMs: number = MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+): Promise<void> {
+  const interval = Math.max(10, pollIntervalMs);
+  // #34: Enforce a hard client-side polling deadline so missing/unparsable expiresAt never loops forever.
+  const hardDeadlineMs = Date.now() + Math.max(50, maxWaitMs);
+  let effectiveDeadlineMs = hardDeadlineMs;
+  for (;;) {
+    const details = await client.getStepUpChallenge(challengeId);
+    if (details.verifiedAt !== null) {
+      return;
+    }
+    if (details.invalidatedAt !== null) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Passkey step-up challenge was invalidated before verification',
+      );
+    }
+    if (details.consumedAt !== null) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Passkey step-up challenge was already consumed',
+      );
+    }
+    const nowMs = Date.now();
+    const expiresMs = Date.parse(details.expiresAt);
+    if (Number.isFinite(expiresMs)) {
+      effectiveDeadlineMs = Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS);
+      if (nowMs >= expiresMs) {
+        throw new GatewayError(
+          'ERR_STEP_UP_INVALID',
+          'Passkey step-up challenge expired before verification',
+        );
+      }
+    }
+    if (nowMs >= effectiveDeadlineMs) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Timed out waiting for passkey step-up verification',
+      );
+    }
+    const remainingMs = effectiveDeadlineMs - nowMs;
+    await delayMs(Math.min(interval, Math.max(1, remainingMs)));
+  }
+}
+
+interface StepUpResolveContext {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stderr: (text: string) => void;
+  readonly passkeyPollIntervalMs: number;
+  readonly passkeyMaxWaitMs: number;
+}
+
+type StepUpResolution =
+  | { readonly kind: 'credential'; readonly stepUp: OwnerStepUpCredential | undefined }
+  | { readonly kind: 'oob_sent'; readonly challenge: OwnerStepUpChallengeResponse }
+  | {
+      readonly kind: 'passkey_pending';
+      readonly challenge: OwnerStepUpChallengeResponse;
+      readonly approvalUrl: string;
+      readonly serverSummary: string;
+      readonly serverParams: unknown;
+    };
 
 async function resolveStepUpCredential(
   client: OwnerSocketClient,
   parsed: ParsedArgs,
   operation: string,
   canonicalParams: unknown,
-): Promise<
-  | { readonly kind: 'credential'; readonly stepUp: StepUpCredentialPayload | undefined }
-  | { readonly kind: 'oob_sent'; readonly challenge: ChallengeCreateResponse }
-> {
-  const challengeIdFlag = getFlag(parsed, 'stepup-challenge');
+  ctx: StepUpResolveContext,
+): Promise<StepUpResolution> {
+  const challengeIdFlag = getOptionalAliasFlag(parsed, 'stepup-challenge-id', 'stepup-challenge');
   const codeFlag = getFlag(parsed, 'stepup-code');
   const passphraseFlag = getFlag(parsed, 'stepup-passphrase');
   const oobAccountFlag = getFlag(parsed, 'stepup-oob-account');
   const factorIdFlag = getFlag(parsed, 'factor-id');
+  const waitPasskey = parsed.booleans.has('wait-passkey');
+  const passkeyFlag = parsed.booleans.has('stepup-passkey');
+  const approvalUrlBaseFlag = getFlag(parsed, 'approval-url-base');
 
   if (challengeIdFlag !== undefined) {
+    if (waitPasskey && codeFlag === undefined && passphraseFlag === undefined) {
+      await waitForPasskeyVerification(
+        client,
+        challengeIdFlag,
+        ctx.passkeyPollIntervalMs,
+        ctx.passkeyMaxWaitMs,
+      );
+    }
     return {
       kind: 'credential',
       stepUp: {
@@ -598,7 +1220,7 @@ async function resolveStepUpCredential(
   }
 
   if (oobAccountFlag !== undefined) {
-    const challenge = await client.post<ChallengeCreateResponse>('/owner/stepup/challenge', {
+    const challenge = await client.createStepUpChallenge({
       operation,
       params: canonicalParams,
       mode: 'oob_self_chat',
@@ -608,13 +1230,74 @@ async function resolveStepUpCredential(
     return { kind: 'oob_sent', challenge };
   }
 
-  if (codeFlag !== undefined || passphraseFlag !== undefined) {
-    const challenge = await client.post<ChallengeCreateResponse>('/owner/stepup/challenge', {
+  if (
+    codeFlag !== undefined ||
+    passphraseFlag !== undefined ||
+    waitPasskey ||
+    passkeyFlag ||
+    approvalUrlBaseFlag !== undefined ||
+    factorIdFlag !== undefined
+  ) {
+    const challenge = await client.createStepUpChallenge({
       operation,
       params: canonicalParams,
       mode: 'factor',
       ...(factorIdFlag !== undefined ? { factorId: factorIdFlag } : {}),
     });
+
+    if (challenge.factorType === 'passkey') {
+      const approvalUrl = buildPasskeyApprovalUrl(
+        resolveApprovalUrlBase(parsed, ctx.env),
+        challenge.challengeId,
+      );
+      // #5: Fetch authoritative server-stored summary & bound params via GET /owner/stepup/challenges/:id.
+      let serverSummary = challenge.summary ?? operation;
+      let serverParams: unknown = challenge.params ?? null;
+      try {
+        const details = await client.getStepUpChallenge(challenge.challengeId);
+        serverSummary = details.summary;
+        serverParams = details.params;
+      } catch {
+        // Fall back to createStepUpChallenge response fields if GET is unavailable.
+      }
+      const safeSummary = formatSanitizedServerDisplay(serverSummary, CLI_MAX_PARAMS_DISPLAY_LENGTH);
+      const safeParamsText = formatSanitizedChallengeParams(serverParams);
+
+      if (waitPasskey) {
+        const lines = [
+          `Passkey approval required for '${operation}':`,
+          `  Challenge ID: ${challenge.challengeId}`,
+          `  Summary: ${safeSummary}`,
+          ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
+          `  Approval URL: ${approvalUrl}`,
+          `  Expires: ${challenge.expiresAt}`,
+          'Waiting for passkey verification...',
+        ];
+        ctx.stderr(`${lines.join('\n')}\n`);
+        await waitForPasskeyVerification(
+          client,
+          challenge.challengeId,
+          ctx.passkeyPollIntervalMs,
+          ctx.passkeyMaxWaitMs,
+        );
+        return {
+          kind: 'credential',
+          stepUp: { challengeId: challenge.challengeId },
+        };
+      }
+      return {
+        kind: 'passkey_pending',
+        challenge,
+        approvalUrl,
+        serverSummary: safeSummary,
+        serverParams,
+      };
+    }
+
+    if (codeFlag === undefined && passphraseFlag === undefined) {
+      return { kind: 'oob_sent', challenge };
+    }
+
     return {
       kind: 'credential',
       stepUp: {
@@ -628,6 +1311,37 @@ async function resolveStepUpCredential(
   return { kind: 'credential', stepUp: undefined };
 }
 
+function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
+  const safeText = (val: string): string =>
+    stripAsciiControls(sanitizeUntrustedText(val, 256).value);
+  const lines = [
+    `Approving outbox item '${item.outboxId}':`,
+    `  Account: ${item.accountId}`,
+    `  Target alias: ${item.aliasId}`,
+    `  Action: ${item.action}`,
+    `  Status: ${item.status}`,
+  ];
+  const preview = item.payloadPreview;
+  if (preview !== undefined) {
+    if (preview.text !== undefined) {
+      lines.push(`  Preview text: ${safeText(preview.text)}`);
+    }
+    if (preview.fileName !== undefined) {
+      lines.push(`  Preview file: ${safeText(preview.fileName)}`);
+    }
+    if (preview.caption !== undefined) {
+      lines.push(`  Preview caption: ${safeText(preview.caption)}`);
+    }
+    if (preview.selectedOptionId !== undefined) {
+      lines.push(`  Preview option: ${safeText(preview.selectedOptionId)}`);
+    }
+    if (preview.selectedText !== undefined) {
+      lines.push(`  Preview label: ${safeText(preview.selectedText)}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -639,14 +1353,7 @@ function hasAsciiControlChar(value: string): boolean {
 }
 
 function stripAsciiControls(input: string): string {
-  let out = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      out += input[i] ?? '';
-    }
-  }
-  return out;
+  return input.replace(CLI_UNSAFE_DISPLAY_CHARS, '');
 }
 
 function sanitizeChatDisplayName(displayName: string, fallbackJid: string): string {
@@ -864,6 +1571,12 @@ export async function runOwnerCli(
   const stderr = io?.stderr ?? ((text: string) => process.stderr.write(text));
   const env = io?.env ?? process.env;
   const renderQr = io?.renderQr ?? defaultRenderQr;
+  const stepUpCtx: StepUpResolveContext = {
+    env,
+    stderr,
+    passkeyPollIntervalMs: io?.passkeyPollIntervalMs ?? 250,
+    passkeyMaxWaitMs: io?.passkeyMaxWaitMs ?? MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+  };
 
   let jsonMode = argv.includes('--json');
 
@@ -874,6 +1587,51 @@ export async function runOwnerCli(
       stdout(humanText ?? `${JSON.stringify(data, null, 2)}\n`);
     }
     return { exitCode: 0, data };
+  };
+
+  const emitStepUpPending = (
+    stepUpRes: Extract<StepUpResolution, { readonly kind: 'oob_sent' | 'passkey_pending' }>,
+    extra?: {
+      readonly extraRerunFlags?: readonly string[];
+      readonly boundExpiresAt?: string;
+      readonly rerunCommand?: string;
+    },
+  ): OwnerCliResult => {
+    if (stepUpRes.kind === 'passkey_pending') {
+      const summary = stepUpRes.serverSummary;
+      const safeParamsText = formatSanitizedChallengeParams(stepUpRes.serverParams);
+      const rerunSuffix =
+        extra?.extraRerunFlags !== undefined && extra.extraRerunFlags.length > 0
+          ? ` ${extra.extraRerunFlags.join(' ')}`
+          : '';
+      const rerunHint =
+        extra?.rerunCommand !== undefined
+          ? `Re-run with: ${extra.rerunCommand}`
+          : `Re-run with: --stepup-challenge-id ${stepUpRes.challenge.challengeId}${rerunSuffix}`;
+      const payload = {
+        status: 'passkey_approval_required',
+        challengeId: stepUpRes.challenge.challengeId,
+        summary,
+        params: stepUpRes.serverParams,
+        approvalUrl: stepUpRes.approvalUrl,
+        expiresAt: stepUpRes.challenge.expiresAt,
+        ...(extra?.boundExpiresAt !== undefined ? { boundExpiresAt: extra.boundExpiresAt } : {}),
+        ...(extra?.rerunCommand !== undefined ? { rerunCommand: extra.rerunCommand } : {}),
+        challenge: stepUpRes.challenge,
+      };
+      const human =
+        [
+          'Passkey approval required:',
+          `  Challenge ID: ${payload.challengeId}`,
+          `  Summary: ${payload.summary}`,
+          ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
+          `  Approval URL: ${payload.approvalUrl}`,
+          `  Expires: ${payload.expiresAt}`,
+          rerunHint,
+        ].join('\n') + '\n';
+      return emitSuccess(payload, human);
+    }
+    return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
   };
 
   try {
@@ -903,24 +1661,48 @@ export async function runOwnerCli(
         '',
         'Commands:',
         '  init                                   Bootstrap initial step-up factor (TOTP or passphrase)',
-        '  stepup challenge|enroll                Request challenge or enroll/rotate step-up factor',
-        '  account add|update|list|link|unlink    Manage accounts, roles (bot|personal), and online transport slots',
+        '  stepup challenge|factors|enroll|revoke Manage step-up challenges and enrolled factors',
+        '  account add|update|list|link|unlink|identity Manage accounts, roles, readMode, identity, and transport slots',
+        '  blacklist add|list|remove              Manage account-wide and token-specific hard-deny chat blacklists',
         '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
         '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
         '  alias add|update|remove|list           Manage WhatsApp recipient/group aliases',
         '  policy set|get                         Configure account/alias policy profiles',
         '  mandate create|renew|revoke|list       Manage token-bound outbound mandates',
-        '  token issue|list|revoke                Issue and revoke scoped agent capability tokens',
+        '  elevation grant|list|revoke            Manage scoped short-lived JIT elevation grants (L4 tokens)',
+        '  token issue|tier|list|revoke           Issue, adjust permission tier (L0-L4), list, and revoke tokens',
+        '  batch [--file <ops.json>] | status     Execute atomic step-up batch setup or inspect batch status',
         '  outbox list|approve|reject|resolve     Inspect and manage outbox approvals & uncertain rows',
         '  media stage                            Stage owner media (<= 64 MiB)',
         '  audit list|export                      Inspect or export immutable audit log',
         '  backup --out <filename>                Run WAL-consistent VACUUM INTO backup',
         '  doctor [--profile hardened|desktop]    Verify host isolation, broker health, and SQLite durability',
         '',
+        'Step-Up Options (on gated commands):',
+        '  --stepup-code <code>                   TOTP or OOB self-chat confirmation code',
+        '  --stepup-passphrase <passphrase>       Owner step-up passphrase',
+        '  --stepup-challenge-id <id>             Pre-verified passkey or pre-created step-up challenge ID (alias: --stepup-challenge)',
+        '  --stepup-passkey                       Create a two-phase passkey challenge and print the approval URL',
+        '  --wait-passkey                         Poll GET /owner/stepup/challenges/:id until passkey verified, then submit atomically',
+        '  --approval-url-base <url>              Companion Control Center UI base URL for two-phase passkey approval links (default: http://localhost:8795; must be explicitly allowlisted in WA_OWNER_BRIDGE_ALLOWED_ORIGINS)',
+        '  --stepup-oob-account <accountId>       Send an OOB self-chat challenge code on linked account',
+        '  --factor-id <factorId>                 Explicitly select an enrolled step-up factor',
+        '',
         'Key Subcommand Options:',
-        '  account add|update:',
+        '  account add|update|identity:',
         '    --role <bot|personal>                Account role (default: bot on add; step-up gated on update)',
         '    --display-name <name>                (update) Updated account display name',
+        '    --read-mode <whitelist|all_except_blacklist> (update) Account inbound read mode (widening step-up gated)',
+        '    --allow-unresolved-lid-auto-alias <true|false> (update) Permit unresolved-LID auto-aliases (enabling step-up gated)',
+        '    --purge-auto-aliases                 (update) Atomically delete all source=auto aliases and their messages (step-up gated)',
+        '  blacklist add|list|remove:',
+        '    --account <id>                       Target account ID',
+        '    --jid <jid> / --alias <aliasId>      Target JID(s) (repeatable/csv) or registered alias ID',
+        '    --scope <read|write|both>            Blacklist enforcement scope',
+        '    --token <id>                         Optional token ID for token-specific blacklist',
+        '    --reason <text>                      Optional audit reason (<= 256 chars)',
+        '    --purge                              Hard-purge stored messages for read/both blacklist (step-up gated)',
+        '    --include-revoked                    (list) Include revoked blacklist entries',
         '  group create:',
         '    --account <id>                       Linked account ID',
         '    --subject <name>                     WhatsApp group subject',
@@ -941,10 +1723,28 @@ export async function runOwnerCli(
         '  mandate list:',
         '    --active-only                        Exclude revoked and expired mandates',
         '    --expiring-within-days <n>           Filter active mandates expiring within N days (positive integer)',
-        '  token issue:',
+        '  elevation grant|list|revoke:',
+        '    --account <id> --token <id>          Target account and L4 capability token',
+        '    --actions <csv>                      Subset of send:text,send:menu,send:media',
+        '    --ttl <seconds|5m..60m>              Grant TTL between 300s (5m) and 3600s (60m)',
+        '    --expires-at <iso>                   Explicit ISO-8601 expiry timestamp (alternative to --ttl; printed for manual two-phase passkey reuse)',
+        '    --budget <1..100>                    Maximum outbound sends for this grant',
+        '    --reason <text>                      Operator justification (1..256 chars)',
+        '    --target-mode <whitelist|all_except_blacklist> Target alias mode (default: whitelist)',
+        '    --aliases <csv>                      Required target alias IDs when target-mode=whitelist',
+        '    --approval <required|auto>           Approval mode (default: required; auto forbidden with all_except_blacklist)',
+        '    --rate-limit <count/period>          Rolling rate limit (e.g. 5/3600, 5/60m, or none)',
+        '    --include-inactive                   (list) Include revoked/expired elevation grants',
+        '  token issue|tier:',
+        '    --tier <L0|L1|L2|L3|L4>              Declarative permission ceiling tier',
+        '    --reveal-tokens                      Reveal plaintext token over Owner HTTP Bridge (bound into step-up opHash)',
         '    --read-aliases <id1,id2>             Restrict read/media:download to specific alias IDs (repeatable/comma-separated)',
         '    --identity-aliases <id1,id2>         Restrict group participantAliasId projection to specific alias IDs',
         '    --replaces <tokenId>                 Rotate an existing token while preserving idempotency lineage',
+        '  batch:',
+        '    --file <ops.json> / --json <raw>     JSON array of operations or { batchId?, operations, revealTokens? }',
+        '    --batch-id <id>                      Optional idempotency batch ID',
+        '    --reveal-tokens                      Reveal issued plaintext tokens over Owner HTTP Bridge',
         '  doctor:',
         '    --profile <hardened|desktop>         Diagnostics profile (default: hardened)',
       ].join('\n');
@@ -1032,7 +1832,7 @@ export async function runOwnerCli(
     }
 
     // ------------------------------------------------------------------------
-    // stepup challenge | enroll
+    // stepup challenge | factors | enroll | revoke
     // ------------------------------------------------------------------------
     if (group === 'stepup') {
       if (action === 'challenge') {
@@ -1045,50 +1845,243 @@ export async function runOwnerCli(
         } catch {
           throw new GatewayError('ERR_VALIDATION', 'Invalid JSON in --params-json');
         }
-        const mode = getFlag(parsed, 'mode') ?? 'factor';
+        const modeRaw = getFlag(parsed, 'mode') ?? 'factor';
+        if (modeRaw !== 'factor' && modeRaw !== 'oob_self_chat') {
+          throw new GatewayError('ERR_VALIDATION', `Invalid --mode '${modeRaw}'`, { field: 'mode' });
+        }
         const accountId = getFlag(parsed, 'account');
         const factorId = getFlag(parsed, 'factor-id');
-        const data = await client.post('/owner/stepup/challenge', {
+        const data = await client.createStepUpChallenge({
           operation,
           params,
-          mode,
+          mode: modeRaw,
           ...(accountId !== undefined ? { accountId } : {}),
           ...(factorId !== undefined ? { factorId } : {}),
         });
+        if (data.factorType === 'passkey') {
+          const approvalUrl = buildPasskeyApprovalUrl(
+            resolveApprovalUrlBase(parsed, env),
+            data.challengeId,
+          );
+          let serverSummary = data.summary ?? data.operation;
+          let serverParams: unknown = data.params ?? null;
+          try {
+            const details = await client.getStepUpChallenge(data.challengeId);
+            serverSummary = details.summary;
+            serverParams = details.params;
+          } catch {
+            // Fall back to creation response fields.
+          }
+          const safeSummary = formatSanitizedServerDisplay(serverSummary, 1024);
+          const safeParamsText = formatSanitizedChallengeParams(serverParams);
+          const enriched = { ...data, summary: safeSummary, params: serverParams, approvalUrl };
+          const human =
+            [
+              'Passkey step-up challenge created:',
+              `  Challenge ID: ${data.challengeId}`,
+              `  Summary: ${safeSummary}`,
+              ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
+              `  Approval URL: ${approvalUrl}`,
+              `  Expires: ${data.expiresAt}`,
+              `Re-run with: --stepup-challenge-id ${data.challengeId}`,
+            ].join('\n') + '\n';
+          return emitSuccess(enriched, human);
+        }
+        return emitSuccess(data);
+      }
+
+      if (action === 'factors') {
+        assertAllowedFlags(parsed, 'stepup factors');
+        const includeRevoked = parsed.booleans.has('include-revoked');
+        const data = await client.listStepUpFactors(includeRevoked);
         return emitSuccess(data);
       }
 
       if (action === 'enroll') {
         assertAllowedFlags(parsed, 'stepup enroll');
         const factorType = requireFlag(parsed, 'type');
-        const label = getFlag(parsed, 'label') ?? 'rotated';
-        const deactivateExisting = !parsed.booleans.has('keep-existing');
-        let factor: Record<string, unknown>;
+        // #33: Trim label before building canonicalParams so CLI matches broker hashing.
+        const label = (getFlag(parsed, 'label') ?? 'rotated').trim();
+        if (label.length === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --label must not be empty', {
+            field: 'label',
+          });
+        }
+        const keepExisting = parsed.booleans.has('keep-existing');
+        const deactivateExplicit = parseOptionalBoolFlag(parsed, 'deactivate-existing');
+        if (keepExisting && deactivateExplicit !== undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Cannot combine --keep-existing with --deactivate-existing',
+            { fields: ['keep-existing', 'deactivate-existing'] },
+          );
+        }
+        // #14: Require explicit --keep-existing or --deactivate-existing (no implicit default).
+        if (!keepExisting && deactivateExplicit === undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Explicitly specify either --keep-existing or --deactivate-existing (no implicit default)',
+            { fields: ['keep-existing', 'deactivate-existing'] },
+          );
+        }
+        const deactivateExisting: boolean = deactivateExplicit ?? false;
+
+        let factor:
+          | { readonly factorType: 'totp'; readonly label: string; readonly secretBase32: string }
+          | {
+              readonly factorType: 'passphrase';
+              readonly label: string;
+              readonly passphrase: string;
+            };
+        let generatedLocalTotpSecret = false;
+        let pendingTotpSecretFileToDelete: string | undefined;
+        let passphraseSaltHexForRequest: string | undefined;
+        let canonicalParams: Record<string, unknown>;
+        const existingChallengeId = getOptionalAliasFlag(
+          parsed,
+          'stepup-challenge-id',
+          'stepup-challenge',
+        );
+
         if (factorType === 'totp') {
-          factor = { factorType: 'totp', label };
+          const providedSecret = getFlag(parsed, 'secret');
+          const secretFileFlag = getFlag(parsed, 'secret-file');
+          if (providedSecret !== undefined && secretFileFlag !== undefined) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Cannot specify both --secret and --secret-file',
+              { fields: ['secret', 'secret-file'] },
+            );
+          }
+
+          let secretBase32: string;
+          if (secretFileFlag !== undefined) {
+            secretBase32 = readStrictTotpSecretFile(secretFileFlag, '--secret-file');
+          } else if (providedSecret !== undefined) {
+            secretBase32 = providedSecret.trim();
+            if (secretBase32.length === 0) {
+              throw new GatewayError('ERR_VALIDATION', 'Flag --secret must not be empty', {
+                field: 'secret',
+              });
+            }
+          } else if (existingChallengeId !== undefined) {
+            // R4-B: In two-phase run 2, load the locally stored pending seed or fail closed BEFORE contacting the broker.
+            const pendingPath = resolvePendingTotpSecretPath(env, existingChallengeId);
+            if (!existsSync(pendingPath)) {
+              throw new GatewayError(
+                'ERR_VALIDATION',
+                `No pending TOTP seed found locally for challenge '${existingChallengeId}' (expected ${pendingPath}). Re-run enrollment to start a new challenge or pass --secret-file <path>.`,
+                { field: 'secret-file', challengeId: existingChallengeId },
+              );
+            }
+            secretBase32 = readStrictTotpSecretFile(pendingPath, pendingPath);
+            pendingTotpSecretFileToDelete = pendingPath;
+          } else {
+            secretBase32 = generateLocalTotpSecretBase32();
+            generatedLocalTotpSecret = true;
+          }
+
+          factor = { factorType: 'totp', label, secretBase32 };
+          canonicalParams = {
+            factorType: 'totp',
+            label,
+            deactivateExisting,
+            secretBase32Sha256: createHash('sha256').update(secretBase32, 'utf8').digest('hex'),
+          };
         } else if (factorType === 'passphrase') {
           const passphrase = requireFlag(parsed, 'passphrase');
           factor = { factorType: 'passphrase', label, passphrase };
+          if (existingChallengeId === undefined) {
+            const commitment = createLocalEnrollPassphraseCommitment(passphrase);
+            passphraseSaltHexForRequest = commitment.saltHex;
+            canonicalParams = {
+              factorType: 'passphrase',
+              label,
+              deactivateExisting,
+              passphraseSaltHex: commitment.saltHex,
+              passphraseCommitmentHex: commitment.commitmentHex,
+            };
+          } else {
+            canonicalParams = {
+              factorType: 'passphrase',
+              label,
+              deactivateExisting,
+            };
+          }
         } else {
           throw new GatewayError('ERR_VALIDATION', `Invalid factor --type '${factorType}'`);
         }
 
-        const canonicalParams = { factorType, label, deactivateExisting };
+        // #14: Refuse deactivating an active passkey without explicit --confirm-deactivate-passkey.
+        if (deactivateExisting && !parsed.booleans.has('confirm-deactivate-passkey')) {
+          const { factors } = await client.listStepUpFactors(false);
+          if (factors.some((f) => f.active && f.factorType === 'passkey')) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Deactivating an active passkey factor lowers step-up assurance; re-run with --confirm-deactivate-passkey to acknowledge',
+              { fields: ['deactivate-existing', 'confirm-deactivate-passkey'] },
+            );
+          }
+        }
+
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
           'stepup:enroll',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          if (factor.factorType === 'totp' && generatedLocalTotpSecret) {
+            // R4-B: Persist locally generated TOTP seed to a 0600 state file keyed by challengeId (never print seed or --secret on argv!).
+            const pendingPath = resolvePendingTotpSecretPath(env, stepUpRes.challenge.challengeId);
+            writePendingTotpSecretFile(pendingPath, factor.secretBase32);
+            stderr(
+              `Saved pending TOTP seed (0600) to ${pendingPath}; it will be loaded automatically and deleted when you complete enrollment with --stepup-challenge-id ${stepUpRes.challenge.challengeId}.\n`,
+            );
+          }
+          return emitStepUpPending(stepUpRes);
         }
 
-        const data = await client.post('/owner/stepup/enroll', {
+        const data = await client.enrollStepUpFactor({
           factor,
           deactivateExisting,
+          ...(passphraseSaltHexForRequest !== undefined
+            ? { passphraseSaltHex: passphraseSaltHexForRequest }
+            : {}),
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
+        if (pendingTotpSecretFileToDelete !== undefined) {
+          try {
+            unlinkSync(pendingTotpSecretFileToDelete);
+          } catch {
+            // Ignore if already removed.
+          }
+        }
+        const humanText =
+          data.totpProvisioning !== undefined
+            ? [
+                `Enrolled TOTP step-up factor '${data.factor.label}' (${data.factor.id})`,
+                `  otpauth URI: ${data.totpProvisioning.otpauthUri}`,
+              ].join('\n') + '\n'
+            : undefined;
+        return emitSuccess(data, humanText);
+      }
+
+      if (action === 'revoke') {
+        assertAllowedFlags(parsed, 'stepup revoke');
+        const factorId = requireTargetId(parsed, ['id'], 2, 'factorId');
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'stepup:revoke',
+          { factorId },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
+        }
+        const data = await client.revokeStepUpFactor(factorId, stepUpRes.stepUp);
         return emitSuccess(data);
       }
 
@@ -1096,7 +2089,7 @@ export async function runOwnerCli(
     }
 
     // ------------------------------------------------------------------------
-    // account add | update | list | link | unlink
+    // account add | update | identity | list | link | unlink
     // ------------------------------------------------------------------------
     if (group === 'account') {
       if (action === 'add') {
@@ -1122,7 +2115,7 @@ export async function runOwnerCli(
 
       if (action === 'update') {
         assertAllowedFlags(parsed, 'account update');
-        const accountId = requireFlag(parsed, 'account');
+        const accountId = requireTargetId(parsed, ['account'], 2, 'accountId');
         const displayNameRaw = getFlag(parsed, 'display-name');
         const displayName = displayNameRaw !== undefined ? displayNameRaw.trim() : undefined;
         if (displayNameRaw !== undefined && displayName === '') {
@@ -1133,12 +2126,40 @@ export async function runOwnerCli(
         const roleRaw = getFlag(parsed, 'role');
         const role =
           roleRaw !== undefined ? normalizeAccountRole(roleRaw.trim() as AccountRole) : undefined;
-        if (displayName === undefined && role === undefined) {
+        const readModeRaw = getFlag(parsed, 'read-mode');
+        const readMode: AccountReadMode | undefined =
+          readModeRaw !== undefined
+            ? normalizeAccountReadMode(readModeRaw.trim() as AccountReadMode)
+            : undefined;
+        const allowUnresolvedLidAutoAlias = parseOptionalBoolFlag(
+          parsed,
+          'allow-unresolved-lid-auto-alias',
+        );
+        const purgeAutoAliases = parsed.booleans.has('purge-auto-aliases') ? true : undefined;
+
+        if (
+          displayName === undefined &&
+          role === undefined &&
+          readMode === undefined &&
+          allowUnresolvedLidAutoAlias === undefined &&
+          purgeAutoAliases === undefined
+        ) {
           throw new GatewayError(
             'ERR_VALIDATION',
-            'account update requires at least one of --display-name or --role',
+            'account update requires at least one of --display-name, --role, --read-mode, --allow-unresolved-lid-auto-alias, or --purge-auto-aliases',
           );
         }
+
+        const isWideningOrDestructive =
+          readMode === 'all_except_blacklist' ||
+          allowUnresolvedLidAutoAlias === true ||
+          purgeAutoAliases === true ||
+          role !== undefined;
+
+        const isStrictlyNarrowing =
+          !isWideningOrDestructive &&
+          displayName === undefined &&
+          (readMode === 'whitelist' || allowUnresolvedLidAutoAlias === false);
 
         const canonicalParams: Record<string, unknown> = { accountId };
         if (displayName !== undefined) {
@@ -1147,32 +2168,107 @@ export async function runOwnerCli(
         if (role !== undefined) {
           canonicalParams.role = role;
         }
+        if (readMode !== undefined) {
+          canonicalParams.readMode = readMode;
+        }
+        if (allowUnresolvedLidAutoAlias !== undefined) {
+          canonicalParams.allowUnresolvedLidAutoAlias = allowUnresolvedLidAutoAlias;
+        }
+        if (purgeAutoAliases !== undefined) {
+          canonicalParams.purgeAutoAliases = purgeAutoAliases;
+        }
+
+        let stepUp: OwnerStepUpCredential | undefined;
+        if (!isStrictlyNarrowing) {
+          const stepUpRes = await resolveStepUpCredential(
+            client,
+            parsed,
+            'account:update',
+            canonicalParams,
+            stepUpCtx,
+          );
+          if (stepUpRes.kind !== 'credential') {
+            return emitStepUpPending(stepUpRes);
+          }
+          stepUp = stepUpRes.stepUp;
+        }
+
+        const data = await client.updateAccount(accountId, {
+          ...(displayName !== undefined ? { displayName } : {}),
+          ...(role !== undefined ? { role } : {}),
+          ...(readMode !== undefined ? { readMode } : {}),
+          ...(allowUnresolvedLidAutoAlias !== undefined
+            ? { allowUnresolvedLidAutoAlias }
+            : {}),
+          ...(purgeAutoAliases !== undefined ? { purgeAutoAliases } : {}),
+          ...(stepUp !== undefined ? { stepUp } : {}),
+        });
+        return emitSuccess(data);
+      }
+
+      if (action === 'identity') {
+        assertAllowedFlags(parsed, 'account identity');
+        const accountId = requireTargetId(parsed, ['account'], 2, 'accountId');
+        const pnJidRaw = getFlag(parsed, 'pn-jid');
+        const lidJidRaw = getFlag(parsed, 'lid-jid');
+        const statusRaw = getFlag(parsed, 'status');
+        const pnJid =
+          pnJidRaw !== undefined
+            ? pnJidRaw.trim() === 'null'
+              ? null
+              : normalizeJid(pnJidRaw)
+            : undefined;
+        const lidJid =
+          lidJidRaw !== undefined
+            ? lidJidRaw.trim() === 'null'
+              ? null
+              : normalizeJid(lidJidRaw)
+            : undefined;
+        let status: AccountStatus | undefined;
+        if (statusRaw !== undefined) {
+          const parsedStatus = AccountStatusSchema.safeParse(statusRaw.trim());
+          if (!parsedStatus.success) {
+            throw new GatewayError('ERR_VALIDATION', `Invalid --status '${statusRaw}'`, {
+              field: 'status',
+            });
+          }
+          status = parsedStatus.data;
+        }
+        if (pnJid === undefined && lidJid === undefined && status === undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'account identity requires at least one of --pn-jid, --lid-jid, or --status',
+          );
+        }
+
+        const canonicalParams: Record<string, unknown> = { accountId };
+        if (pnJid !== undefined) {
+          canonicalParams.pnJid = pnJid;
+        }
+        if (lidJid !== undefined) {
+          canonicalParams.lidJid = lidJid;
+        }
+        if (status !== undefined) {
+          canonicalParams.status = status;
+        }
 
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
-          'account:update',
+          'account:identity',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
-        const body: Record<string, unknown> = {};
-        if (displayName !== undefined) {
-          body.displayName = displayName;
-        }
-        if (role !== undefined) {
-          body.role = role;
-        }
-        if (stepUpRes.stepUp !== undefined) {
-          body.stepUp = stepUpRes.stepUp;
-        }
-
-        const data = await client.patch(
-          `/owner/accounts/${encodeURIComponent(accountId)}`,
-          body,
-        );
+        const data = await client.updateAccountIdentity(accountId, {
+          ...(pnJid !== undefined ? { pnJid } : {}),
+          ...(lidJid !== undefined ? { lidJid } : {}),
+          ...(status !== undefined ? { status } : {}),
+          ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
+        });
         return emitSuccess(data);
       }
 
@@ -1202,9 +2298,10 @@ export async function runOwnerCli(
           parsed,
           'account:link',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         if (mode === 'pairing_code') {
@@ -1252,11 +2349,15 @@ export async function runOwnerCli(
       if (action === 'unlink') {
         assertAllowedFlags(parsed, 'account unlink');
         const accountId = requireFlag(parsed, 'account');
-        const stepUpRes = await resolveStepUpCredential(client, parsed, 'account:unlink', {
-          accountId,
-        });
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'account:unlink',
+          { accountId },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
         const data = await client.post(`/owner/accounts/${encodeURIComponent(accountId)}/unlink`, {
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
@@ -1265,6 +2366,138 @@ export async function runOwnerCli(
       }
 
       throw new GatewayError('ERR_VALIDATION', `Unknown account subcommand '${String(action)}'`);
+    }
+
+    // ------------------------------------------------------------------------
+    // blacklist add | list | remove
+    // ------------------------------------------------------------------------
+    if (group === 'blacklist') {
+      if (action === 'add') {
+        assertAllowedFlags(parsed, 'blacklist add');
+        const accountId = requireFlag(parsed, 'account');
+        const rawJids = parseOptionalNonEmptyFlagList(parsed, 'jid');
+        const jids = rawJids !== undefined ? rawJids.map((j) => normalizeJid(j)) : undefined;
+        const aliasId = getOptionalAliasFlag(parsed, 'alias', 'alias-id');
+        if (jids === undefined && aliasId === undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'blacklist add requires at least one of --jid or --alias',
+            { fields: ['jid', 'alias'] },
+          );
+        }
+        const scopeRaw = requireFlag(parsed, 'scope');
+        const parsedScope = BlacklistScopeSchema.safeParse(scopeRaw);
+        if (!parsedScope.success) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Invalid --scope '${scopeRaw}': expected 'read', 'write', or 'both'`,
+            { field: 'scope' },
+          );
+        }
+        const scope: BlacklistScope = parsedScope.data;
+        const tokenId = getOptionalAliasFlag(parsed, 'token', 'token-id');
+        const reason = getFlag(parsed, 'reason');
+        if (reason !== undefined && reason.length > 256) {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --reason must be <= 256 characters', {
+            field: 'reason',
+          });
+        }
+        const purge = parsed.booleans.has('purge');
+        if (purge && tokenId !== undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Cannot purge account history for a token-scoped blacklist',
+            { fields: ['purge', 'token'] },
+          );
+        }
+
+        let stepUp: OwnerStepUpCredential | undefined;
+        if (purge) {
+          const canonicalParams: Record<string, unknown> = {
+            accountId,
+            scope,
+            purge: true,
+          };
+          if (aliasId !== undefined) {
+            canonicalParams.aliasId = aliasId;
+          }
+          if (jids !== undefined) {
+            canonicalParams.jids = jids;
+          }
+          if (reason !== undefined) {
+            canonicalParams.reason = reason;
+          }
+          const stepUpRes = await resolveStepUpCredential(
+            client,
+            parsed,
+            'blacklist:purge',
+            canonicalParams,
+            stepUpCtx,
+          );
+          if (stepUpRes.kind !== 'credential') {
+            return emitStepUpPending(stepUpRes);
+          }
+          stepUp = stepUpRes.stepUp;
+        }
+
+        const data = await client.addBlacklist({
+          accountId,
+          scope,
+          ...(tokenId !== undefined ? { tokenId } : {}),
+          ...(aliasId !== undefined ? { aliasId } : {}),
+          ...(jids !== undefined ? { jids } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+          ...(purge ? { purge: true } : {}),
+          ...(stepUp !== undefined ? { stepUp } : {}),
+        });
+        return emitSuccess(data);
+      }
+
+      if (action === 'list') {
+        assertAllowedFlags(parsed, 'blacklist list');
+        const accountId = getFlag(parsed, 'account');
+        const tokenId = getOptionalAliasFlag(parsed, 'token', 'token-id');
+        const scopeRaw = getFlag(parsed, 'scope');
+        let scope: BlacklistScope | undefined;
+        if (scopeRaw !== undefined) {
+          const parsedScope = BlacklistScopeSchema.safeParse(scopeRaw);
+          if (!parsedScope.success) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              `Invalid --scope '${scopeRaw}': expected 'read', 'write', or 'both'`,
+              { field: 'scope' },
+            );
+          }
+          scope = parsedScope.data;
+        }
+        const includeRevoked = parsed.booleans.has('include-revoked');
+        const data = await client.listBlacklists({
+          ...(accountId !== undefined ? { accountId } : {}),
+          ...(tokenId !== undefined ? { tokenId: tokenId === 'null' ? null : tokenId } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(includeRevoked ? { includeRevoked: true } : {}),
+        });
+        return emitSuccess(data);
+      }
+
+      if (action === 'remove') {
+        assertAllowedFlags(parsed, 'blacklist remove');
+        const blacklistId = requireTargetId(parsed, ['id'], 2, 'blacklistId');
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'blacklist:remove',
+          { blacklistId },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
+        }
+        const data = await client.revokeBlacklist(blacklistId, stepUpRes.stepUp);
+        return emitSuccess(data);
+      }
+
+      throw new GatewayError('ERR_VALIDATION', `Unknown blacklist subcommand '${String(action)}'`);
     }
 
     // ------------------------------------------------------------------------
@@ -1322,9 +2555,10 @@ export async function runOwnerCli(
           parsed,
           'group:create',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.post('/owner/groups', {
@@ -1397,9 +2631,10 @@ export async function runOwnerCli(
           parsed,
           'alias:add',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.post('/owner/aliases', {
@@ -1447,9 +2682,10 @@ export async function runOwnerCli(
           parsed,
           'alias:update',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const body: Record<string, unknown> = {};
@@ -1482,11 +2718,15 @@ export async function runOwnerCli(
       if (action === 'remove') {
         assertAllowedFlags(parsed, 'alias remove');
         const aliasId = requireFlag(parsed, 'id');
-        const stepUpRes = await resolveStepUpCredential(client, parsed, 'alias:remove', {
-          aliasId,
-        });
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'alias:remove',
+          { aliasId },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
         const data = await client.delete(`/owner/aliases/${encodeURIComponent(aliasId)}`, {
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
@@ -1527,9 +2767,10 @@ export async function runOwnerCli(
           parsed,
           'policy:set',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.put(`/owner/policies/${encodeURIComponent(accountId)}`, {
@@ -1600,9 +2841,10 @@ export async function runOwnerCli(
           parsed,
           'mandate:create',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.post<OwnerMandateMutationResponse>('/owner/mandates', {
@@ -1672,9 +2914,10 @@ export async function runOwnerCli(
           parsed,
           'mandate:renew',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const body: Record<string, unknown> = { expiresAt };
@@ -1764,14 +3007,258 @@ export async function runOwnerCli(
     }
 
     // ------------------------------------------------------------------------
-    // token issue | list | revoke
+    // elevation grant | list | revoke (JIT Scoped Elevation Grants)
+    // ------------------------------------------------------------------------
+    if (group === 'elevation') {
+      if (action === 'grant') {
+        assertAllowedFlags(parsed, 'elevation grant');
+        const accountId = requireFlag(parsed, 'account');
+        const tokenId = getOptionalAliasFlag(parsed, 'token', 'token-id');
+        if (tokenId === undefined) {
+          throw new GatewayError('ERR_VALIDATION', 'Missing required flag --token', {
+            field: 'token',
+          });
+        }
+        const rawActions = getFlagList(parsed, 'actions');
+        if (rawActions.length === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'Provide at least one action via --actions', {
+            field: 'actions',
+          });
+        }
+        const actions: ElevationAction[] = rawActions.map((act) => {
+          const parsedAct = ElevationActionSchema.safeParse(act);
+          if (!parsedAct.success) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              `Invalid elevation action '${act}': expected send:text, send:menu, or send:media`,
+              { field: 'actions' },
+            );
+          }
+          return parsedAct.data;
+        });
+
+        const ttlRaw = getFlag(parsed, 'ttl');
+        const expiresRaw = getOptionalAliasFlag(parsed, 'expires-at', 'expires');
+        const challengeIdFlag = getOptionalAliasFlag(
+          parsed,
+          'stepup-challenge-id',
+          'stepup-challenge',
+        );
+        if (ttlRaw !== undefined && expiresRaw !== undefined) {
+          throw new GatewayError('ERR_VALIDATION', 'Cannot combine --ttl and --expires-at', {
+            fields: ['ttl', 'expires-at'],
+          });
+        }
+        let expiresAt: string;
+        if (challengeIdFlag !== undefined) {
+          if (ttlRaw !== undefined) {
+            // Still validate --ttl syntax if provided on phase-2 replay.
+            parseElevationTtlSeconds(ttlRaw);
+          }
+          // #15 / R2-4: In manual phase 2, fetch GET /owner/stepup/challenges/:id so we reuse
+          // the challenge's bound params.expiresAt (noting on stderr when --ttl was passed)
+          // and reject any conflicting explicit --expires-at value.
+          let boundExpiresAt: string | undefined;
+          try {
+            const challengeDetails = await client.getStepUpChallenge(challengeIdFlag);
+            if (
+              challengeDetails.operation === 'elevation:grant' &&
+              typeof challengeDetails.params === 'object' &&
+              challengeDetails.params !== null &&
+              !Array.isArray(challengeDetails.params)
+            ) {
+              const rawBound = (challengeDetails.params as Record<string, unknown>).expiresAt;
+              if (typeof rawBound === 'string' && rawBound.trim().length > 0) {
+                boundExpiresAt = rawBound.trim();
+              }
+            }
+          } catch {
+            // Fall through to explicit --expires-at / TTL computation if challenge lookup fails.
+          }
+          if (expiresRaw !== undefined) {
+            const trimmedExpires = expiresRaw.trim();
+            if (boundExpiresAt !== undefined && trimmedExpires !== boundExpiresAt) {
+              throw new GatewayError(
+                'ERR_VALIDATION',
+                `Explicit --expires-at '${trimmedExpires}' does not match bound challenge expiresAt '${boundExpiresAt}'`,
+                { field: 'expires-at', boundExpiresAt },
+              );
+            }
+            expiresAt = trimmedExpires;
+          } else if (boundExpiresAt !== undefined) {
+            if (ttlRaw !== undefined) {
+              stderr(
+                `Note: Using bound expiresAt '${boundExpiresAt}' from step-up challenge '${challengeIdFlag}' (ignoring --ttl ${ttlRaw}).\n`,
+              );
+            }
+            expiresAt = boundExpiresAt;
+          } else if (ttlRaw !== undefined) {
+            expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
+          } else {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Missing required flag --ttl (5m..60m) or --expires-at <iso>',
+              { field: 'ttl' },
+            );
+          }
+        } else if (expiresRaw !== undefined) {
+          expiresAt = expiresRaw.trim();
+        } else if (ttlRaw !== undefined) {
+          expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
+        } else {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Missing required flag --ttl (5m..60m) or --expires-at <iso>',
+            { field: 'ttl' },
+          );
+        }
+
+        const budgetTotal = parseIntFlag(parsed, 'budget');
+        if (budgetTotal === undefined || budgetTotal < 1 || budgetTotal > MAX_ELEVATION_BUDGET) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Flag --budget must be an integer between 1 and ${MAX_ELEVATION_BUDGET}`,
+            { field: 'budget' },
+          );
+        }
+
+        const reason = requireFlag(parsed, 'reason');
+        if (reason.length > 256) {
+          throw new GatewayError('ERR_VALIDATION', 'Flag --reason must be 1..256 characters', {
+            field: 'reason',
+          });
+        }
+
+        const targetModeRaw = getFlag(parsed, 'target-mode') ?? 'whitelist';
+        const parsedTargetMode = ElevationTargetModeSchema.safeParse(targetModeRaw);
+        if (!parsedTargetMode.success) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Invalid --target-mode '${targetModeRaw}': expected 'whitelist' or 'all_except_blacklist'`,
+            { field: 'target-mode' },
+          );
+        }
+        const targetMode: ElevationTargetMode = parsedTargetMode.data;
+        const aliasIds = getFlagList(parsed, 'aliases');
+
+        const approvalRaw = getOptionalAliasFlag(parsed, 'approval', 'approval-mode') ?? 'required';
+        const parsedApproval = MandateApprovalModeSchema.safeParse(approvalRaw);
+        if (!parsedApproval.success) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Invalid --approval '${approvalRaw}': expected 'required' or 'auto'`,
+            { field: 'approval' },
+          );
+        }
+        const approvalMode: MandateApprovalMode = parsedApproval.data;
+
+        const rateLimit = parseElevationRateLimitFlags(parsed);
+        const allowMultiAliasPersonal = parsed.booleans.has('allow-multi-alias-personal')
+          ? true
+          : undefined;
+        const allowUnthrottledPersonal = parsed.booleans.has('allow-unthrottled-personal')
+          ? true
+          : undefined;
+
+        const canonicalParams: Record<string, unknown> = {
+          accountId,
+          tokenId,
+          actions,
+          targetMode,
+          aliasIds,
+          budgetTotal,
+          approvalMode,
+          reason,
+          expiresAt,
+        };
+        if (rateLimit !== undefined) {
+          canonicalParams.rateLimit = rateLimit;
+        }
+        if (allowMultiAliasPersonal !== undefined) {
+          canonicalParams.allowMultiAliasPersonal = allowMultiAliasPersonal;
+        }
+        if (allowUnthrottledPersonal !== undefined) {
+          canonicalParams.allowUnthrottledPersonal = allowUnthrottledPersonal;
+        }
+
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'elevation:grant',
+          canonicalParams,
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(
+            stepUpRes,
+            stepUpRes.kind === 'passkey_pending'
+              ? {
+                  boundExpiresAt: expiresAt,
+                  rerunCommand: buildElevationGrantRerunCommand(
+                    argv,
+                    stepUpRes.challenge.challengeId,
+                    expiresAt,
+                  ),
+                }
+              : undefined,
+          );
+        }
+
+        const data = await client.grantElevation({
+          accountId,
+          tokenId,
+          actions,
+          targetMode,
+          aliasIds,
+          budgetTotal,
+          ...(rateLimit !== undefined ? { rateLimit } : {}),
+          approvalMode,
+          reason,
+          expiresAt,
+          ...(allowMultiAliasPersonal !== undefined ? { allowMultiAliasPersonal } : {}),
+          ...(allowUnthrottledPersonal !== undefined ? { allowUnthrottledPersonal } : {}),
+          ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
+        });
+        if (data.warnings !== undefined && data.warnings.length > 0) {
+          for (const warning of data.warnings) {
+            stderr(`Warning: ${warning}\n`);
+          }
+        }
+        return emitSuccess(data);
+      }
+
+      if (action === 'list') {
+        assertAllowedFlags(parsed, 'elevation list');
+        const accountId = getFlag(parsed, 'account');
+        const tokenId = getOptionalAliasFlag(parsed, 'token', 'token-id');
+        const includeInactive = parsed.booleans.has('include-inactive');
+        const data = await client.listElevations({
+          ...(accountId !== undefined ? { accountId } : {}),
+          ...(tokenId !== undefined ? { tokenId } : {}),
+          includeInactive,
+        });
+        return emitSuccess(data);
+      }
+
+      if (action === 'revoke') {
+        assertAllowedFlags(parsed, 'elevation revoke');
+        const grantId = requireTargetId(parsed, ['id'], 2, 'grantId');
+        const data = await client.revokeElevation(grantId);
+        return emitSuccess(data);
+      }
+
+      throw new GatewayError('ERR_VALIDATION', `Unknown elevation subcommand '${String(action)}'`);
+    }
+
+    // ------------------------------------------------------------------------
+    // token issue | tier | list | revoke
     // ------------------------------------------------------------------------
     if (group === 'token') {
       if (action === 'issue') {
         assertAllowedFlags(parsed, 'token issue');
         const name = getFlag(parsed, 'name') ?? 'agent-token';
         const accountIds = getFlagList(parsed, 'account');
-        const scopes = getFlagList(parsed, 'scope');
+        const rawScopes = getFlagList(parsed, 'scope');
         const expiresAt = getFlag(parsed, 'expires') ?? null;
         const readAliasIds = parseOptionalNonEmptyFlagList(parsed, 'read-aliases');
         const identityAliasIds = parseOptionalNonEmptyFlagList(parsed, 'identity-aliases');
@@ -1782,9 +3269,31 @@ export async function runOwnerCli(
           });
         }
 
-        if (scopes.length === 0) {
+        if (rawScopes.length === 0) {
           throw new GatewayError('ERR_VALIDATION', 'Provide at least one scope via --scope');
         }
+        const scopes: TokenScope[] = rawScopes.map((s) => {
+          const parsedScope = TokenScopeSchema.safeParse(s);
+          if (!parsedScope.success) {
+            throw new GatewayError('ERR_VALIDATION', `Invalid scope '${s}'`, { field: 'scope' });
+          }
+          return parsedScope.data;
+        });
+
+        const tierRaw = getFlag(parsed, 'tier');
+        let permissionTier: PermissionTier | undefined;
+        if (tierRaw !== undefined) {
+          const parsedTier = PermissionTierSchema.safeParse(tierRaw.trim());
+          if (!parsedTier.success) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              `Invalid --tier '${tierRaw}': expected L0, L1, L2, L3, or L4`,
+              { field: 'tier' },
+            );
+          }
+          permissionTier = parsedTier.data;
+        }
+        const revealTokens = parsed.booleans.has('reveal-tokens') ? true : undefined;
 
         const canonicalParams: Record<string, unknown> = { name, accountIds, scopes, expiresAt };
         if (readAliasIds !== undefined) {
@@ -1796,18 +3305,33 @@ export async function runOwnerCli(
         if (replacesTokenId !== undefined) {
           canonicalParams.replacesTokenId = replacesTokenId;
         }
+        if (permissionTier !== undefined) {
+          canonicalParams.permissionTier = permissionTier;
+        }
+        if (revealTokens !== undefined) {
+          canonicalParams.revealTokens = revealTokens;
+        }
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
           'token:issue',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
-        const data = await client.post<Record<string, unknown>>('/owner/tokens', {
-          ...canonicalParams,
+        const data = await client.issueToken({
+          name,
+          accountIds,
+          scopes,
+          expiresAt,
+          ...(readAliasIds !== undefined ? { readAliasIds } : {}),
+          ...(identityAliasIds !== undefined ? { identityAliasIds } : {}),
+          ...(replacesTokenId !== undefined ? { replacesTokenId } : {}),
+          ...(permissionTier !== undefined ? { permissionTier } : {}),
+          ...(revealTokens !== undefined ? { revealTokens } : {}),
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
 
@@ -1819,6 +3343,56 @@ export async function runOwnerCli(
         }
 
         return emitSuccess({ ...data, warnings });
+      }
+
+      if (action === 'tier') {
+        assertAllowedFlags(parsed, 'token tier');
+        const tokenId = requireTargetId(parsed, ['id'], 2, 'tokenId');
+        const tierRaw = requireFlag(parsed, 'tier');
+        const parsedTier = PermissionTierSchema.safeParse(tierRaw);
+        if (!parsedTier.success) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Invalid --tier '${tierRaw}': expected L0, L1, L2, L3, or L4`,
+            { field: 'tier' },
+          );
+        }
+        const permissionTier = parsedTier.data;
+
+        let stepUp: OwnerStepUpCredential | undefined;
+        if (hasAnyStepUpFlags(parsed)) {
+          let needsStepUp = true;
+          try {
+            const listed = await client.get<{
+              readonly tokens: readonly { readonly id: string; readonly permissionTier?: PermissionTier | null }[];
+            }>('/owner/tokens');
+            const existing = listed.tokens.find((t) => t.id === tokenId);
+            if (existing !== undefined) {
+              needsStepUp =
+                resolvePermissionTierRank(existing.permissionTier) <
+                resolvePermissionTierRank(permissionTier);
+            }
+          } catch {
+            // Fall through to step-up resolution; broker enforces exact rules.
+          }
+
+          if (needsStepUp) {
+            const stepUpRes = await resolveStepUpCredential(
+              client,
+              parsed,
+              'token:update_tier',
+              { tokenId, permissionTier },
+              stepUpCtx,
+            );
+            if (stepUpRes.kind !== 'credential') {
+              return emitStepUpPending(stepUpRes);
+            }
+            stepUp = stepUpRes.stepUp;
+          }
+        }
+
+        const data = await client.updateTokenTier(tokenId, permissionTier, stepUp);
+        return emitSuccess(data);
       }
 
       if (action === 'list') {
@@ -1835,6 +3409,133 @@ export async function runOwnerCli(
       }
 
       throw new GatewayError('ERR_VALIDATION', `Unknown token subcommand '${String(action)}'`);
+    }
+
+    // ------------------------------------------------------------------------
+    // batch [--file <ops.json> | --json <raw>] | batch status <batchId>
+    // ------------------------------------------------------------------------
+    if (group === 'batch') {
+      if (action === 'status') {
+        assertAllowedFlags(parsed, 'batch status');
+        const batchId = requireTargetId(parsed, ['batch-id', 'id'], 2, 'batchId');
+        const data = await client.getBatchStatus(batchId);
+        return emitSuccess(data);
+      }
+
+      if (action !== undefined) {
+        throw new GatewayError('ERR_VALIDATION', `Unknown batch subcommand '${action}'`);
+      }
+
+      assertAllowedFlags(parsed, 'batch');
+      const filePath = getFlag(parsed, 'file');
+      const rawJsonFlag = getFlag(parsed, 'ops-json');
+      if (filePath !== undefined && rawJsonFlag !== undefined) {
+        throw new GatewayError('ERR_VALIDATION', 'Cannot combine --file with inline --json/--ops-json', {
+          fields: ['file', 'ops-json'],
+        });
+      }
+      if (filePath === undefined && rawJsonFlag === undefined) {
+        throw new GatewayError('ERR_VALIDATION', 'Provide batch operations via --file <ops.json> or --json <raw>');
+      }
+
+      let rawText: string;
+      if (filePath !== undefined) {
+        try {
+          rawText = readFileSync(filePath, 'utf8');
+        } catch (err) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Failed to read batch file '${filePath}': ${err instanceof Error ? err.message : 'read error'}`,
+            { field: 'file' },
+          );
+        }
+      } else {
+        rawText = rawJsonFlag ?? '';
+      }
+
+      let parsedPayload: unknown;
+      try {
+        parsedPayload = JSON.parse(rawText);
+      } catch {
+        throw new GatewayError('ERR_VALIDATION', 'Batch payload is not valid JSON');
+      }
+
+      const flagBatchId = getFlag(parsed, 'batch-id')?.trim();
+      const flagRevealTokens = parsed.booleans.has('reveal-tokens') ? true : undefined;
+
+      let operationsInput: unknown;
+      let batchId: string | undefined = flagBatchId;
+      let revealTokens: boolean | undefined = flagRevealTokens;
+
+      if (Array.isArray(parsedPayload)) {
+        operationsInput = parsedPayload;
+      } else if (typeof parsedPayload === 'object' && parsedPayload !== null) {
+        const rec = parsedPayload as Record<string, unknown>;
+        operationsInput = rec.operations;
+        if (typeof rec.batchId === 'string') {
+          if (batchId !== undefined && batchId !== rec.batchId) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'Conflicting batchId in payload and --batch-id flag',
+              { field: 'batch-id' },
+            );
+          }
+          batchId = rec.batchId;
+        }
+        if (typeof rec.revealTokens === 'boolean') {
+          revealTokens = revealTokens ?? rec.revealTokens;
+        }
+      } else {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Batch JSON must be an array of operations or an object with an operations array',
+        );
+      }
+
+      const validatedBody = OwnerBatchStepUpBodySchema.safeParse({
+        ...(batchId !== undefined ? { batchId } : {}),
+        operations: operationsInput,
+        ...(revealTokens !== undefined ? { revealTokens } : {}),
+      });
+      if (!validatedBody.success) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Invalid batch operations payload: ${validatedBody.error.issues[0]?.message ?? 'schema error'}`,
+          { field: 'operations' },
+        );
+      }
+
+      const operations: readonly BatchStepUpOperation[] = validatedBody.data.operations;
+      const canonicalParams: Record<string, unknown> = {
+        operations: operations.map((o) => ({ op: o.op, params: o.params })),
+      };
+      if (validatedBody.data.batchId !== undefined) {
+        canonicalParams.batchId = validatedBody.data.batchId;
+      }
+      if (validatedBody.data.revealTokens !== undefined) {
+        canonicalParams.revealTokens = validatedBody.data.revealTokens;
+      }
+
+      const stepUpRes = await resolveStepUpCredential(
+        client,
+        parsed,
+        'stepup:batch',
+        canonicalParams,
+        stepUpCtx,
+      );
+      if (stepUpRes.kind !== 'credential') {
+        return emitStepUpPending(stepUpRes);
+      }
+
+      const data = await client.executeBatch({
+        ...(validatedBody.data.batchId !== undefined ? { batchId: validatedBody.data.batchId } : {}),
+        operations,
+        ...(validatedBody.data.revealTokens !== undefined
+          ? { revealTokens: validatedBody.data.revealTokens }
+          : {}),
+        ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
+      });
+      return emitSuccess(data);
     }
 
     // ------------------------------------------------------------------------
@@ -1863,39 +3564,61 @@ export async function runOwnerCli(
 
       if (action === 'approve') {
         assertAllowedFlags(parsed, 'outbox approve');
-        const outboxId = requireFlag(parsed, 'id');
-        const stepUpRes = await resolveStepUpCredential(client, parsed, 'outbox:approve', {
-          outboxId,
-        });
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        const outboxId = requireTargetId(parsed, ['id'], 2, 'outboxId');
+
+        // M12: Always fetch and display target alias, action, and sanitized payloadPreview before confirming.
+        let previewItem: OwnerOutboxItemView | undefined;
+        try {
+          const pending = await client.listOutbox({ status: 'pending_approval', limit: 1000 });
+          previewItem = pending.items.find((item) => item.outboxId === outboxId);
+          if (previewItem === undefined) {
+            const all = await client.listOutbox({ limit: 1000 });
+            previewItem = all.items.find((item) => item.outboxId === outboxId);
+          }
+        } catch {
+          // Allow approve request to surface transport or broker errors directly.
         }
-        const data = await client.post(`/owner/outbox/${encodeURIComponent(outboxId)}/approve`, {
-          ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
-        });
+        if (previewItem !== undefined) {
+          stderr(formatOutboxApprovalPreview(previewItem));
+        }
+
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'outbox:approve',
+          { outboxId },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
+        }
+        const data = await client.approveOutbox(outboxId, stepUpRes.stepUp);
         return emitSuccess(data);
       }
 
       if (action === 'reject') {
         assertAllowedFlags(parsed, 'outbox reject');
-        const outboxId = requireFlag(parsed, 'id');
+        const outboxId = requireTargetId(parsed, ['id'], 2, 'outboxId');
         const data = await client.post(`/owner/outbox/${encodeURIComponent(outboxId)}/reject`, {});
         return emitSuccess(data);
       }
 
       if (action === 'resolve') {
         assertAllowedFlags(parsed, 'outbox resolve');
-        const outboxId = requireFlag(parsed, 'id');
+        const outboxId = requireTargetId(parsed, ['id'], 2, 'outboxId');
         const status = requireFlag(parsed, 'status');
         if (status !== 'delivered' && status !== 'failed') {
           throw new GatewayError('ERR_VALIDATION', "outbox resolve --status must be 'delivered' or 'failed'");
         }
-        const stepUpRes = await resolveStepUpCredential(client, parsed, 'outbox:resolve', {
-          outboxId,
-          status,
-        });
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'outbox:resolve',
+          { outboxId, status },
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
         const data = await client.post(`/owner/outbox/${encodeURIComponent(outboxId)}/resolve`, {
           status,
@@ -1938,15 +3661,23 @@ export async function runOwnerCli(
         }
 
         const sha256 = createHash('sha256').update(bytes).digest('hex');
-        const canonicalParams = { accountId, mimeType, fileName, sha256 };
+        const canonicalParams = {
+          accountId,
+          tokenId: tokenId ?? 'owner',
+          mimeType,
+          fileName,
+          sha256,
+          sizeBytes: bytes.byteLength,
+        };
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
           'media:stage',
           canonicalParams,
+          stepUpCtx,
         );
-        if (stepUpRes.kind === 'oob_sent') {
-          return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
         }
 
         const data = await client.post('/owner/media/stage', {
@@ -2011,11 +3742,15 @@ export async function runOwnerCli(
     if (group === 'backup') {
       assertAllowedFlags(parsed, 'backup');
       const filename = validateBackupFilenameClient(requireFlag(parsed, 'out'));
-      const stepUpRes = await resolveStepUpCredential(client, parsed, 'backup:create', {
-        filename,
-      });
-      if (stepUpRes.kind === 'oob_sent') {
-        return emitSuccess({ status: 'challenge_sent', challenge: stepUpRes.challenge });
+      const stepUpRes = await resolveStepUpCredential(
+        client,
+        parsed,
+        'backup:create',
+        { filename },
+        stepUpCtx,
+      );
+      if (stepUpRes.kind !== 'credential') {
+        return emitStepUpPending(stepUpRes);
       }
       const data = await client.post('/owner/backup', {
         filename,

@@ -1,14 +1,35 @@
 import {
+  AUTO_ALIAS_PREFIX,
+  ElevationActionSchema,
+  ElevationRateLimitSchema,
+  ElevationTargetModeSchema,
   GatewayError,
+  MAX_ELEVATION_BUDGET,
+  MAX_ELEVATION_PENDING_APPROVAL_TTL_MS,
+  MAX_ELEVATION_RATE_COUNT,
+  MAX_ELEVATION_RATE_PERIOD_SECONDS,
+  MAX_ELEVATION_TTL_SECONDS,
   MAX_MANDATE_RATE_COUNT,
   MAX_MANDATE_RATE_PERIOD_SECONDS,
   MAX_MANDATE_TTL_DAYS,
+  MIN_ELEVATION_RATE_PERIOD_SECONDS,
+  MIN_ELEVATION_TTL_SECONDS,
+  MIN_ELEVATION_TTL_SKEW_SECONDS,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
+  MandateApprovalModeSchema,
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
+  getJidKind,
   normalizeAccountRole,
+  normalizeJid,
+  type AccountReadMode,
   type AccountRole,
+  type AliasSource,
   type AliasType,
+  type ElevationAction,
+  type ElevationGrant,
+  type ElevationRateLimit,
+  type ElevationTargetMode,
   type ErrorCode,
   type Mandate,
   type MandateAction,
@@ -19,6 +40,7 @@ import {
   type OutboxApprovalReason,
   type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
+import { createHmac } from 'node:crypto';
 import {
   assertNotSelfChat,
   assertNotSelfChatJids,
@@ -30,16 +52,107 @@ import {
   assertTokenActive,
   assertTokenScopeForTool,
   createOracleFreeForbiddenError,
-  isToolAuthorizedByScopes,
+  isToolAuthorizedByToken,
   type PolicyTokenRecord,
 } from './tokens.js';
 
 export interface PolicyAccountRecord {
   readonly id: string;
   readonly role?: AccountRole;
+  readonly readMode?: AccountReadMode;
   readonly policyProfiles: readonly PolicyProfile[];
   readonly pnJid: string | null;
   readonly lidJid: string | null;
+}
+
+const HMAC_HEX_KEY_REGEX = /^[0-9a-fA-F]{32,}$/;
+const DEFAULT_AUTO_ALIAS_HEX_LENGTH = 12;
+const MIN_AUTO_ALIAS_HEX_LENGTH = 12;
+const MAX_AUTO_ALIAS_HEX_LENGTH = 64;
+const ORACLE_FREE_WRITE_DENIED_MESSAGE =
+  'Target must be a registered alias belonging to the account (raw JIDs are forbidden)';
+
+/**
+ * Computes a deterministic, irreversible auto-alias name bound to the broker's secret HMAC key:
+ * `auto_<hex-slice of HMAC-SHA256(brokerHmacKey, accountId + "\0" + normalizedJid)>` (H4/R13).
+ */
+export function computeAutoAliasName(
+  brokerHmacKeyHex: string,
+  accountId: string,
+  normalizedJid: string,
+  hexLength: number = DEFAULT_AUTO_ALIAS_HEX_LENGTH,
+): string {
+  if (brokerHmacKeyHex.length % 2 !== 0 || !HMAC_HEX_KEY_REGEX.test(brokerHmacKeyHex)) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'brokerHmacKeyHex must be a valid even-length hex string of at least 16 bytes',
+      { field: 'brokerHmacKeyHex' },
+    );
+  }
+  if (accountId.trim().length === 0) {
+    throw new GatewayError('ERR_VALIDATION', 'accountId must be a non-empty string', {
+      field: 'accountId',
+    });
+  }
+  if (
+    !Number.isInteger(hexLength) ||
+    hexLength < MIN_AUTO_ALIAS_HEX_LENGTH ||
+    hexLength > MAX_AUTO_ALIAS_HEX_LENGTH
+  ) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `hexLength must be an integer between ${MIN_AUTO_ALIAS_HEX_LENGTH} and ${MAX_AUTO_ALIAS_HEX_LENGTH}`,
+      { field: 'hexLength', min: MIN_AUTO_ALIAS_HEX_LENGTH, max: MAX_AUTO_ALIAS_HEX_LENGTH },
+    );
+  }
+  const canonicalJid = normalizeJid(normalizedJid);
+  const digest = createHmac('sha256', Buffer.from(brokerHmacKeyHex, 'hex'))
+    .update(`${accountId}\0${canonicalJid}`, 'utf8')
+    .digest('hex');
+  return `${AUTO_ALIAS_PREFIX}${digest.slice(0, hexLength)}`;
+}
+
+/**
+ * Enforces the C5/M3 JID domain allowlist for `all_except_blacklist` auto-alias creation:
+ * strictly allows `@s.whatsapp.net`, `@lid`, and `@g.us`, rejecting `@broadcast`,
+ * `@newsletter`, `@call`, and any unknown or malformed JID.
+ */
+export function isAutoAliasAllowedJid(jid: string): boolean {
+  try {
+    const kind = getJidKind(jid);
+    return kind === 'pn' || kind === 'lid' || kind === 'group';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Evaluates the C2 self-identity precondition for `all_except_blacklist` auto-aliasing:
+ * auto-aliasing is enabled strictly when `readMode === 'all_except_blacklist'` AND both
+ * `account.pnJid` and `account.lidJid` are known.
+ */
+export function isAccountAutoAliasEligible(
+  account: Pick<PolicyAccountRecord, 'pnJid' | 'lidJid'> & {
+    readonly readMode?: AccountReadMode;
+  },
+): { readonly enabled: boolean; readonly disabledReason: 'missing_self_identity' | null } {
+  if (account.readMode !== 'all_except_blacklist') {
+    return { enabled: false, disabledReason: null };
+  }
+  const hasPn = typeof account.pnJid === 'string' && account.pnJid.trim().length > 0;
+  const hasLid = typeof account.lidJid === 'string' && account.lidJid.trim().length > 0;
+  if (!hasPn || !hasLid) {
+    return { enabled: false, disabledReason: 'missing_self_identity' };
+  }
+  return { enabled: true, disabledReason: null };
+}
+
+/**
+ * Returns the oracle-free `ERR_POLICY_DENIED` error used identically for missing aliases,
+ * cross-account aliases, and write-blacklisted aliases (M4).
+ */
+export function createOracleFreeWriteDeniedError(): GatewayError {
+  return new GatewayError('ERR_POLICY_DENIED', ORACLE_FREE_WRITE_DENIED_MESSAGE);
 }
 
 export const PERSONAL_ACCOUNT_WARNING_CODES = [
@@ -103,6 +216,7 @@ export interface PolicyAliasRecord {
   readonly jid: string;
   readonly altJids?: readonly string[];
   readonly allowlisted: boolean;
+  readonly source?: AliasSource;
 }
 
 export interface MandateRateLimitInput {
@@ -145,10 +259,14 @@ export interface EvaluateSendPolicyInput {
   readonly policy?: AccountPolicyConfig | null;
   readonly mandates: readonly Mandate[];
   readonly requestedMandateId?: string;
+  readonly elevationGrants?: readonly ElevationGrant[];
+  readonly writeBlacklisted?: boolean;
   readonly senderAlias?: PolicyAliasRecord | null;
   readonly authorizedSenderAliasIds?: readonly string[];
   readonly mandateRateUsedInWindow?: number;
   readonly getMandateRateUsedInWindow?: (mandate: Mandate) => number;
+  readonly elevationRateUsedInWindow?: number;
+  readonly getElevationRateUsedInWindow?: (grant: ElevationGrant) => number;
   readonly now?: Date | string;
 }
 
@@ -157,6 +275,7 @@ export interface SendPolicyDecision {
   readonly initialStatus: 'pending_approval' | 'queued';
   readonly approvalReason?: OutboxApprovalReason;
   readonly mandateId: string | null;
+  readonly elevationGrantId?: string | null;
   readonly tainted: boolean;
 }
 
@@ -166,6 +285,7 @@ export interface EvaluateMediaStagePolicyInput {
   readonly account: PolicyAccountRecord | null;
   readonly policy?: AccountPolicyConfig | null;
   readonly mandates?: readonly Mandate[];
+  readonly elevationGrants?: readonly ElevationGrant[];
   readonly now?: Date | string;
 }
 
@@ -198,6 +318,9 @@ export interface OutboxReevaluationItem {
   readonly aliasId: string;
   readonly tokenId: string;
   readonly mandateId: string | null;
+  readonly elevationGrantId?: string | null;
+  readonly ownerApprovedAt?: string | null;
+  readonly createdAt?: string;
   readonly action: OutboxAction;
   readonly budgetDebited?: boolean;
 }
@@ -211,6 +334,9 @@ export interface ReevaluateOutboxAuthorizationInput {
   readonly policy?: AccountPolicyConfig | null;
   readonly mandate?: Mandate | null;
   readonly mandateRateUsedInWindow?: number;
+  readonly elevationGrant?: ElevationGrant | null;
+  readonly elevationRateUsedInWindow?: number;
+  readonly writeBlacklisted?: boolean;
   readonly now?: Date | string;
 }
 
@@ -668,6 +794,535 @@ export function assertMandateWithinRateLimit(
   }
 }
 
+export interface EvaluatePersonalElevationGuardrailsInput {
+  readonly accountRole?: AccountRole | null;
+  readonly targetMode: ElevationTargetMode;
+  readonly aliasIds: readonly string[];
+  readonly approvalMode?: MandateApprovalMode;
+  readonly rateLimit?: ElevationRateLimit | null;
+  readonly allowMultiAliasPersonal?: boolean;
+  readonly allowUnthrottledPersonal?: boolean;
+}
+
+export interface PersonalElevationGuardrailResult {
+  readonly accountRole: AccountRole;
+  readonly approvalMode: MandateApprovalMode;
+  readonly rateLimit: ElevationRateLimit | null;
+  readonly defaultRateLimitApplied: boolean;
+  readonly overridesUsed: {
+    readonly allowMultiAliasPersonal: boolean;
+    readonly allowUnthrottledPersonal: boolean;
+  };
+  readonly warnings: readonly PersonalAccountWarningCode[];
+}
+
+export interface ValidateElevationGrantCreateInput {
+  readonly account: PolicyAccountRecord;
+  readonly policy?: AccountPolicyConfig | null;
+  readonly token: PolicyTokenRecord;
+  readonly actions: readonly ElevationAction[];
+  readonly targetMode?: ElevationTargetMode;
+  readonly aliasIds?: readonly string[];
+  readonly budgetTotal: number;
+  readonly rateLimit?: MandateRateLimitInput | null;
+  readonly approvalMode?: MandateApprovalMode;
+  readonly reason: string;
+  readonly expiresAt: string;
+  readonly allowMultiAliasPersonal?: boolean;
+  readonly allowUnthrottledPersonal?: boolean;
+  readonly ttlReferenceNow?: Date | string;
+  readonly now?: Date | string;
+}
+
+export interface ValidatedElevationGrantCreatePolicy extends PersonalElevationGuardrailResult {
+  readonly actions: readonly ElevationAction[];
+  readonly targetMode: ElevationTargetMode;
+  readonly aliasIds: readonly string[];
+  readonly budgetTotal: number;
+  readonly reason: string;
+  readonly expiresAt: string;
+}
+
+export interface ResolveElevationApprovalDecisionInput {
+  readonly action: OutboxAction;
+  readonly aliasType: AliasType;
+  readonly tainted: boolean;
+  readonly targetMode: ElevationTargetMode;
+  readonly approvalMode: MandateApprovalMode;
+}
+
+const MIN_ELEVATION_TTL_MS = MIN_ELEVATION_TTL_SECONDS * 1000;
+const MIN_ELEVATION_TTL_SKEW_MS = MIN_ELEVATION_TTL_SKEW_SECONDS * 1000;
+const MAX_ELEVATION_TTL_MS = MAX_ELEVATION_TTL_SECONDS * 1000;
+
+function isElevationExpired(grant: Pick<ElevationGrant, 'expiresAt'>, nowMs: number): boolean {
+  const expiresMs = Date.parse(grant.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs <= nowMs;
+}
+
+function isAliasCoveredByElevationGrant(
+  grant: Pick<ElevationGrant, 'targetMode' | 'aliasIds'>,
+  alias: Pick<PolicyAliasRecord, 'id' | 'source'>,
+): boolean {
+  if (grant.targetMode === 'whitelist') {
+    return grant.aliasIds.includes(alias.id);
+  }
+  return alias.source === 'owner';
+}
+
+/**
+ * Evaluates formal `bot` vs `personal` account-role guardrails for JIT Elevation Grants (C1, H7):
+ * - Rejects `targetMode === 'all_except_blacklist'` with `approvalMode === 'auto'` unconditionally.
+ * - On `personal` accounts:
+ *   - Defaults rolling `rateLimit` to `5/3600s` when omitted; rejects explicit `null` unless
+ *     `allowUnthrottledPersonal === true`.
+ *   - Rejects multi-alias whitelist or `all_except_blacklist` unless `allowMultiAliasPersonal === true`.
+ */
+export function evaluatePersonalElevationGuardrails(
+  input: EvaluatePersonalElevationGuardrailsInput,
+): PersonalElevationGuardrailResult {
+  const accountRole = normalizeAccountRole(input.accountRole);
+  const approvalMode: MandateApprovalMode = input.approvalMode ?? 'required';
+
+  if (input.targetMode === 'all_except_blacklist' && approvalMode === 'auto') {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      "Elevation grants with targetMode 'all_except_blacklist' cannot use approvalMode 'auto'",
+      { fields: ['targetMode', 'approvalMode'] },
+    );
+  }
+
+  if (accountRole === 'bot') {
+    return {
+      accountRole,
+      approvalMode,
+      rateLimit: input.rateLimit ?? null,
+      defaultRateLimitApplied: false,
+      overridesUsed: {
+        allowMultiAliasPersonal: false,
+        allowUnthrottledPersonal: false,
+      },
+      warnings: [],
+    };
+  }
+
+  const isMultiTarget =
+    input.targetMode === 'all_except_blacklist' || input.aliasIds.length > 1;
+  if (isMultiTarget && input.allowMultiAliasPersonal !== true) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Personal accounts restrict elevation grants to a single whitelist alias by default; supply allowMultiAliasPersonal=true under step-up confirmation to override',
+      {
+        field: input.targetMode === 'all_except_blacklist' ? 'targetMode' : 'aliasIds',
+        accountRole: 'personal',
+        overrideFlag: 'allowMultiAliasPersonal',
+      },
+    );
+  }
+  const multiAliasOverrideUsed = isMultiTarget && input.allowMultiAliasPersonal === true;
+
+  let effectiveRateLimit: ElevationRateLimit | null;
+  let defaultRateLimitApplied = false;
+  let unthrottledOverrideUsed = false;
+
+  if (input.rateLimit === null) {
+    if (input.allowUnthrottledPersonal !== true) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Cannot create an unthrottled elevation grant on a personal account without allowUnthrottledPersonal=true under step-up confirmation',
+        {
+          field: 'rateLimit',
+          accountRole: 'personal',
+          overrideFlag: 'allowUnthrottledPersonal',
+        },
+      );
+    }
+    effectiveRateLimit = null;
+    unthrottledOverrideUsed = true;
+  } else if (input.rateLimit !== undefined) {
+    effectiveRateLimit = input.rateLimit;
+  } else if (input.allowUnthrottledPersonal === true) {
+    effectiveRateLimit = null;
+    unthrottledOverrideUsed = true;
+  } else {
+    effectiveRateLimit = { ...PERSONAL_DEFAULT_MANDATE_RATE_LIMIT };
+    defaultRateLimitApplied = true;
+  }
+
+  const warnings: PersonalAccountWarningCode[] = ['personal_account_mandate'];
+  if (approvalMode === 'auto') {
+    warnings.push('personal_account_auto_approval');
+  }
+  if (multiAliasOverrideUsed) {
+    warnings.push('personal_account_multi_alias_override');
+  }
+  if (unthrottledOverrideUsed) {
+    warnings.push('personal_account_unthrottled_override');
+  }
+
+  return {
+    accountRole,
+    approvalMode,
+    rateLimit: effectiveRateLimit,
+    defaultRateLimitApplied,
+    overridesUsed: {
+      allowMultiAliasPersonal: multiAliasOverrideUsed,
+      allowUnthrottledPersonal: unthrottledOverrideUsed,
+    },
+    warnings,
+  };
+}
+
+/**
+ * Validates JIT Elevation Grant creation inputs and enforces account/token/tier/scope/TTL/budget
+ * and `personal` account-role guardrails fail-closed (C1, H7).
+ */
+export function validateElevationGrantCreateInput(
+  input: ValidateElevationGrantCreateInput,
+): ValidatedElevationGrantCreatePolicy {
+  const nowMs = resolveNowMs(input.now);
+
+  const profiles = resolveEffectiveProfiles(input.account, input.policy);
+  assertProfilesValidAndWritable(profiles);
+
+  assertTokenActive(input.token, input.now);
+  if (!input.token.accountIds.includes(input.account.id)) {
+    throw new GatewayError('ERR_POLICY_DENIED', 'Token does not have access to target account');
+  }
+  if (input.token.permissionTier !== 'L4') {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Elevation grants require a token with permission tier L4',
+    );
+  }
+
+  if (input.actions.length === 0) {
+    throw new GatewayError('ERR_VALIDATION', 'Elevation grant must specify at least one action', {
+      field: 'actions',
+    });
+  }
+  const dedupedActions: ElevationAction[] = [];
+  const seenActions = new Set<ElevationAction>();
+  for (const rawAction of input.actions) {
+    const parsedAction = ElevationActionSchema.safeParse(rawAction);
+    if (!parsedAction.success) {
+      throw new GatewayError('ERR_VALIDATION', `Unsupported elevation grant action '${rawAction}'`, {
+        field: 'actions',
+      });
+    }
+    if (!input.token.scopes.includes(parsedAction.data)) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Elevation action '${parsedAction.data}' is not included in token scopes`,
+        { field: 'actions', action: parsedAction.data },
+      );
+    }
+    if (!seenActions.has(parsedAction.data)) {
+      seenActions.add(parsedAction.data);
+      dedupedActions.push(parsedAction.data);
+    }
+  }
+
+  const parsedTargetMode = ElevationTargetModeSchema.safeParse(input.targetMode ?? 'whitelist');
+  if (!parsedTargetMode.success) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid elevation targetMode', {
+      field: 'targetMode',
+    });
+  }
+  const targetMode = parsedTargetMode.data;
+
+  const parsedApprovalMode = MandateApprovalModeSchema.safeParse(input.approvalMode ?? 'required');
+  if (!parsedApprovalMode.success) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid elevation approvalMode', {
+      field: 'approvalMode',
+    });
+  }
+  const approvalMode: MandateApprovalMode = parsedApprovalMode.data;
+  if (targetMode === 'all_except_blacklist' && approvalMode === 'auto') {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      "Elevation grants with targetMode 'all_except_blacklist' cannot use approvalMode 'auto'",
+      { fields: ['targetMode', 'approvalMode'] },
+    );
+  }
+
+  let aliasIds: string[];
+  if (targetMode === 'whitelist') {
+    if (input.aliasIds === undefined || input.aliasIds.length === 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        "Elevation grants with targetMode 'whitelist' require at least one aliasId",
+        { field: 'aliasIds' },
+      );
+    }
+    aliasIds = normalizeMandateAliasIds(input.aliasIds);
+  } else {
+    if (input.aliasIds !== undefined && input.aliasIds.length > 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        "Elevation grants with targetMode 'all_except_blacklist' must specify an empty aliasIds array",
+        { field: 'aliasIds' },
+      );
+    }
+    aliasIds = [];
+  }
+
+  if (
+    !Number.isInteger(input.budgetTotal) ||
+    input.budgetTotal < 1 ||
+    input.budgetTotal > MAX_ELEVATION_BUDGET
+  ) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Elevation grant budgetTotal must be an integer between 1 and ${MAX_ELEVATION_BUDGET}`,
+      { field: 'budgetTotal', min: 1, max: MAX_ELEVATION_BUDGET },
+    );
+  }
+
+  const trimmedReason = input.reason.trim();
+  if (trimmedReason.length === 0 || trimmedReason.length > 256) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Elevation grant reason must be between 1 and 256 characters',
+      { field: 'reason' },
+    );
+  }
+
+  const expiresMs = Date.parse(input.expiresAt);
+  if (!Number.isFinite(expiresMs)) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid elevation grant expiresAt timestamp', {
+      field: 'expiresAt',
+    });
+  }
+  const refMs =
+    input.ttlReferenceNow !== undefined
+      ? Math.min(nowMs, resolveNowMs(input.ttlReferenceNow))
+      : nowMs;
+  const remainingMs = expiresMs - nowMs;
+  const ttlFromRefMs = expiresMs - refMs;
+  if (
+    remainingMs <= 0 ||
+    ttlFromRefMs < MIN_ELEVATION_TTL_MS - MIN_ELEVATION_TTL_SKEW_MS ||
+    remainingMs > MAX_ELEVATION_TTL_MS
+  ) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Elevation grant TTL must be between ${MIN_ELEVATION_TTL_SECONDS} and ${MAX_ELEVATION_TTL_SECONDS} seconds`,
+      {
+        field: 'expiresAt',
+        minTtlSeconds: MIN_ELEVATION_TTL_SECONDS,
+        maxTtlSeconds: MAX_ELEVATION_TTL_SECONDS,
+      },
+    );
+  }
+
+  let validatedRateLimit: ElevationRateLimit | null | undefined;
+  if (input.rateLimit === undefined) {
+    validatedRateLimit = undefined;
+  } else if (input.rateLimit === null) {
+    validatedRateLimit = null;
+  } else {
+    const { count, periodSeconds } = input.rateLimit;
+    if (count === undefined || count === null || periodSeconds === undefined || periodSeconds === null) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Elevation rateLimit requires both count and periodSeconds',
+        { field: 'rateLimit' },
+      );
+    }
+    if (!Number.isInteger(count) || count < 1 || count > MAX_ELEVATION_RATE_COUNT) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Elevation rateLimit.count must be an integer between 1 and ${MAX_ELEVATION_RATE_COUNT}`,
+        { field: 'rateLimit.count', min: 1, max: MAX_ELEVATION_RATE_COUNT },
+      );
+    }
+    if (
+      !Number.isInteger(periodSeconds) ||
+      periodSeconds < MIN_ELEVATION_RATE_PERIOD_SECONDS ||
+      periodSeconds > MAX_ELEVATION_RATE_PERIOD_SECONDS
+    ) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Elevation rateLimit.periodSeconds must be an integer between ${MIN_ELEVATION_RATE_PERIOD_SECONDS} and ${MAX_ELEVATION_RATE_PERIOD_SECONDS}`,
+        {
+          field: 'rateLimit.periodSeconds',
+          min: MIN_ELEVATION_RATE_PERIOD_SECONDS,
+          max: MAX_ELEVATION_RATE_PERIOD_SECONDS,
+        },
+      );
+    }
+    const parsedRate = ElevationRateLimitSchema.safeParse({ count, periodSeconds });
+    if (!parsedRate.success) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid elevation rateLimit', {
+        field: 'rateLimit',
+      });
+    }
+    validatedRateLimit = parsedRate.data;
+  }
+
+  const guardrails = evaluatePersonalElevationGuardrails({
+    ...(input.account.role !== undefined ? { accountRole: input.account.role } : {}),
+    targetMode,
+    aliasIds,
+    approvalMode,
+    ...(validatedRateLimit !== undefined ? { rateLimit: validatedRateLimit } : {}),
+    ...(input.allowMultiAliasPersonal !== undefined
+      ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+      : {}),
+    ...(input.allowUnthrottledPersonal !== undefined
+      ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+      : {}),
+  });
+
+  return {
+    ...guardrails,
+    actions: dedupedActions,
+    targetMode,
+    aliasIds,
+    budgetTotal: input.budgetTotal,
+    reason: trimmedReason,
+    expiresAt: input.expiresAt,
+  };
+}
+
+/**
+ * Returns `true` when `grant` carries a rolling `rateLimit` and `rateUsedInWindow`
+ * has reached or exceeded `rateLimit.count`. Fails closed on invalid usage counts.
+ */
+export function isElevationRateLimited(
+  grant: Pick<ElevationGrant, 'rateLimit'>,
+  rateUsedInWindow: number | null | undefined,
+): boolean {
+  const rateLimit = grant.rateLimit;
+  if (rateLimit === null || rateUsedInWindow === null || rateUsedInWindow === undefined) {
+    return false;
+  }
+  if (!Number.isFinite(rateUsedInWindow) || rateUsedInWindow < 0) {
+    return true;
+  }
+  return rateUsedInWindow >= rateLimit.count;
+}
+
+/**
+ * Throws retryable `ERR_RATE_LIMITED` (`retryable: true`) when `grant.rateLimit`
+ * is non-null and `rateUsedInWindow >= grant.rateLimit.count`.
+ */
+export function assertElevationWithinRateLimit(
+  grant: Pick<ElevationGrant, 'id' | 'rateLimit'>,
+  rateUsedInWindow: number | null | undefined,
+): void {
+  const rateLimit = grant.rateLimit;
+  if (rateLimit === null || rateUsedInWindow === null || rateUsedInWindow === undefined) {
+    return;
+  }
+  if (!Number.isFinite(rateUsedInWindow) || rateUsedInWindow < 0) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'elevationRateUsedInWindow must be a non-negative finite number',
+      { field: 'elevationRateUsedInWindow' },
+    );
+  }
+  if (rateUsedInWindow >= rateLimit.count) {
+    throw new GatewayError('ERR_RATE_LIMITED', 'Elevation grant rolling rate limit exceeded', {
+      elevationGrantId: grant.id,
+      limit: rateLimit.count,
+      periodSeconds: rateLimit.periodSeconds,
+      usedInWindow: rateUsedInWindow,
+    });
+  }
+}
+
+/**
+ * Dedicated fail-closed approval resolver for ElevationGrant-authorized sends (C1):
+ * - `send:media` -> ALWAYS `pending_approval` (`media_send`).
+ * - `tainted === true` -> ALWAYS `pending_approval` (`lethal_trifecta`).
+ * - `targetMode === 'all_except_blacklist'` -> ALWAYS `pending_approval` (`group_send` or `default_policy`).
+ * - `approvalMode === 'auto'` -> `queued` ONLY when `targetMode === 'whitelist' && !tainted && action !== 'send:media'`.
+ */
+export function resolveElevationApprovalDecision(
+  params: ResolveElevationApprovalDecisionInput,
+): {
+  readonly initialStatus: 'pending_approval' | 'queued';
+  readonly approvalReason?: OutboxApprovalReason;
+} {
+  if (params.action === 'send:media') {
+    return { initialStatus: 'pending_approval', approvalReason: 'media_send' };
+  }
+  if (params.tainted) {
+    return { initialStatus: 'pending_approval', approvalReason: 'lethal_trifecta' };
+  }
+  if (params.targetMode === 'all_except_blacklist') {
+    return {
+      initialStatus: 'pending_approval',
+      approvalReason: params.aliasType === 'group' ? 'group_send' : 'default_policy',
+    };
+  }
+  if (params.approvalMode === 'auto') {
+    return { initialStatus: 'queued' };
+  }
+  return {
+    initialStatus: 'pending_approval',
+    approvalReason: params.aliasType === 'group' ? 'group_send' : 'default_policy',
+  };
+}
+
+function selectActiveElevationGrant(params: {
+  readonly grants: readonly ElevationGrant[];
+  readonly accountId: string;
+  readonly tokenId: string;
+  readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source'>;
+  readonly action: ElevationAction;
+  readonly nowMs: number;
+}):
+  | { readonly found: true; readonly grant: ElevationGrant }
+  | { readonly found: false; readonly matchedErrorCode: ErrorCode | null } {
+  const { grants, accountId, tokenId, alias, action, nowMs } = params;
+
+  const matching = grants.filter(
+    (g) =>
+      g.accountId === accountId &&
+      g.tokenId === tokenId &&
+      g.actions.includes(action) &&
+      (alias === undefined || isAliasCoveredByElevationGrant(g, alias)),
+  );
+
+  if (matching.length === 0) {
+    return { found: false, matchedErrorCode: null };
+  }
+
+  const ordered = [...matching].sort((a, b) => {
+    const createdCmp = b.createdAt.localeCompare(a.createdAt);
+    if (createdCmp !== 0) {
+      return createdCmp;
+    }
+    return b.expiresAt.localeCompare(a.expiresAt);
+  });
+
+  const active = ordered.find(
+    (g) => g.revokedAt === null && !isElevationExpired(g, nowMs) && g.budgetRemaining > 0,
+  );
+  if (active !== undefined) {
+    return { found: true, grant: active };
+  }
+
+  if (
+    ordered.some(
+      (g) => g.revokedAt === null && !isElevationExpired(g, nowMs) && g.budgetRemaining <= 0,
+    )
+  ) {
+    return { found: false, matchedErrorCode: 'ERR_ELEVATION_BUDGET_EXCEEDED' };
+  }
+  if (ordered.some((g) => g.revokedAt === null && isElevationExpired(g, nowMs))) {
+    return { found: false, matchedErrorCode: 'ERR_ELEVATION_EXPIRED' };
+  }
+  if (ordered.some((g) => g.revokedAt !== null)) {
+    return { found: false, matchedErrorCode: 'ERR_ELEVATION_REVOKED' };
+  }
+
+  return { found: false, matchedErrorCode: null };
+}
+
 function selectActiveMandate(params: {
   readonly mandates: readonly Mandate[];
   readonly accountId: string;
@@ -825,10 +1480,7 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
   assertAccountInTokenScope(input.token, input.accountId, input.account);
 
   if (input.alias?.accountId !== input.account.id) {
-    throw new GatewayError(
-      'ERR_POLICY_DENIED',
-      'Target must be a registered alias belonging to the account (raw JIDs are forbidden)',
-    );
+    throw createOracleFreeWriteDeniedError();
   }
 
   assertNotSelfChatJids(
@@ -836,6 +1488,10 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     { pnJid: input.account.pnJid, lidJid: input.account.lidJid },
     'send target',
   );
+
+  if (input.writeBlacklisted === true) {
+    throw createOracleFreeWriteDeniedError();
+  }
 
   const profiles = resolveEffectiveProfiles(input.account, input.policy);
   assertProfilesValidAndWritable(profiles);
@@ -852,41 +1508,112 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
   }
 
   let matchedMandate: Mandate | null = null;
+  let matchedElevationGrant: ElevationGrant | null = null;
+
   if (profiles.includes('mandate-scoped')) {
-    matchedMandate = selectActiveMandate({
-      mandates: input.mandates,
-      accountId: input.account.id,
-      tokenId: input.token.id,
-      aliasId: input.alias.id,
-      action: input.action,
-      ...(input.requestedMandateId !== undefined
-        ? { requestedMandateId: input.requestedMandateId }
-        : {}),
-      nowMs,
-    });
-    const rateUsed =
-      input.mandateRateUsedInWindow ?? input.getMandateRateUsedInWindow?.(matchedMandate);
-    assertMandateWithinRateLimit(matchedMandate, rateUsed);
+    if (input.requestedMandateId !== undefined) {
+      matchedMandate = selectActiveMandate({
+        mandates: input.mandates,
+        accountId: input.account.id,
+        tokenId: input.token.id,
+        aliasId: input.alias.id,
+        action: input.action,
+        requestedMandateId: input.requestedMandateId,
+        nowMs,
+      });
+      const rateUsed =
+        input.mandateRateUsedInWindow ?? input.getMandateRateUsedInWindow?.(matchedMandate);
+      assertMandateWithinRateLimit(matchedMandate, rateUsed);
+    } else {
+      let mandateError: unknown = null;
+      try {
+        matchedMandate = selectActiveMandate({
+          mandates: input.mandates,
+          accountId: input.account.id,
+          tokenId: input.token.id,
+          aliasId: input.alias.id,
+          action: input.action,
+          nowMs,
+        });
+      } catch (err) {
+        mandateError = err;
+      }
+
+      if (matchedMandate !== null) {
+        const rateUsed =
+          input.mandateRateUsedInWindow ?? input.getMandateRateUsedInWindow?.(matchedMandate);
+        assertMandateWithinRateLimit(matchedMandate, rateUsed);
+      } else if (
+        input.token.permissionTier === 'L4' &&
+        input.elevationGrants !== undefined &&
+        input.elevationGrants.length > 0
+      ) {
+        const grantSelection = selectActiveElevationGrant({
+          grants: input.elevationGrants,
+          accountId: input.account.id,
+          tokenId: input.token.id,
+          alias: input.alias,
+          action: input.action,
+          nowMs,
+        });
+        if (grantSelection.found) {
+          matchedElevationGrant = grantSelection.grant;
+          const rateUsed =
+            input.elevationRateUsedInWindow ??
+            input.getElevationRateUsedInWindow?.(matchedElevationGrant);
+          assertElevationWithinRateLimit(matchedElevationGrant, rateUsed);
+        } else if (
+          grantSelection.matchedErrorCode !== null &&
+          !(
+            mandateError instanceof GatewayError &&
+            (mandateError.code === 'ERR_MANDATE_BUDGET_EXCEEDED' ||
+              mandateError.code === 'ERR_MANDATE_EXPIRED' ||
+              mandateError.code === 'ERR_MANDATE_REVOKED')
+          )
+        ) {
+          throw new GatewayError(grantSelection.matchedErrorCode);
+        } else {
+          throw mandateError;
+        }
+      } else {
+        throw mandateError;
+      }
+    }
   }
 
   const tainted = isTokenEffectivelyTainted(input.token);
+  // #7: L3/L4 tokens may auto-queue ONLY via a bound mandate (or L4 elevation grant);
+  // policy.approvalDefault auto-queueing applies only to legacy (permissionTier === null) tokens.
   const effectiveApprovalMode: MandateApprovalMode =
-    matchedMandate !== null
-      ? matchedMandate.approvalMode
-      : (input.policy?.approvalDefault ?? 'required');
-
-  const approval = resolveApprovalDecision({
-    action: input.action,
-    aliasType: input.alias.type,
-    tainted,
-    approvalMode: effectiveApprovalMode,
-  });
+    input.token.permissionTier === 'L2'
+      ? 'required'
+      : matchedMandate !== null
+        ? matchedMandate.approvalMode
+        : input.token.permissionTier === 'L3' || input.token.permissionTier === 'L4'
+          ? 'required'
+          : (input.policy?.approvalDefault ?? 'required');
+  const approval =
+    matchedElevationGrant !== null
+      ? resolveElevationApprovalDecision({
+          action: input.action,
+          aliasType: input.alias.type,
+          tainted,
+          targetMode: matchedElevationGrant.targetMode,
+          approvalMode: matchedElevationGrant.approvalMode,
+        })
+      : resolveApprovalDecision({
+          action: input.action,
+          aliasType: input.alias.type,
+          tainted,
+          approvalMode: effectiveApprovalMode,
+        });
 
   return {
     allowed: true,
     initialStatus: approval.initialStatus,
     ...(approval.approvalReason !== undefined ? { approvalReason: approval.approvalReason } : {}),
     mandateId: matchedMandate?.id ?? null,
+    ...(matchedElevationGrant !== null ? { elevationGrantId: matchedElevationGrant.id } : {}),
     tainted,
   };
 }
@@ -894,7 +1621,7 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
 /**
  * Pure fail-closed evaluation for `wa_media_stage`.
  * Denies `read-only` accounts unconditionally and validates active `send:media`
- * mandate binding when `mandate-scoped` is active and mandates are supplied.
+ * mandate (or L4 elevation grant) binding when `mandate-scoped` is active and mandates are supplied.
  */
 export function evaluateMediaStagePolicy(
   input: EvaluateMediaStagePolicyInput,
@@ -909,13 +1636,36 @@ export function evaluateMediaStagePolicy(
   assertProfilesValidAndWritable(profiles);
 
   if (profiles.includes('mandate-scoped') && input.mandates !== undefined) {
-    selectActiveMandate({
-      mandates: input.mandates,
-      accountId: input.account.id,
-      tokenId: input.token.id,
-      action: 'send:media',
-      nowMs,
-    });
+    try {
+      selectActiveMandate({
+        mandates: input.mandates,
+        accountId: input.account.id,
+        tokenId: input.token.id,
+        action: 'send:media',
+        nowMs,
+      });
+    } catch (mandateErr) {
+      if (
+        input.token.permissionTier === 'L4' &&
+        input.elevationGrants !== undefined &&
+        input.elevationGrants.length > 0
+      ) {
+        const grantSelection = selectActiveElevationGrant({
+          grants: input.elevationGrants,
+          accountId: input.account.id,
+          tokenId: input.token.id,
+          action: 'send:media',
+          nowMs,
+        });
+        if (grantSelection.found) {
+          return { allowed: true };
+        }
+        if (grantSelection.matchedErrorCode !== null) {
+          throw new GatewayError(grantSelection.matchedErrorCode);
+        }
+      }
+      throw mandateErr;
+    }
   }
 
   return { allowed: true };
@@ -1007,20 +1757,21 @@ function failReeval(errorCode: ErrorCode, reason: string): OutboxReevaluationRes
   };
 }
 
-function deferReevalRateLimited(): OutboxReevaluationResult {
+function deferReevalRateLimited(reason?: string): OutboxReevaluationResult {
   return {
     allowed: false,
     claimAction: 'skip',
     retryable: true,
     errorCode: 'ERR_RATE_LIMITED',
-    reason: 'Mandate rolling rate limit reached; deferring claim without cancelling',
+    reason: reason ?? 'Mandate rolling rate limit reached; deferring claim without cancelling',
   };
 }
 
 /**
  * Pure approve-time and claim-time re-evaluation helper.
- * Checks token validity/revocation/scope, account existence, alias ownership,
- * PN/LID self-chat denial, current policy profiles, and mandate validity/binding.
+ * Checks token validity/revocation/tier/scope, account existence, alias ownership,
+ * PN/LID self-chat denial, Layer 1 write blacklist, current policy profiles, and
+ * mandate or elevation-grant validity/binding.
  * On any failure, returns `{ allowed: false, cancelReason: 'policy_reeval', errorCode, reason }`
  * (structurally compatible with `durable-store`'s `OutboxReevalResult`).
  */
@@ -1034,7 +1785,7 @@ export function reevaluateOutboxAuthorization(
     return failReeval('ERR_VALIDATION', 'Invalid evaluation timestamp');
   }
 
-  const { outbox, token, account, alias, policy, mandate } = input;
+  const { outbox, token, account, alias, policy, mandate, elevationGrant } = input;
   const requiredTool = OUTBOX_ACTION_TO_TOOL[outbox.action];
 
   if (token?.id !== outbox.tokenId) {
@@ -1049,8 +1800,34 @@ export function reevaluateOutboxAuthorization(
       return failReeval('ERR_UNAUTHORIZED', 'Capability token expired');
     }
   }
-  if (!isToolAuthorizedByScopes(token.scopes, requiredTool)) {
-    return failReeval('ERR_POLICY_DENIED', `Token lacks required scope for '${requiredTool}'`);
+  if (token.permissionTier === 'L0') {
+    return failReeval('ERR_POLICY_DENIED', 'Token is locked at permission tier L0');
+  }
+  if (!isToolAuthorizedByToken(token, requiredTool)) {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      `Token lacks required scope or permission tier for '${requiredTool}'`,
+    );
+  }
+  const hasOwnerApproval =
+    typeof outbox.ownerApprovedAt === 'string' && outbox.ownerApprovedAt.length > 0;
+  if (input.phase === 'claim' && token.permissionTier === 'L2' && !hasOwnerApproval) {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      'Token permission tier L2 requires explicit owner approval before dispatch',
+    );
+  }
+  if (
+    input.phase === 'claim' &&
+    (token.permissionTier === 'L3' || token.permissionTier === 'L4') &&
+    outbox.mandateId === null &&
+    (outbox.elevationGrantId ?? null) === null &&
+    !hasOwnerApproval
+  ) {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      `Token permission tier ${token.permissionTier} requires explicit owner approval when no mandate or elevation grant is bound`,
+    );
   }
   if (!token.accountIds.includes(outbox.accountId)) {
     return failReeval('ERR_NOT_FOUND', 'Account is no longer within token scope');
@@ -1080,6 +1857,10 @@ export function reevaluateOutboxAuthorization(
     return failReeval('ERR_POLICY_DENIED', 'Target alias JID is invalid');
   }
 
+  if (input.writeBlacklisted === true) {
+    return failReeval('ERR_POLICY_DENIED', 'Target alias is write-blacklisted');
+  }
+
   const profiles = resolveEffectiveProfiles(account, policy);
   if (profiles.length === 0 || profiles.includes('read-only')) {
     return failReeval('ERR_POLICY_DENIED', 'Account policy is now read-only');
@@ -1091,8 +1872,16 @@ export function reevaluateOutboxAuthorization(
     }
   }
 
+  const elevationGrantId = outbox.elevationGrantId ?? null;
+  if (outbox.mandateId !== null && elevationGrantId !== null) {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      'Outbox item cannot reference both a mandate and an elevation grant',
+    );
+  }
+
   const requiresMandate = profiles.includes('mandate-scoped');
-  if (requiresMandate && outbox.mandateId === null) {
+  if (requiresMandate && outbox.mandateId === null && elevationGrantId === null) {
     return failReeval('ERR_POLICY_DENIED', 'Account policy now requires a bound mandate');
   }
 
@@ -1132,6 +1921,76 @@ export function reevaluateOutboxAuthorization(
     // above always run first so revoked/expired/self-chat items still cancel immediately.
     if (input.phase === 'claim' && isMandateRateLimited(mandate, input.mandateRateUsedInWindow)) {
       return deferReevalRateLimited();
+    }
+  }
+
+  if (elevationGrantId !== null) {
+    if (token.permissionTier !== 'L4') {
+      return failReeval(
+        'ERR_POLICY_DENIED',
+        'Elevation-backed outbox item requires token permission tier L4',
+      );
+    }
+    if (elevationGrant?.id !== elevationGrantId) {
+      return failReeval('ERR_POLICY_DENIED', 'Bound elevation grant no longer exists');
+    }
+    if (elevationGrant.accountId !== account.id) {
+      return failReeval('ERR_POLICY_DENIED', 'Elevation grant account mismatch');
+    }
+    if (elevationGrant.tokenId !== token.id) {
+      return failReeval('ERR_POLICY_DENIED', 'Token is not bound to elevation grant');
+    }
+    if (!isAliasCoveredByElevationGrant(elevationGrant, alias)) {
+      return failReeval('ERR_POLICY_DENIED', 'Alias is not covered by elevation grant');
+    }
+    if (!elevationGrant.actions.includes(outbox.action)) {
+      return failReeval('ERR_POLICY_DENIED', 'Action is not covered by elevation grant');
+    }
+    if (elevationGrant.revokedAt !== null) {
+      return failReeval('ERR_ELEVATION_REVOKED', 'Bound elevation grant was revoked');
+    }
+    if (outbox.budgetDebited === false && elevationGrant.budgetRemaining <= 0) {
+      return failReeval(
+        'ERR_ELEVATION_BUDGET_EXCEEDED',
+        'Bound elevation grant budget exhausted',
+      );
+    }
+    if (elevationGrant.budgetRemaining < 0) {
+      return failReeval('ERR_ELEVATION_BUDGET_EXCEEDED', 'Bound elevation grant budget invalid');
+    }
+
+    if (input.phase === 'approve') {
+      // M10/R9: Explicit owner approval supersedes grant TTL expiry within the 24-hour pending cap.
+      // #36: Fail-closed if createdAt is missing or unparseable.
+      if (outbox.createdAt === undefined) {
+        return failReeval(
+          'ERR_ELEVATION_EXPIRED',
+          'Pending elevation approval is missing createdAt timestamp',
+        );
+      }
+      const createdMs = Date.parse(outbox.createdAt);
+      if (
+        !Number.isFinite(createdMs) ||
+        nowMs - createdMs > MAX_ELEVATION_PENDING_APPROVAL_TTL_MS
+      ) {
+        return failReeval(
+          'ERR_ELEVATION_EXPIRED',
+          'Pending elevation approval exceeded 24-hour maximum TTL',
+        );
+      }
+    } else {
+      // R9: At claim time, auto-queued items (`ownerApprovedAt == null`) enforce grant TTL;
+      // owner-approved items skip grant TTL expiry but still respect rolling rate limits.
+      const isOwnerApproved =
+        typeof outbox.ownerApprovedAt === 'string' && outbox.ownerApprovedAt.length > 0;
+      if (!isOwnerApproved && isElevationExpired(elevationGrant, nowMs)) {
+        return failReeval('ERR_ELEVATION_EXPIRED', 'Bound elevation grant expired');
+      }
+      if (isElevationRateLimited(elevationGrant, input.elevationRateUsedInWindow)) {
+        return deferReevalRateLimited(
+          'Elevation grant rolling rate limit reached; deferring claim without cancelling',
+        );
+      }
     }
   }
 

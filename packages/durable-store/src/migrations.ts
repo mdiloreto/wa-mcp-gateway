@@ -7,6 +7,7 @@ export interface SqliteMigration {
   readonly name: string;
   readonly upSql: string;
   readonly upFn?: (db: DatabaseSync) => void;
+  readonly requiresForeignKeysOff?: boolean;
 }
 
 const SEND_IDEMPOTENCY_TOOLS = new Set<string>([
@@ -598,6 +599,151 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
         ON known_chats (account_id, last_activity_at DESC, updated_at DESC);
     `,
   },
+  {
+    version: 4,
+    name: 'v4_permission_hierarchy_and_passkey_stepup',
+    requiresForeignKeysOff: true,
+    upSql: `
+      ALTER TABLE accounts ADD COLUMN read_mode TEXT NOT NULL DEFAULT 'whitelist' CHECK (read_mode IN ('whitelist', 'all_except_blacklist'));
+      ALTER TABLE accounts ADD COLUMN allow_unresolved_lid_auto_alias INTEGER NOT NULL DEFAULT 0 CHECK (allow_unresolved_lid_auto_alias IN (0, 1));
+
+      ALTER TABLE aliases ADD COLUMN source TEXT NOT NULL DEFAULT 'owner' CHECK (source IN ('owner', 'auto'));
+
+      ALTER TABLE messages ADD COLUMN participant_jid TEXT NULL;
+      CREATE INDEX idx_messages_account_participant_jid ON messages (account_id, participant_jid);
+
+      ALTER TABLE tokens ADD COLUMN permission_tier TEXT NULL CHECK (permission_tier IS NULL OR permission_tier IN ('L0','L1','L2','L3','L4'));
+
+      CREATE TABLE broker_keys (
+        name TEXT PRIMARY KEY,
+        key_hex TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE jid_pairs (
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        pn_jid TEXT NOT NULL,
+        lid_jid TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, pn_jid, lid_jid)
+      );
+      CREATE INDEX idx_jid_pairs_account_pn ON jid_pairs (account_id, pn_jid);
+      CREATE INDEX idx_jid_pairs_account_lid ON jid_pairs (account_id, lid_jid);
+
+      CREATE TABLE chat_blacklists (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        token_id TEXT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+        alias_id TEXT NULL,
+        scope TEXT NOT NULL CHECK (scope IN ('read', 'write', 'both')),
+        reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        revoked_at TEXT NULL
+      );
+      CREATE TABLE chat_blacklist_jids (
+        blacklist_id TEXT NOT NULL REFERENCES chat_blacklists(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        jid TEXT NOT NULL,
+        PRIMARY KEY (blacklist_id, jid)
+      );
+      CREATE INDEX idx_chat_blacklists_account_active ON chat_blacklists (account_id, revoked_at);
+      CREATE INDEX idx_chat_blacklists_token_active ON chat_blacklists (token_id, revoked_at);
+      CREATE INDEX idx_chat_blacklist_jids_lookup ON chat_blacklist_jids (account_id, jid);
+
+      CREATE TABLE elevation_grants (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        token_id TEXT NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+        actions_json TEXT NOT NULL,
+        target_mode TEXT NOT NULL CHECK (target_mode IN ('whitelist', 'all_except_blacklist')),
+        alias_ids_json TEXT NOT NULL DEFAULT '[]',
+        budget_total INTEGER NOT NULL CHECK (budget_total >= 1 AND budget_total <= 100),
+        budget_remaining INTEGER NOT NULL CHECK (budget_remaining >= 0 AND budget_remaining <= budget_total),
+        rate_limit_count INTEGER NULL CHECK (rate_limit_count IS NULL OR (rate_limit_count >= 1 AND rate_limit_count <= 1000)),
+        rate_limit_period_seconds INTEGER NULL CHECK (rate_limit_period_seconds IS NULL OR (rate_limit_period_seconds >= 60 AND rate_limit_period_seconds <= 3600)),
+        approval_mode TEXT NOT NULL DEFAULT 'required' CHECK (approval_mode IN ('required', 'auto')),
+        approver_acr TEXT NOT NULL CHECK (approver_acr IN ('mfa', 'phishing_resistant')),
+        reason TEXT NOT NULL DEFAULT '',
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_elevation_grants_lookup ON elevation_grants (account_id, token_id, revoked_at, expires_at);
+
+      ALTER TABLE outbox ADD COLUMN elevation_grant_id TEXT NULL REFERENCES elevation_grants(id);
+      ALTER TABLE outbox ADD COLUMN owner_approved_at TEXT NULL;
+      CREATE INDEX idx_outbox_elevation_window ON outbox (elevation_grant_id, COALESCE(claimed_at, created_at));
+
+      CREATE TRIGGER outbox_single_auth_source_insert
+      BEFORE INSERT ON outbox
+      WHEN NEW.mandate_id IS NOT NULL AND NEW.elevation_grant_id IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'outbox row cannot reference both mandate_id and elevation_grant_id');
+      END;
+
+      CREATE TRIGGER outbox_single_auth_source_update
+      BEFORE UPDATE ON outbox
+      WHEN NEW.mandate_id IS NOT NULL AND NEW.elevation_grant_id IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'outbox row cannot reference both mandate_id and elevation_grant_id');
+      END;
+
+      CREATE TABLE stepup_factors_new (
+        id TEXT PRIMARY KEY,
+        factor_type TEXT NOT NULL CHECK (factor_type IN ('totp','passphrase','passkey')),
+        label TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      INSERT INTO stepup_factors_new (id, factor_type, label, metadata_json, active, created_at, revoked_at)
+        SELECT id, factor_type, label, metadata_json, active, created_at, revoked_at FROM stepup_factors;
+      DROP TABLE stepup_factors;
+      ALTER TABLE stepup_factors_new RENAME TO stepup_factors;
+      CREATE INDEX idx_stepup_factors_active ON stepup_factors (active);
+
+      ALTER TABLE stepup_challenges ADD COLUMN challenge_nonce TEXT NULL;
+      ALTER TABLE stepup_challenges ADD COLUMN params_json TEXT NULL;
+      ALTER TABLE stepup_challenges ADD COLUMN verified_at TEXT NULL;
+      ALTER TABLE stepup_challenges ADD COLUMN verified_acr TEXT NULL CHECK (verified_acr IS NULL OR verified_acr IN ('mfa','phishing_resistant'));
+      ALTER TABLE stepup_challenges ADD COLUMN verified_expires_at TEXT NULL;
+
+      CREATE TABLE stepup_pop_challenges (
+        id TEXT PRIMARY KEY,
+        nonce TEXT NOT NULL,
+        public_key_spki_sha256 TEXT NOT NULL,
+        rp_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE batch_executions (
+        batch_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 5,
+    name: 'v5_stepup_factor_lockout_and_compat',
+    upSql: `
+      ALTER TABLE stepup_factors ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0);
+      ALTER TABLE stepup_factors ADD COLUMN locked_until TEXT NULL;
+    `,
+    upFn: (db) => {
+      const msgCols = db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+      if (!msgCols.some((c) => c.name === 'participant_jid')) {
+        db.exec('ALTER TABLE messages ADD COLUMN participant_jid TEXT NULL');
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_messages_account_participant_jid ON messages (account_id, participant_jid)',
+      );
+    },
+  },
 ]);
 
 export function applyMigrations(
@@ -625,22 +771,54 @@ export function applyMigrations(
       continue;
     }
 
-    db.exec('BEGIN IMMEDIATE');
+    const toggleFk = migration.requiresForeignKeysOff === true;
+    if (toggleFk) {
+      db.exec('PRAGMA foreign_keys = OFF');
+    }
+
+    let fkRestoreError: Error | null = null;
     try {
-      db.exec(migration.upSql);
-      if (migration.upFn !== undefined) {
-        migration.upFn(db);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(migration.upSql);
+        if (migration.upFn !== undefined) {
+          migration.upFn(db);
+        }
+        if (toggleFk) {
+          const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+          if (fkViolations.length > 0) {
+            throw new Error(
+              `Migration v${migration.version} (${migration.name}) failed PRAGMA foreign_key_check with ${fkViolations.length} violation(s): ${JSON.stringify(fkViolations)}`,
+            );
+          }
+        }
+        db.prepare(
+          'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+        ).run(migration.version, migration.name, new Date().toISOString());
+        db.exec('COMMIT');
+        newlyApplied.push(migration.version);
+      } catch (err) {
+        if (db.isTransaction) {
+          db.exec('ROLLBACK');
+        }
+        throw err;
       }
-      db.prepare(
-        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-      ).run(migration.version, migration.name, new Date().toISOString());
-      db.exec('COMMIT');
-      newlyApplied.push(migration.version);
-    } catch (err) {
-      if (db.isTransaction) {
-        db.exec('ROLLBACK');
+    } finally {
+      if (toggleFk) {
+        db.exec('PRAGMA foreign_keys = ON');
+        const fkRow = db.prepare('PRAGMA foreign_keys').get() as
+          | { foreign_keys?: number }
+          | undefined;
+        if (fkRow?.foreign_keys !== 1) {
+          fkRestoreError = new Error(
+            `Failed to re-enable SQLite foreign_keys after migration v${migration.version}: got ${String(fkRow?.foreign_keys)}`,
+          );
+        }
       }
-      throw err;
+    }
+
+    if (fkRestoreError !== null) {
+      throw fkRestoreError;
     }
   }
 
