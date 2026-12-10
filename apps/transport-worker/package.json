@@ -1,0 +1,25 @@
+{
+  "name": "@wa-mcp-gateway/transport-worker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@wa-mcp-gateway/core-contracts": "0.1.0",
+    "@wa-mcp-gateway/transport-baileys": "0.1.0",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  }
+}

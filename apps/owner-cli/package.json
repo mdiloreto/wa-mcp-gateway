@@ -1,0 +1,50 @@
+{
+  "name": "@wa-mcp-gateway/owner-cli",
+  "version": "0.1.0",
+  "description": "Owner Plane CLI (wa-owner) for wa-mcp-gateway",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mdiloreto/wa-mcp-gateway.git",
+    "directory": "apps/owner-cli"
+  },
+  "homepage": "https://github.com/mdiloreto/wa-mcp-gateway#readme",
+  "bugs": {
+    "url": "https://github.com/mdiloreto/wa-mcp-gateway/issues"
+  },
+  "files": [
+    "dist",
+    "!dist/*.tsbuildinfo"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "wa-owner": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@wa-mcp-gateway/core-contracts": "0.1.0",
+    "qrcode-terminal": "0.12.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/qrcode-terminal": "0.12.2"
+  }
+}

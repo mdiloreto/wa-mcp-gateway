@@ -1,0 +1,26 @@
+# Mirrored sbx microVM network egress policy for wa-mcp-gateway.
+# Must maintain 100% allowlist parity with apps/egress-proxy (DEFAULT_ALLOWED_DOMAINS / DEFAULT_ALLOWED_PORTS).
+# Validated statically in CI by `npm run test:sandbox`.
+
+apiVersion: sbx.wa-mcp-gateway.dev/v1
+kind: EgressPolicy
+metadata:
+  name: wa-gateway-egress-policy
+  description: Fail-closed WhatsApp Web TLS-only egress allowlist mirroring apps/egress-proxy.
+spec:
+  defaultAction: deny
+  allowIpLiterals: false
+  allowPrivateNetworks: false
+  ipv6Enabled: false
+  allowedMethods:
+    - CONNECT
+  allowedPorts:
+    - 443
+  allowedDomains:
+    - whatsapp.com
+    - whatsapp.net
+  matchMode: apex-and-subdomains
+  limits:
+    maxConcurrentTunnels: 64
+    idleTimeoutMs: 60000
+    maxTunnelBytes: 134217728

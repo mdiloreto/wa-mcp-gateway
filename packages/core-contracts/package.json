@@ -1,0 +1,42 @@
+{
+  "name": "@wa-mcp-gateway/core-contracts",
+  "version": "0.1.0",
+  "description": "Shared schemas, types, constants, and security contracts for wa-mcp-gateway",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mdiloreto/wa-mcp-gateway.git",
+    "directory": "packages/core-contracts"
+  },
+  "homepage": "https://github.com/mdiloreto/wa-mcp-gateway#readme",
+  "bugs": {
+    "url": "https://github.com/mdiloreto/wa-mcp-gateway/issues"
+  },
+  "files": [
+    "dist",
+    "!dist/*.tsbuildinfo"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

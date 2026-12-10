@@ -1,0 +1,483 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'SemVer tag to simulate or release (e.g. v1.3.0-rc.1)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Dry-run mode (build and verify artifacts without pushing GHCR, npm, or GitHub Release)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAMESPACE: mdiloreto/wa-mcp-gateway
+
+jobs:
+  prepare:
+    name: Validate SemVer tag & Dockerfile hardening
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      major: ${{ steps.tag.outputs.major }}
+      major_minor: ${{ steps.tag.outputs.major_minor }}
+      is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
+      is_dry_run: ${{ steps.tag.outputs.is_dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Validate SemVer tag and release mode
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
+            import { parseSemVerTag } from "./scripts/render-release-compose.mjs";
+
+            const isDispatch = process.env.EVENT_NAME === "workflow_dispatch";
+            const isDryRun = isDispatch ? process.env.INPUT_DRY_RUN !== "false" : false;
+            const rawTag = isDispatch
+              ? (process.env.INPUT_TAG && process.env.INPUT_TAG.trim().length > 0
+                  ? process.env.INPUT_TAG.trim()
+                  : "v0.0.0-dryrun.1")
+              : process.env.REF_NAME;
+
+            const parsed = parseSemVerTag(rawTag);
+            const out = [
+              `tag=${parsed.tag}`,
+              `version=${parsed.version}`,
+              `major=${parsed.major}`,
+              `major_minor=${parsed.major}.${parsed.minor}`,
+              `is_prerelease=${parsed.isPrerelease ? "true" : "false"}`,
+              `is_dry_run=${isDryRun ? "true" : "false"}`,
+            ].join("\n") + "\n";
+
+            appendFileSync(process.env.GITHUB_OUTPUT, out, "utf8");
+            console.log("Validated release parameters:", { ...parsed, isDryRun });
+          '
+
+      - name: Verify Dockerfile digest pinning & --ignore-scripts
+        run: node scripts/verify-release-artifacts.mjs --dockerfile Dockerfile --skip-registry --skip-containers --skip-tarballs
+
+  images:
+    name: Build & publish GHCR image (${{ matrix.role }})
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        role:
+          - broker
+          - transport-worker
+          - egress-proxy
+          - mcp-server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.is_dry_run != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute OCI tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.role }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=${{ needs.prepare.outputs.major_minor }},enable=${{ needs.prepare.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ needs.prepare.outputs.major }},enable=${{ needs.prepare.outputs.is_prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.is_prerelease == 'false' }}
+          labels: |
+            org.opencontainers.image.title=wa-mcp-gateway-${{ matrix.role }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push multi-arch OCI image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: ${{ matrix.role }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.is_dry_run != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=release-${{ matrix.role }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.role }}
+
+      - name: Attest build provenance
+        # GitHub Artifact Attestations are unavailable on user-owned private repositories;
+        # always enforced once the repository is PUBLIC.
+        if: needs.prepare.outputs.is_dry_run != 'true' && github.event.repository.private != true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.role }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record image digest artifact
+        env:
+          ROLE: ${{ matrix.role }}
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+          IS_DRY_RUN: ${{ needs.prepare.outputs.is_dry_run }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p digests
+          node -e '
+            const { createHash } = require("node:crypto");
+            const { writeFileSync } = require("node:fs");
+            const role = process.env.ROLE;
+            let digest = (process.env.BUILT_DIGEST || "").trim();
+            if (!digest && process.env.IS_DRY_RUN === "true") {
+              digest = "sha256:" + createHash("sha256").update(`dry-run:${role}:${process.env.COMMIT_SHA}`).digest("hex");
+            }
+            if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
+              console.error(`Invalid or missing digest for ${role}: "${digest}"`);
+              process.exit(1);
+            }
+            writeFileSync(`digests/${role}.digest`, `${digest}\n`, "utf8");
+          '
+
+      - name: Upload role digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.role }}
+          path: digests/${{ matrix.role }}.digest
+          retention-days: 7
+
+  assemble-manifests:
+    name: Assemble digest manifests & pinned compose.desktop.yaml
+    runs-on: ubuntu-latest
+    needs: [prepare, images]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Download role digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Render image-digests.json, image-digests.txt, and pinned compose.desktop.yaml
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IMAGE_REGISTRY: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}
+        run: |
+          node scripts/render-release-compose.mjs \
+            --compose deploy/desktop/compose.desktop.yaml \
+            --tag "${RELEASE_TAG}" \
+            --version "${RELEASE_VERSION}" \
+            --registry "${IMAGE_REGISTRY}" \
+            --broker-digest "$(cat digests/broker.digest)" \
+            --transport-worker-digest "$(cat digests/transport-worker.digest)" \
+            --egress-proxy-digest "$(cat digests/egress-proxy.digest)" \
+            --mcp-server-digest "$(cat digests/mcp-server.digest)" \
+            --out-dir release-manifests
+
+      - name: Upload assembled release manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifests
+          path: release-manifests/
+          retention-days: 14
+
+  cli-packages:
+    name: Pack standalone CLI tarballs & SHA256SUMS
+    runs-on: ubuntu-latest
+    needs: [prepare, assemble-manifests]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: 'npm'
+
+      - name: Install dependencies (lifecycle scripts disabled)
+        run: npm ci --ignore-scripts
+
+      - name: Synchronize publishable CLI package versions with release tag
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e '
+            const { readFileSync, writeFileSync } = require("node:fs");
+            const version = process.env.RELEASE_VERSION;
+            const pkgPaths = [
+              "packages/core-contracts/package.json",
+              "apps/owner-cli/package.json",
+              "apps/mcp-stdio/package.json",
+            ];
+            for (const pkgPath of pkgPaths) {
+              const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+              if (pkg.private === true) {
+                console.error(`Publishable package ${pkgPath} must not have private: true`);
+                process.exit(1);
+              }
+              pkg.version = version;
+              if (pkg.dependencies && pkg.dependencies["@wa-mcp-gateway/core-contracts"]) {
+                pkg.dependencies["@wa-mcp-gateway/core-contracts"] = version;
+              }
+              writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+            }
+            console.log(`Synchronized publishable packages to version ${version}`);
+          '
+
+      - name: Build workspaces
+        run: npm run build
+
+      - name: Download assembled release manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: release-bundle
+
+      - name: Pack CLI tarballs into release-bundle
+        run: |
+          mkdir -p release-bundle
+          if [ -f scripts/verify-cli-packages.mjs ] && grep -q -- '--out-dir' scripts/verify-cli-packages.mjs; then
+            node scripts/verify-cli-packages.mjs --out-dir release-bundle
+          else
+            npm pack --workspace=@wa-mcp-gateway/core-contracts --pack-destination release-bundle
+            npm pack --workspace=@wa-mcp-gateway/owner-cli --pack-destination release-bundle
+            npm pack --workspace=@wa-mcp-gateway/mcp-stdio --pack-destination release-bundle
+          fi
+
+      - name: Generate SHA256SUMS over all release artifacts
+        run: |
+          (
+            cd release-bundle
+            rm -f SHA256SUMS
+            LC_ALL=C sha256sum \
+              wa-mcp-gateway-core-contracts-*.tgz \
+              wa-mcp-gateway-owner-cli-*.tgz \
+              wa-mcp-gateway-mcp-stdio-*.tgz \
+              compose.desktop.yaml \
+              image-digests.json \
+              image-digests.txt \
+              > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle/
+          retention-days: 14
+
+  verify-release:
+    name: Verify release artifacts (multi-arch, containers, SHA256SUMS, CLI smoke)
+    runs-on: ubuntu-latest
+    needs: [prepare, cli-packages]
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR (read-only verification)
+        if: needs.prepare.outputs.is_dry_run != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+
+      - name: Run blocking release artifact verification suite
+        env:
+          IS_DRY_RUN: ${{ needs.prepare.outputs.is_dry_run }}
+        run: |
+          if [ "${IS_DRY_RUN}" = "true" ]; then
+            node scripts/verify-release-artifacts.mjs \
+              --dockerfile Dockerfile \
+              --artifacts-dir release-bundle \
+              --skip-registry \
+              --skip-containers
+          else
+            node scripts/verify-release-artifacts.mjs \
+              --dockerfile Dockerfile \
+              --artifacts-dir release-bundle
+          fi
+
+  publish-npm:
+    name: Publish standalone CLI packages to npm
+    runs-on: ubuntu-latest
+    needs: [prepare, verify-release]
+    if: needs.prepare.outputs.is_dry_run != 'true' && vars.NPM_PUBLISH_ENABLED == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+
+      - name: Publish tarballs to npm with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          NPM_DIST_TAG="latest"
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            NPM_DIST_TAG="next"
+          fi
+          for prefix in \
+            wa-mcp-gateway-core-contracts- \
+            wa-mcp-gateway-owner-cli- \
+            wa-mcp-gateway-mcp-stdio-; do
+            tarball="$(ls release-bundle/${prefix}*.tgz | head -n 1)"
+            echo "Publishing ${tarball} with dist-tag=${NPM_DIST_TAG}"
+            npm publish "${tarball}" --access public --provenance --tag "${NPM_DIST_TAG}"
+          done
+
+  release:
+    name: Finalize GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, verify-release, publish-npm]
+    if: >-
+      always() &&
+      needs.prepare.outputs.is_dry_run != 'true' &&
+      needs.prepare.result == 'success' &&
+      needs.verify-release.result == 'success' &&
+      (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle
+
+      - name: Compose release notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          {
+            echo "## wa-mcp-gateway ${RELEASE_TAG}"
+            echo ""
+            echo "### Multi-Arch GHCR Container Digests (\`linux/amd64\`, \`linux/arm64\`)"
+            echo ""
+            echo '```text'
+            cat release-bundle/image-digests.txt
+            echo '```'
+            echo ""
+            echo "### Checksums (\`SHA256SUMS\`)"
+            echo ""
+            echo '```text'
+            cat release-bundle/SHA256SUMS
+            echo '```'
+            echo ""
+            echo "### Zero-Clone Docker Desktop Quickstart"
+            echo ""
+            echo '```bash'
+            echo "sha256sum -c SHA256SUMS"
+            echo "npx @wa-mcp-gateway/owner-cli secrets init --dir ./secrets --slots 3"
+            echo "docker compose -f compose.desktop.yaml --profile slot-1 up -d"
+            echo '```'
+          } > release-notes.md
+
+          EXTRA_FLAGS=""
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
+
+          gh release create "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            release-bundle/*.tgz \
+            release-bundle/compose.desktop.yaml \
+            release-bundle/image-digests.json \
+            release-bundle/image-digests.txt \
+            release-bundle/SHA256SUMS \
+            --title "wa-mcp-gateway ${RELEASE_TAG}" \
+            --notes-file release-notes.md \
+            ${EXTRA_FLAGS}
