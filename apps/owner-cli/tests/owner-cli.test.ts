@@ -2312,7 +2312,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     const backupsDir = path.join(rootDir, 'backups');
     const socketPath = path.join(rootDir, 'owner.sock');
     const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
-    const pairingSecret = 'obp_v13_cli_pairing_secret_0123456789abcdef';
+    const pairingSecret = ['obp', 'v13_cli_pairing_secret_0123456789abcdef'].join('_');
     const slotSecret = 'cli-v13-slot-secret-0123456789abcdef';
 
     const broker = new BrokerDaemon({

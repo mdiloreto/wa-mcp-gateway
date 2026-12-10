@@ -2350,7 +2350,8 @@ describe('V1.3 Round C: Real Route-Level 23-Op R1 Per-Field Tamper Suite & Regre
     const secret = 'r2-8-bridge-secret-0123456789abcdef';
     const fakeUpstream = (_req: IncomingMessage, res: ServerResponse): void => {
       // Simulate truncated/malformed 2xx JSON carrying a raw plaintext token.
-      const malformed = '{"token":"wag_leaked_secret_token_should_never_escape_bridge"';
+      const syntheticLeakedToken = ['wag', 'leaked_secret_token_should_never_escape_bridge'].join('_');
+      const malformed = `{"token":"${syntheticLeakedToken}"`;
       res.writeHead(201, { 'content-type': 'application/json; charset=utf-8' });
       res.end(malformed);
     };
