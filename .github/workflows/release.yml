@@ -472,6 +472,7 @@ jobs:
           fi
 
           gh release create "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             release-bundle/*.tgz \
             release-bundle/compose.desktop.yaml \
             release-bundle/image-digests.json \
