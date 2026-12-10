@@ -22,9 +22,13 @@ describe('canonical error code registry', () => {
       ERR_MANDATE_EXPIRED: { httpStatus: 403, retryable: false },
       ERR_MANDATE_REVOKED: { httpStatus: 403, retryable: false },
       ERR_MANDATE_BUDGET_EXCEEDED: { httpStatus: 403, retryable: false },
+      ERR_ELEVATION_EXPIRED: { httpStatus: 403, retryable: false },
+      ERR_ELEVATION_REVOKED: { httpStatus: 403, retryable: false },
+      ERR_ELEVATION_BUDGET_EXCEEDED: { httpStatus: 403, retryable: false },
       ERR_APPROVAL_REQUIRED: { httpStatus: 403, retryable: false },
       ERR_STEP_UP_REQUIRED: { httpStatus: 403, retryable: false },
       ERR_STEP_UP_INVALID: { httpStatus: 403, retryable: false },
+      ERR_STEP_UP_ASSURANCE_TOO_LOW: { httpStatus: 403, retryable: false },
       ERR_NOT_FOUND: { httpStatus: 404, retryable: false },
       ERR_IDEMPOTENCY_CONFLICT: { httpStatus: 409, retryable: false },
       ERR_OUTBOX_DUPLICATE: { httpStatus: 409, retryable: false },
@@ -43,10 +47,10 @@ describe('canonical error code registry', () => {
       ERR_TRANSPORT_DISCONNECTED: { httpStatus: 503, retryable: true },
     };
 
-  it('defines exactly 28 canonical error codes with deterministic HTTP status and retryable flags', () => {
-    expect(ERROR_CODES).toHaveLength(28);
-    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(28);
-    expect(Object.keys(expectedMappings)).toHaveLength(28);
+  it('defines exactly 32 canonical error codes with deterministic HTTP status and retryable flags', () => {
+    expect(ERROR_CODES).toHaveLength(32);
+    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(32);
+    expect(Object.keys(expectedMappings)).toHaveLength(32);
 
     for (const code of ERROR_CODES) {
       expect(ErrorCodeSchema.parse(code)).toBe(code);

@@ -29,11 +29,14 @@ export interface AliasScopeFilterOptions {
   readonly aliasId?: string;
   readonly aliasIds?: readonly string[];
   readonly allowedAliasIds?: readonly string[];
+  readonly excludedAliasIds?: readonly string[];
+  readonly hideAutoAliases?: boolean;
 }
 
 /**
  * Combines explicit `aliasId` / `aliasIds` filters with an optional caller `allowedAliasIds`
- * scope. Returns `null` only when both explicit filter and caller scope are unscoped.
+ * scope (and subtracts any `excludedAliasIds` from a finite effective allow-list).
+ * Returns `null` only when both explicit filter and caller scope are unscoped.
  * Returns an empty array `[]` when the caller has zero authorized aliases (fail-closed).
  */
 export function resolveEffectiveAliasIds(
@@ -54,14 +57,24 @@ export function resolveEffectiveAliasIds(
 
   const allowed =
     options?.allowedAliasIds !== undefined ? new Set(options.allowedAliasIds) : null;
+  const excluded =
+    options?.excludedAliasIds !== undefined && options.excludedAliasIds.length > 0
+      ? new Set(options.excludedAliasIds)
+      : null;
 
+  let effective: string[] | null;
   if (requested === null) {
-    return allowed === null ? null : [...allowed];
+    effective = allowed === null ? null : [...allowed];
+  } else if (allowed === null) {
+    effective = requested;
+  } else {
+    effective = requested.filter((id) => allowed.has(id));
   }
-  if (allowed === null) {
-    return requested;
+
+  if (effective !== null && excluded !== null) {
+    return effective.filter((id) => !excluded.has(id));
   }
-  return requested.filter((id) => allowed.has(id));
+  return effective;
 }
 
 interface DecodedCursorPayload {
@@ -446,6 +459,64 @@ export class MessagesRepository {
     });
   }
 
+  /**
+   * Atomically deletes all stored messages belonging to `aliasIds` on `accountId`,
+   * clears any `participant_alias_id` references to those aliases, and advances
+   * prune watermarks + `min_retained_seq`.
+   */
+  public deleteByAliasIds(accountId: string, aliasIds: readonly string[]): number {
+    const unique = [...new Set(aliasIds.filter((id) => id.length > 0))];
+    if (unique.length === 0) {
+      return 0;
+    }
+
+    return this.database.transaction(() => {
+      const placeholders = unique.map(() => '?').join(', ');
+
+      const grouped = this.database.db
+        .prepare(
+          `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+           FROM messages
+           WHERE account_id = ? AND alias_id IN (${placeholders})
+           GROUP BY account_id, alias_id`,
+        )
+        .all(accountId, ...unique) as {
+        account_id: string;
+        alias_id: string;
+        max_seq: number;
+      }[];
+
+      this.database.db
+        .prepare(
+          `UPDATE messages
+           SET participant_alias_id = NULL
+           WHERE account_id = ? AND participant_alias_id IN (${placeholders})`,
+        )
+        .run(accountId, ...unique);
+
+      if (grouped.length === 0) {
+        return 0;
+      }
+
+      const result = this.database.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE account_id = ? AND alias_id IN (${placeholders})`,
+        )
+        .run(accountId, ...unique);
+
+      this.recordPrunedWatermarks(
+        grouped.map((g) => ({
+          accountId: g.account_id,
+          aliasId: g.alias_id,
+          maxSeq: g.max_seq,
+        })),
+      );
+
+      return Number(result.changes);
+    });
+  }
+
   public getLastSeq(accountId: string): number {
     const row = this.database.db
       .prepare('SELECT last_seq FROM account_message_counters WHERE account_id = ?')
@@ -530,27 +601,49 @@ export class MessagesRepository {
       return [];
     }
 
-    const rows = (
-      effectiveAliasIds !== null
-        ? this.database.db
-            .prepare(
-              `SELECT * FROM messages
-               WHERE account_id = ?
-                 AND alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})
-                 AND account_seq > ?
-               ORDER BY account_seq ASC
-               LIMIT ?`,
-            )
-            .all(accountId, ...effectiveAliasIds, afterSeq, limit)
-        : this.database.db
-            .prepare(
-              `SELECT * FROM messages
-               WHERE account_id = ? AND account_seq > ?
-               ORDER BY account_seq ASC
-               LIMIT ?`,
-            )
-            .all(accountId, afterSeq, limit)
-    ) as unknown as MessageRow[];
+    const excludedAliasIds =
+      options?.excludedAliasIds !== undefined
+        ? [...new Set(options.excludedAliasIds.filter((id) => id.length > 0))]
+        : [];
+    const hideAutoAliases = options?.hideAutoAliases === true;
+
+    const clauses: string[] = ['m.account_id = ?', 'm.account_seq > ?'];
+    const params: (string | number)[] = [accountId, afterSeq];
+
+    if (effectiveAliasIds !== null) {
+      clauses.push(`m.alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})`);
+      params.push(...effectiveAliasIds);
+    }
+
+    if (excludedAliasIds.length > 0) {
+      const exclPlaceholders = excludedAliasIds.map(() => '?').join(', ');
+      if (effectiveAliasIds === null) {
+        clauses.push(`m.alias_id NOT IN (${exclPlaceholders})`);
+        params.push(...excludedAliasIds);
+      }
+      clauses.push(
+        `(m.participant_alias_id IS NULL OR m.participant_alias_id NOT IN (${exclPlaceholders}))`,
+      );
+      params.push(...excludedAliasIds);
+    }
+
+    if (hideAutoAliases) {
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM aliases al WHERE al.alias_id = m.alias_id AND al.source = 'auto')`,
+      );
+    }
+
+    params.push(limit);
+
+    const rows = this.database.db
+      .prepare(
+        `SELECT m.*
+         FROM messages m
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY m.account_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as MessageRow[];
 
     return rows.map(mapRowToMessage);
   }
@@ -581,6 +674,12 @@ export class MessagesRepository {
       ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
       ...(options.allowedAliasIds !== undefined
         ? { allowedAliasIds: options.allowedAliasIds }
+        : {}),
+      ...(options.excludedAliasIds !== undefined
+        ? { excludedAliasIds: options.excludedAliasIds }
+        : {}),
+      ...(options.hideAutoAliases !== undefined
+        ? { hideAutoAliases: options.hideAutoAliases }
         : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     });

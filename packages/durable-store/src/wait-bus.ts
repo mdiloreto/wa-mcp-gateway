@@ -28,6 +28,7 @@ interface ActiveWaiter {
   readonly tokenId: string;
   readonly accountId: string;
   readonly allowedAliasIds?: ReadonlySet<string>;
+  readonly excludedAliasIds?: ReadonlySet<string>;
   readonly afterSeq: number;
   readonly limit: number;
   readonly onNotify: (record: StoredMessageRecord) => void;
@@ -75,11 +76,39 @@ export class MessageWaitBus {
       if (waiter.allowedAliasIds !== undefined && !waiter.allowedAliasIds.has(record.aliasId)) {
         continue;
       }
+      if (
+        waiter.excludedAliasIds !== undefined &&
+        (waiter.excludedAliasIds.has(record.aliasId) ||
+          (record.participantAliasId !== undefined &&
+            waiter.excludedAliasIds.has(record.participantAliasId)))
+      ) {
+        continue;
+      }
       if (record.seq <= waiter.afterSeq) {
         continue;
       }
       waiter.onNotify(record);
     }
+  }
+
+  /**
+   * Immediately aborts all active waiters owned by `tokenId` (used by L0 kill-switch
+   * and token revocation). Returns the number of waiters aborted.
+   */
+  public abortWaitersForToken(tokenId: string, reason?: Error): number {
+    const err =
+      reason ??
+      new GatewayError('ERR_FORBIDDEN', `Token '${tokenId}' is no longer authorized to wait`);
+    let aborted = 0;
+    for (const accountSet of [...this.waitersByAccount.values()]) {
+      for (const waiter of [...accountSet]) {
+        if (waiter.tokenId === tokenId) {
+          waiter.cancel(err);
+          aborted += 1;
+        }
+      }
+    }
+    return aborted;
   }
 
   /**
@@ -117,6 +146,10 @@ export class MessageWaitBus {
 
     const allowedAliasSet: ReadonlySet<string> | undefined =
       effectiveAliasIds !== null ? new Set(effectiveAliasIds) : undefined;
+    const excludedAliasSet: ReadonlySet<string> | undefined =
+      options.excludedAliasIds !== undefined && options.excludedAliasIds.length > 0
+        ? new Set(options.excludedAliasIds)
+        : undefined;
 
     if (options.signal?.aborted) {
       const abortReason: unknown = options.signal.reason;
@@ -201,6 +234,12 @@ export class MessageWaitBus {
           ...(options.allowedAliasIds !== undefined
             ? { allowedAliasIds: options.allowedAliasIds }
             : {}),
+          ...(options.excludedAliasIds !== undefined
+            ? { excludedAliasIds: options.excludedAliasIds }
+            : {}),
+          ...(options.hideAutoAliases !== undefined
+            ? { hideAutoAliases: options.hideAutoAliases }
+            : {}),
           limit,
         });
 
@@ -234,6 +273,7 @@ export class MessageWaitBus {
         tokenId: options.tokenId,
         accountId: options.accountId,
         ...(allowedAliasSet !== undefined ? { allowedAliasIds: allowedAliasSet } : {}),
+        ...(excludedAliasSet !== undefined ? { excludedAliasIds: excludedAliasSet } : {}),
         afterSeq,
         limit,
         onNotify: () => {

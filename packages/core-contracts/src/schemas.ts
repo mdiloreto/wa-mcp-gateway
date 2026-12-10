@@ -39,9 +39,22 @@ export const GATEWAY_V1_2_CAPABILITIES = [
 export const GatewayV12CapabilitySchema = z.enum(GATEWAY_V1_2_CAPABILITIES);
 export type GatewayV12Capability = z.infer<typeof GatewayV12CapabilitySchema>;
 
+export const GATEWAY_V1_3_CAPABILITIES = [
+  'permission_tiers',
+  'chat_blacklists',
+  'read_all_except_blacklist',
+  'passkey_stepup_acr',
+  'batch_stepup',
+  'jit_elevation_grants',
+] as const;
+
+export const GatewayV13CapabilitySchema = z.enum(GATEWAY_V1_3_CAPABILITIES);
+export type GatewayV13Capability = z.infer<typeof GatewayV13CapabilitySchema>;
+
 export const GATEWAY_CAPABILITIES = [
   ...GATEWAY_V1_1_CAPABILITIES,
   ...GATEWAY_V1_2_CAPABILITIES,
+  ...GATEWAY_V1_3_CAPABILITIES,
 ] as const;
 
 export const GatewayCapabilitySchema = z.enum(GATEWAY_CAPABILITIES);
@@ -81,6 +94,154 @@ export function normalizeAccountRole(role?: AccountRole | null): AccountRole {
   }
   return parsed.data;
 }
+
+export const ACCOUNT_READ_MODES = ['whitelist', 'all_except_blacklist'] as const;
+export const AccountReadModeSchema = z.enum(ACCOUNT_READ_MODES);
+export type AccountReadMode = z.infer<typeof AccountReadModeSchema>;
+export const DEFAULT_ACCOUNT_READ_MODE: AccountReadMode = 'whitelist';
+
+export function normalizeAccountReadMode(readMode?: AccountReadMode | null): AccountReadMode {
+  if (readMode === undefined || readMode === null) {
+    return DEFAULT_ACCOUNT_READ_MODE;
+  }
+  const parsed = AccountReadModeSchema.safeParse(readMode);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid account readMode: expected 'whitelist' or 'all_except_blacklist'`,
+      { field: 'readMode' },
+    );
+  }
+  return parsed.data;
+}
+
+export const ALIAS_SOURCES = ['owner', 'auto'] as const;
+export const AliasSourceSchema = z.enum(ALIAS_SOURCES);
+export type AliasSource = z.infer<typeof AliasSourceSchema>;
+export const DEFAULT_ALIAS_SOURCE: AliasSource = 'owner';
+
+export const AUTO_ALIAS_PREFIX = 'auto_';
+export const MAX_AUTO_ALIASES_PER_ACCOUNT = 500;
+export const MAX_AUTO_ALIASES_PER_HOUR = 50;
+
+export const AutoAliasStateSchema = z.strictObject({
+  enabled: z.boolean(),
+  disabledReason: z.enum(['missing_self_identity', 'cap_reached']).nullable(),
+  autoAliasCount: z.number().int().min(0),
+  autoAliasCap: z.number().int().min(1),
+});
+export type AutoAliasState = z.infer<typeof AutoAliasStateSchema>;
+
+export const PERMISSION_TIERS = ['L0', 'L1', 'L2', 'L3', 'L4'] as const;
+export const PermissionTierSchema = z.enum(PERMISSION_TIERS);
+export type PermissionTier = z.infer<typeof PermissionTierSchema>;
+
+export const PERMISSION_TIER_RANK: Readonly<Record<PermissionTier, number>> = Object.freeze({
+  L0: 0,
+  L1: 1,
+  L2: 2,
+  L3: 3,
+  L4: 4,
+});
+
+/**
+ * Resolves a numeric rank for permission tier transition gating (R7).
+ * Legacy tokens (`permissionTier === null | undefined`) rank as `L3` (3).
+ */
+export function resolvePermissionTierRank(tier: PermissionTier | null | undefined): number {
+  if (tier === null || tier === undefined) {
+    return PERMISSION_TIER_RANK.L3;
+  }
+  return PERMISSION_TIER_RANK[tier];
+}
+
+export const BLACKLIST_SCOPES = ['read', 'write', 'both'] as const;
+export const BlacklistScopeSchema = z.enum(BLACKLIST_SCOPES);
+export type BlacklistScope = z.infer<typeof BlacklistScopeSchema>;
+
+export const ChatBlacklistEntrySchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1).nullable(),
+  aliasId: z.string().min(1).nullable(),
+  jids: z.array(z.string().min(1)),
+  scope: BlacklistScopeSchema,
+  reason: z.string().max(256),
+  createdAt: z.string().min(1),
+  revokedAt: z.string().min(1).nullable(),
+});
+export type ChatBlacklistEntry = z.infer<typeof ChatBlacklistEntrySchema>;
+
+export const STEP_UP_ACRS = ['mfa', 'phishing_resistant'] as const;
+export const StepUpAcrSchema = z.enum(STEP_UP_ACRS);
+export type StepUpAcr = z.infer<typeof StepUpAcrSchema>;
+
+export const STEP_UP_FACTOR_TYPES = ['totp', 'passphrase', 'passkey'] as const;
+export const StepUpFactorTypeSchema = z.enum(STEP_UP_FACTOR_TYPES);
+export type StepUpFactorType = z.infer<typeof StepUpFactorTypeSchema>;
+
+export const WEBAUTHN_COSE_ALGORITHMS = [-7, -8, -257] as const;
+export type WebAuthnCoseAlgorithm = (typeof WEBAUTHN_COSE_ALGORITHMS)[number];
+export const WebAuthnCoseAlgorithmSchema = z.union([
+  z.literal(-7),
+  z.literal(-8),
+  z.literal(-257),
+]);
+
+export const WebAuthnAssertionSchema = z.strictObject({
+  rawId: z.string().min(1),
+  clientDataJSON: z.string().min(1),
+  authenticatorData: z.string().min(1),
+  signature: z.string().min(1),
+  userHandle: z.string().min(1).nullable().optional(),
+});
+export type WebAuthnAssertion = z.infer<typeof WebAuthnAssertionSchema>;
+
+export const WebAuthnPopAssertionSchema = z.strictObject({
+  popChallengeId: z.string().min(1),
+  rawId: z.string().min(1),
+  clientDataJSON: z.string().min(1),
+  authenticatorData: z.string().min(1),
+  signature: z.string().min(1),
+  userHandle: z.string().min(1).nullable().optional(),
+});
+export type WebAuthnPopAssertion = z.infer<typeof WebAuthnPopAssertionSchema>;
+
+export const WebAuthnPasskeyEnrollPayloadSchema = z.strictObject({
+  credentialId: z.string().min(1),
+  rpId: z.string().min(1).max(255),
+  coseAlgorithm: WebAuthnCoseAlgorithmSchema,
+  publicKeySpkiBase64: z.string().min(1),
+  transports: z.array(z.string().min(1).max(64)).max(16).optional(),
+  popAssertion: WebAuthnPopAssertionSchema,
+});
+export type WebAuthnPasskeyEnrollPayload = z.infer<typeof WebAuthnPasskeyEnrollPayloadSchema>;
+
+export const ELEVATION_ACTIONS = ['send:text', 'send:menu', 'send:media'] as const;
+export const ElevationActionSchema = z.enum(ELEVATION_ACTIONS);
+export type ElevationAction = z.infer<typeof ElevationActionSchema>;
+
+export const ELEVATION_TARGET_MODES = ['whitelist', 'all_except_blacklist'] as const;
+export const ElevationTargetModeSchema = z.enum(ELEVATION_TARGET_MODES);
+export type ElevationTargetMode = z.infer<typeof ElevationTargetModeSchema>;
+
+export const MIN_ELEVATION_TTL_SECONDS = 300;
+export const MAX_ELEVATION_TTL_SECONDS = 3600;
+export const MAX_ELEVATION_BUDGET = 100;
+export const MAX_ELEVATION_RATE_COUNT = 1000;
+export const MIN_ELEVATION_RATE_PERIOD_SECONDS = 60;
+export const MAX_ELEVATION_RATE_PERIOD_SECONDS = 3600;
+export const MAX_ELEVATION_PENDING_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const ElevationRateLimitSchema = z.strictObject({
+  count: z.number().int().min(1).max(MAX_ELEVATION_RATE_COUNT),
+  periodSeconds: z
+    .number()
+    .int()
+    .min(MIN_ELEVATION_RATE_PERIOD_SECONDS)
+    .max(MAX_ELEVATION_RATE_PERIOD_SECONDS),
+});
+export type ElevationRateLimit = z.infer<typeof ElevationRateLimitSchema>;
 
 export const DOCTOR_PROFILES = ['hardened', 'desktop'] as const;
 export const DoctorProfileSchema = z.enum(DOCTOR_PROFILES);
@@ -207,6 +368,9 @@ export const AccountSchema = z.strictObject({
   slotId: z.string().min(1).nullable(),
   displayName: z.string().min(1).max(128),
   role: AccountRoleSchema.optional(),
+  readMode: AccountReadModeSchema.optional(),
+  allowUnresolvedLidAutoAlias: z.boolean().optional(),
+  autoAliasState: AutoAliasStateSchema.optional(),
   status: AccountStatusSchema,
   policyProfiles: z.array(PolicyProfileSchema).min(1),
   pnJid: z.string().min(1).nullable(),
@@ -242,6 +406,7 @@ export const AliasSchema = z.strictObject({
   jid: z.string().min(1),
   altJids: z.array(z.string().min(1)).optional(),
   allowlisted: z.boolean(),
+  source: AliasSourceSchema.optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 });
@@ -255,6 +420,7 @@ export const AgentAliasSchema = z.strictObject({
   type: AliasTypeSchema,
   displayName: z.string().min(1).max(128),
   allowlisted: z.boolean(),
+  source: AliasSourceSchema.optional(),
 });
 
 export type AgentAlias = z.infer<typeof AgentAliasSchema>;
@@ -304,6 +470,41 @@ export const MandateSchema = z.strictObject({
 });
 
 export type Mandate = z.infer<typeof MandateSchema>;
+
+export const ElevationGrantSchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1),
+  actions: z.array(ElevationActionSchema).min(1),
+  targetMode: ElevationTargetModeSchema,
+  aliasIds: z.array(z.string().min(1)),
+  budgetTotal: z.number().int().min(1).max(MAX_ELEVATION_BUDGET),
+  budgetRemaining: z.number().int().min(0).max(MAX_ELEVATION_BUDGET),
+  rateLimit: ElevationRateLimitSchema.nullable(),
+  approvalMode: MandateApprovalModeSchema,
+  approverAcr: StepUpAcrSchema,
+  reason: z.string().max(256),
+  expiresAt: z.string().min(1),
+  revokedAt: z.string().min(1).nullable(),
+  createdAt: z.string().min(1),
+});
+export type ElevationGrant = z.infer<typeof ElevationGrantSchema>;
+
+export const AgentElevationSummarySchema = z.strictObject({
+  id: z.string().min(1),
+  accountId: z.string().min(1),
+  actions: z.array(ElevationActionSchema).min(1),
+  targetMode: ElevationTargetModeSchema,
+  aliasIds: z.array(z.string().min(1)),
+  budgetTotal: z.number().int().min(1).max(MAX_ELEVATION_BUDGET),
+  budgetRemaining: z.number().int().min(0).max(MAX_ELEVATION_BUDGET),
+  rateLimit: ElevationRateLimitSchema.nullable().optional(),
+  rateUsedInWindow: z.number().int().min(0).nullable().optional(),
+  approvalMode: MandateApprovalModeSchema,
+  expiresAt: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type AgentElevationSummary = z.infer<typeof AgentElevationSummarySchema>;
 
 export function computeMandateExpiringSoon(
   mandate: { readonly expiresAt: string; readonly revokedAt: string | null },
@@ -422,6 +623,7 @@ export const TokenIntrospectResponseSchema = z.strictObject({
   readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   principalId: z.string().min(1).optional(),
+  permissionTier: PermissionTierSchema.nullable().optional(),
 });
 
 export type TokenIntrospectResponse = z.infer<typeof TokenIntrospectResponseSchema>;
@@ -515,10 +717,13 @@ export const WaAccountsListOutputSchema = z.strictObject({
 
 export const WaAliasesListInputSchema = z.strictObject({
   accountId: z.string().min(1),
+  limit: z.number().int().min(1).max(MAX_AUTO_ALIASES_PER_ACCOUNT).optional(),
+  cursor: z.string().min(1).optional(),
 });
 export const WaAliasesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   aliases: z.array(AgentAliasSchema),
+  nextCursor: z.string().nullable().optional(),
 });
 
 export const WaMessagesListInputSchema = z.strictObject({
@@ -624,6 +829,7 @@ export const WaMandatesListInputSchema = z.strictObject({
 export const WaMandatesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   mandates: z.array(MandateSchema),
+  elevations: z.array(AgentElevationSummarySchema).optional(),
 });
 
 export const WaMediaStageInputSchema = z.strictObject({
@@ -717,15 +923,50 @@ export const OwnerStepUpCredentialSchema = z.strictObject({
   challengeId: z.string().min(1),
   code: z.string().min(1).optional(),
   passphrase: z.string().min(1).optional(),
+  webAuthnAssertion: WebAuthnAssertionSchema.optional(),
 });
 export type OwnerStepUpCredential = z.infer<typeof OwnerStepUpCredentialSchema>;
 
 export const OwnerAccountUpdateBodySchema = z.strictObject({
   displayName: z.string().min(1).max(128).optional(),
   role: AccountRoleSchema.optional(),
+  readMode: AccountReadModeSchema.optional(),
+  allowUnresolvedLidAutoAlias: z.boolean().optional(),
+  purgeAutoAliases: z.boolean().optional(),
   stepUp: OwnerStepUpCredentialSchema.optional(),
 });
 export type OwnerAccountUpdateBody = z.infer<typeof OwnerAccountUpdateBodySchema>;
+
+export const MAX_BATCH_STEP_UP_OPS = 8;
+
+export const BATCH_STEP_UP_ALLOWED_OPS = [
+  'alias:add',
+  'alias:update',
+  'blacklist:add',
+  'policy:set',
+  'token:issue',
+  'mandate:create',
+  'mandate:renew',
+  'elevation:grant',
+  'outbox:approve',
+] as const;
+
+export const BatchStepUpAllowedOpSchema = z.enum(BATCH_STEP_UP_ALLOWED_OPS);
+export type BatchStepUpAllowedOp = z.infer<typeof BatchStepUpAllowedOpSchema>;
+
+export const BatchStepUpOperationSchema = z.strictObject({
+  op: BatchStepUpAllowedOpSchema,
+  params: z.record(z.string(), z.unknown()),
+});
+export type BatchStepUpOperation = z.infer<typeof BatchStepUpOperationSchema>;
+
+export const OwnerBatchStepUpBodySchema = z.strictObject({
+  batchId: z.string().min(1).max(128).optional(),
+  operations: z.array(BatchStepUpOperationSchema).min(1).max(MAX_BATCH_STEP_UP_OPS),
+  revealTokens: z.boolean().optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerBatchStepUpBody = z.infer<typeof OwnerBatchStepUpBodySchema>;
 
 export const OwnerMandateCreateBodySchema = z.strictObject({
   accountId: z.string().min(1),

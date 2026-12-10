@@ -166,8 +166,9 @@ describe('V1.1 (schema v2) -> V1.2 (schema v3) migration fixture suite (v3_publi
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2, 3]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4]);
       expect(applied[2]?.name).toBe('v3_public_desktop_readiness');
+      expect(applied[3]?.name).toBe('v4_permission_hierarchy_and_passkey_stepup');
 
       // 1. Existing V1.1 accounts default cleanly to role = 'bot'.
       const rawAccountRoles = store.database.db
@@ -267,7 +268,7 @@ describe('V1.1 (schema v2) -> V1.2 (schema v3) migration fixture suite (v3_publi
     // Reopening after migration v3 is completely idempotent.
     const reopened = openDurableStore({ dbPath, blobsDir });
     try {
-      expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([1, 2, 3]);
+      expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4]);
       expect(reopened.knownChats.listByAccount('acc_v1_1_primary')).toEqual([
         {
           jid: '15551112222@s.whatsapp.net',

@@ -1,12 +1,20 @@
 import type {
   Account,
+  AccountReadMode,
   AccountRole,
   AccountStatus,
   AgentMessage,
   AgentMessageMediaMetaSchema,
   Alias,
+  AliasSource,
   AliasType,
   AllowedMediaMimeType,
+  BlacklistScope,
+  ChatBlacklistEntry,
+  ElevationAction,
+  ElevationGrant,
+  ElevationRateLimit,
+  ElevationTargetMode,
   ErrorCode,
   Mandate,
   MandateAction,
@@ -18,8 +26,11 @@ import type {
   OutboxCancelReason,
   OutboxItem,
   OutboxStatus,
+  PermissionTier,
   PolicyProfile,
   SelfChatIdentities,
+  StepUpAcr,
+  StepUpFactorType,
   TokenScope,
   TransportOutboxSeenResult,
   TransportReceiptStatus,
@@ -29,10 +40,14 @@ import type {
 } from '@wa-mcp-gateway/core-contracts';
 import type { z } from 'zod';
 
+export type { StepUpFactorType };
+
 export type AgentMessageMediaMeta = z.infer<typeof AgentMessageMediaMetaSchema>;
 
 export interface AccountRecord extends Account {
   readonly role: AccountRole;
+  readonly readMode: AccountReadMode;
+  readonly allowUnresolvedLidAutoAlias: boolean;
   readonly disconnectReason: string | null;
 }
 
@@ -40,6 +55,8 @@ export interface CreateAccountInput {
   readonly id: string;
   readonly displayName: string;
   readonly role?: AccountRole;
+  readonly readMode?: AccountReadMode;
+  readonly allowUnresolvedLidAutoAlias?: boolean;
   readonly slotId?: string | null;
   readonly status?: AccountStatus;
   readonly policyProfiles?: readonly PolicyProfile[];
@@ -53,12 +70,26 @@ export interface UpdateAccountInput {
   readonly slotId?: string | null;
   readonly displayName?: string;
   readonly role?: AccountRole;
+  readonly readMode?: AccountReadMode;
+  readonly allowUnresolvedLidAutoAlias?: boolean;
   readonly status?: AccountStatus;
   readonly pnJid?: string | null;
   readonly lidJid?: string | null;
   readonly disconnectReason?: string | null;
   readonly linkedAt?: string | null;
   readonly now?: string;
+}
+
+export interface PurgedAutoAliasInfo {
+  readonly aliasId: string;
+  readonly alias: string;
+  readonly jid: string;
+  readonly purgedMessagesCount: number;
+}
+
+export interface UpdateAccountWithPurgeResult {
+  readonly account: AccountRecord;
+  readonly purgedAutoAliases: readonly PurgedAutoAliasInfo[];
 }
 
 export interface CreateAliasInput {
@@ -70,6 +101,7 @@ export interface CreateAliasInput {
   readonly type: AliasType;
   readonly displayName: string;
   readonly allowlisted?: boolean;
+  readonly source?: AliasSource;
   readonly now?: string;
 }
 
@@ -80,10 +112,23 @@ export interface UpdateAliasInput {
   readonly type?: AliasType;
   readonly displayName?: string;
   readonly allowlisted?: boolean;
+  readonly source?: AliasSource;
+  readonly promoteToOwner?: boolean;
   readonly now?: string;
 }
 
-export type AliasRecord = Alias;
+export type AliasRecord = Alias & { readonly source: AliasSource };
+
+export interface DeleteAutoAliasesResult {
+  readonly deletedAliasIds: readonly string[];
+  readonly deletedMessagesCount: number;
+}
+
+export interface MergeAliasesResult {
+  readonly mergedAlias: AliasRecord;
+  readonly sourceAliasId: string;
+  readonly targetAliasId: string;
+}
 
 export type ResolveAliasByJidsResult =
   | { readonly status: 'not_found'; readonly alias: null }
@@ -161,6 +206,7 @@ export interface TokenRecord {
   readonly readAliasIds: readonly string[] | null;
   readonly identityAliasIds: readonly string[] | null;
   readonly principalId: string;
+  readonly permissionTier: PermissionTier | null;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
@@ -178,11 +224,10 @@ export interface CreateTokenInput {
   readonly identityAliasIds?: readonly string[] | null;
   readonly principalId?: string;
   readonly replacesTokenId?: string;
+  readonly permissionTier?: PermissionTier | null;
   readonly expiresAt?: string | null;
   readonly now?: string;
 }
-
-export type StepUpFactorType = 'totp' | 'passphrase';
 
 export interface StepUpBootstrapRecord {
   readonly secretHash: string;
@@ -206,12 +251,72 @@ export interface StepUpChallengeRecord {
   readonly operation: string;
   readonly opHash: string;
   readonly codeHash: string | null;
+  readonly challengeNonce: string | null;
+  readonly paramsJson: string | null;
+  readonly verifiedAt: string | null;
+  readonly verifiedAcr: StepUpAcr | null;
+  readonly verifiedExpiresAt: string | null;
   readonly attempts: number;
   readonly maxAttempts: number;
   readonly expiresAt: string;
   readonly consumedAt: string | null;
   readonly invalidatedAt: string | null;
   readonly createdAt: string;
+}
+
+export interface StepUpPopChallengeRecord {
+  readonly id: string;
+  readonly nonce: string;
+  readonly publicKeySpkiSha256: string;
+  readonly rpId: string;
+  readonly expiresAt: string;
+  readonly consumedAt: string | null;
+  readonly createdAt: string;
+}
+
+export interface BatchExecutionRecord {
+  readonly batchId: string;
+  readonly status: string;
+  readonly summary: Record<string, unknown>;
+  readonly createdAt: string;
+}
+
+export interface JidPairRecord {
+  readonly accountId: string;
+  readonly pnJid: string;
+  readonly lidJid: string;
+  readonly updatedAt: string;
+}
+
+export type ChatBlacklistRecord = ChatBlacklistEntry;
+
+export interface CreateBlacklistInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly tokenId?: string | null;
+  readonly aliasId?: string | null;
+  readonly jids?: readonly string[];
+  readonly scope: BlacklistScope;
+  readonly reason?: string;
+  readonly now?: string;
+}
+
+export type ElevationGrantRecord = ElevationGrant;
+
+export interface CreateElevationGrantInput {
+  readonly id?: string;
+  readonly accountId: string;
+  readonly tokenId: string;
+  readonly actions: readonly ElevationAction[];
+  readonly targetMode?: ElevationTargetMode;
+  readonly aliasIds?: readonly string[];
+  readonly budgetTotal: number;
+  readonly rateLimit?: ElevationRateLimit | null;
+  readonly approvalMode?: MandateApprovalMode;
+  readonly approverAcr: StepUpAcr;
+  readonly reason: string;
+  readonly expiresAt: string;
+  readonly now?: string;
 }
 
 export type AuditSeverity = 'info' | 'warn' | 'high' | 'critical';
@@ -384,6 +489,8 @@ export type OutboxActionPayload =
     };
 
 export interface OutboxRecord extends OutboxItem {
+  readonly elevationGrantId: string | null;
+  readonly ownerApprovedAt: string | null;
   readonly payload: OutboxActionPayload;
   readonly mediaRef: string | null;
   readonly mediaSha256: string | null;
@@ -412,6 +519,7 @@ export interface CreateOutboxInput {
   readonly aliasId: string;
   readonly tokenId: string;
   readonly mandateId?: string | null;
+  readonly elevationGrantId?: string | null;
   readonly action: OutboxAction;
   readonly initialStatus: 'pending_approval' | 'queued';
   readonly idempotencyKey: string;
@@ -482,6 +590,8 @@ export interface WaitForMessagesOptions {
   readonly aliasId?: string;
   readonly aliasIds?: readonly string[];
   readonly allowedAliasIds?: readonly string[];
+  readonly excludedAliasIds?: readonly string[];
+  readonly hideAutoAliases?: boolean;
   readonly cursor?: string;
   readonly timeoutMs?: number;
   readonly limit?: number;
