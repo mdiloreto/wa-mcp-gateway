@@ -58,6 +58,8 @@ interface FakeSocketController {
   readonly sentNodes: BinaryNode[];
   readonly lidPnStore: { lid: string; pn: string }[];
   readonly getPNsForLIDsCalls: string[][];
+  lidLookupGate: Promise<void> | null;
+  lidLookupFails: boolean;
   ended: boolean;
   isOpen: boolean;
   emit<K extends keyof BaileysEventMap>(event: K, payload: BaileysEventMap[K]): void;
@@ -108,6 +110,8 @@ function createFakeSocket(): FakeSocketController {
     sentNodes,
     lidPnStore,
     getPNsForLIDsCalls,
+    lidLookupGate: null,
+    lidLookupFails: false,
     ended: false,
     isOpen: true,
     emit(event, payload) {
@@ -136,9 +140,15 @@ function createFakeSocket(): FakeSocketController {
       user: { id: '15550009999@s.whatsapp.net' },
       signalRepository: {
         lidMapping: {
-          getPNsForLIDs: (lids: string[]) => {
+          getPNsForLIDs: async (lids: string[]) => {
             getPNsForLIDsCalls.push([...lids]);
-            return Promise.resolve(lidPnStore.filter((m) => lids.includes(m.lid)));
+            if (controller.lidLookupGate !== null) {
+              await controller.lidLookupGate;
+            }
+            if (controller.lidLookupFails) {
+              throw new Error('lid lookup failed');
+            }
+            return lidPnStore.filter((m) => lids.includes(m.lid));
           },
         },
       },
@@ -2542,6 +2552,222 @@ describe('BaileysAccountTransport', () => {
         maxBytes: 1024,
       }),
     ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+  });
+
+  it('serializes link-time batches so a later batch cannot overtake a pending LID lookup', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    fakeSocket.lidPnStore.push({ lid: '1003001@lid', pn: '15550103001@s.whatsapp.net' });
+    let releaseLookup!: () => void;
+    fakeSocket.lidLookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'ORDER-B1-LID', remoteJid: '1003001@lid', fromMe: false },
+          message: { conversation: 'batch one lid' },
+        },
+        {
+          key: { id: 'ORDER-B1-PN', remoteJid: '15550103001@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'batch one pn' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+    });
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'ORDER-B2-PN', remoteJid: '15550103002@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'batch two' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+    });
+
+    await waitFor(() => fakeSocket.getPNsForLIDsCalls.length === 1, 'first LID lookup started');
+    // Give the second batch a chance to (incorrectly) overtake before releasing the lookup.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(0);
+
+    releaseLookup();
+    await waitFor(
+      () => events.filter((event) => event.event === 'inboundMessage').length === 3,
+      'both link-time batches emitted',
+    );
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['ORDER-B1-LID', 'ORDER-B1-PN', 'ORDER-B2-PN']);
+  });
+
+  it('drops a link-time batch and logs when the socket is torn down during the LID lookup', async () => {
+    const authDir = await makeTempDir();
+    const logLines: string[] = [];
+    const logSink = new Writable({
+      write(chunk: Buffer, _encoding, cb) {
+        logLines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    let releaseLookup!: () => void;
+    const fakeSocket = createFakeSocket();
+    fakeSocket.lidLookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      logger: pino({ level: 'trace' }, logSink),
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'LINK-DROPPED-1', remoteJid: '1003002@lid', fromMe: false },
+          message: { conversation: 'dropped batch' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+    });
+
+    await waitFor(() => fakeSocket.getPNsForLIDsCalls.length === 1, 'LID lookup started');
+    await transport.disconnect();
+    releaseLookup();
+
+    const isDroppedLog = (line: string): boolean =>
+      line.includes('Dropped link-time history batch');
+    await waitFor(() => logLines.some(isDroppedLog), 'dropped batch warning logged');
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(0);
+    const droppedLine = logLines.find(isDroppedLog) ?? '';
+    const parsed = JSON.parse(droppedLine) as Record<string, unknown>;
+    expect(parsed.skipped).toBe(1);
+    expect(droppedLine).not.toContain('LINK-DROPPED-1');
+    expect(droppedLine).not.toContain('1003002@lid');
+  });
+
+  it('still emits a link-time batch from fallbacks when getPNsForLIDs rejects', async () => {
+    const authDir = await makeTempDir();
+    const logLines: string[] = [];
+    const logSink = new Writable({
+      write(chunk: Buffer, _encoding, cb) {
+        logLines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const fakeSocket = createFakeSocket();
+    fakeSocket.lidLookupFails = true;
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      logger: pino({ level: 'trace' }, logSink),
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      lidPnMappings: [{ lid: '1003003@lid', pn: '15550103003@s.whatsapp.net' }],
+      messages: [
+        {
+          key: { id: 'LINK-FALLBACK-1', remoteJid: '1003003@lid', fromMe: false },
+          message: { conversation: 'fallback mapped' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+    });
+
+    await waitFor(
+      () => events.filter((event) => event.event === 'inboundMessage').length === 1,
+      'fallback link-time batch emitted',
+    );
+    const inbound = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload] : [],
+    );
+    expect(inbound[0]?.remoteJidAlt).toBe('15550103003@s.whatsapp.net');
+    expect(logLines.some((line) => line.includes('lid lookup failed'))).toBe(true);
+  });
+
+  it('sorts link-time messages without a usable timestamp last', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'LINK-NO-TS', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'no timestamp' },
+        },
+        {
+          key: { id: 'LINK-TS-OLD', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          messageTimestamp: 1_700_000_100,
+          message: { conversation: 'old' },
+        },
+        {
+          key: { id: 'LINK-TS-NEW', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          messageTimestamp: 1_700_000_300,
+          message: { conversation: 'new' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+    });
+
+    await waitFor(
+      () => events.filter((event) => event.event === 'inboundMessage').length === 3,
+      'no-timestamp link-time batch emitted',
+    );
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['LINK-TS-OLD', 'LINK-TS-NEW', 'LINK-NO-TS']);
   });
 
   it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {

@@ -80,6 +80,7 @@ import {
   mapInboundWAMessage,
   mapMessageUpdateToReceipt,
   mapUserReceiptUpdateToReceipt,
+  toNumericTimestamp,
   type KnownChatNameCache,
 } from './inbound-mapper.js';
 import {
@@ -494,26 +495,16 @@ function resolvePnJidForAcceptedMessage(
 }
 
 /**
- * Converts a history `messageTimestamp` (unix seconds as number or Long) to a number for
- * ordering. Missing/invalid values sort as 0; callers keep input order for ties.
+ * Sort key (epoch ms) for a history `messageTimestamp`, using the same conversion as the
+ * inbound mapper: values over 1e12 are already milliseconds, anything else is unix seconds.
+ * Messages with no usable timestamp get the mapper's current-time stamp, so they sort last.
  */
-function historyMessageTimestampSeconds(value: unknown): number {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
+function historyMessageSortKeyMs(value: unknown): number {
+  const raw = toNumericTimestamp(value);
+  if (raw === undefined || raw <= 0) {
+    return Number.POSITIVE_INFINITY;
   }
-  if (typeof value === 'bigint') {
-    return Number(value);
-  }
-  if (
-    typeof value === 'object' &&
-    value !== null &&
-    'toNumber' in value &&
-    typeof (value as { toNumber?: unknown }).toNumber === 'function'
-  ) {
-    const converted = (value as { toNumber(): number }).toNumber();
-    return Number.isFinite(converted) ? converted : 0;
-  }
-  return 0;
+  return raw > 1e12 ? raw : raw * 1000;
 }
 
 /**
@@ -696,6 +687,8 @@ export class BaileysAccountTransport implements AccountTransport {
   private socket: BaileysSocketLike | null = null;
   private detachSocketListeners: (() => void) | null = null;
   private pendingHistoryFetch: PendingHistoryFetch | null = null;
+  /** Serializes link-time history batches so they reach the broker in delivery order. */
+  private linkTimeHistoryTail: Promise<void> = Promise.resolve();
   private reconnectTimer: TimerHandle | null = null;
   private connectWatchdogTimer: TimerHandle | null = null;
   private reconnectAttempt = 0;
@@ -1366,31 +1359,42 @@ export class BaileysAccountTransport implements AccountTransport {
     const pnByLid = await resolveLinkTimePnJidMap(sock, payload, eligible, this.logger);
     // The socket may have been torn down while LID mappings were resolving.
     if (this.socket !== sock) {
+      this.logger.warn(
+        { skipped: eligible.length },
+        'Dropped link-time history batch for stale socket',
+      );
       return;
     }
     const ordered = eligible
-      .map((msg, index) => ({ msg, index, ts: historyMessageTimestampSeconds(msg.messageTimestamp) }))
-      .sort((a, b) => a.ts - b.ts || a.index - b.index);
+      .map((msg, index) => ({ msg, index, ts: historyMessageSortKeyMs(msg.messageTimestamp) }))
+      .sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.index - b.index));
     for (const { msg } of ordered) {
-      const remoteJid = msg.key.remoteJid;
-      const remoteJidAlt = msg.key.remoteJidAlt;
-      const pnJid =
-        typeof remoteJid === 'string' &&
-        remoteJid.endsWith('@lid') &&
-        !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
-          ? pnByLid.get(remoteJid)
-          : undefined;
-      const mappedMessage =
-        pnJid !== undefined
-          ? ({
-              ...msg,
-              key: {
-                ...msg.key,
-                remoteJidAlt: pnJid,
-              },
-            } as WAMessage)
-          : msg;
-      this.emitMappedInboundMessage(mappedMessage, { cacheForLookup: false });
+      try {
+        const remoteJid = msg.key.remoteJid;
+        const remoteJidAlt = msg.key.remoteJidAlt;
+        const pnJid =
+          typeof remoteJid === 'string' &&
+          remoteJid.endsWith('@lid') &&
+          !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
+            ? pnByLid.get(remoteJid)
+            : undefined;
+        const mappedMessage =
+          pnJid !== undefined
+            ? ({
+                ...msg,
+                key: {
+                  ...msg.key,
+                  remoteJidAlt: pnJid,
+                },
+              } as WAMessage)
+            : msg;
+        this.emitMappedInboundMessage(mappedMessage, { cacheForLookup: false });
+      } catch (error: unknown) {
+        this.logger.warn(
+          { err: error instanceof Error ? error.message : 'unknown' },
+          'Failed to emit link-time history message',
+        );
+      }
     }
   }
 
@@ -1983,12 +1987,14 @@ export class BaileysAccountTransport implements AccountTransport {
         payload.syncType === proto.HistorySync.HistorySyncType.RECENT ||
         payload.syncType === proto.HistorySync.HistorySyncType.FULL
       ) {
-        void this.emitLinkTimeHistoryBatch(sock, payload).catch((error: unknown) => {
-          this.logger.warn(
-            { err: error instanceof Error ? error.message : 'unknown' },
-            'Failed to emit link-time history batch',
-          );
-        });
+        this.linkTimeHistoryTail = this.linkTimeHistoryTail
+          .then(() => this.emitLinkTimeHistoryBatch(sock, payload))
+          .catch((error: unknown) => {
+            this.logger.warn(
+              { err: error instanceof Error ? error.message : 'unknown' },
+              'Failed to emit link-time history batch',
+            );
+          });
         return;
       }
       const pending = this.pendingHistoryFetch;
