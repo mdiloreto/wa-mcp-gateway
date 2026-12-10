@@ -1,10 +1,13 @@
 import {
+  AccountReadModeSchema,
   AccountRoleSchema,
   AccountStatusSchema,
   GatewayError,
   PolicyProfileSchema,
+  normalizeAccountReadMode,
   normalizeAccountRole,
   normalizeJid,
+  type AccountReadMode,
   type AccountRole,
   type AccountStatus,
   type PolicyProfile,
@@ -14,7 +17,9 @@ import type { DurableSqliteDatabase } from '../database.js';
 import type {
   AccountRecord,
   CreateAccountInput,
+  PurgedAutoAliasInfo,
   UpdateAccountInput,
+  UpdateAccountWithPurgeResult,
 } from '../types.js';
 
 interface AccountRow {
@@ -22,6 +27,8 @@ interface AccountRow {
   readonly slot_id: string | null;
   readonly display_name: string;
   readonly role: string;
+  readonly read_mode: string;
+  readonly allow_unresolved_lid_auto_alias: number;
   readonly status: string;
   readonly self_pn_jid: string | null;
   readonly self_lid_jid: string | null;
@@ -46,11 +53,14 @@ function parsePolicyProfiles(profilesJson: string | null): PolicyProfile[] {
 function mapRowToAccount(row: AccountRow): AccountRecord {
   const status: AccountStatus = AccountStatusSchema.parse(row.status);
   const role: AccountRole = AccountRoleSchema.parse(row.role);
+  const readMode: AccountReadMode = AccountReadModeSchema.parse(row.read_mode);
   return {
     id: row.id,
     slotId: row.slot_id,
     displayName: row.display_name,
     role,
+    readMode,
+    allowUnresolvedLidAutoAlias: row.allow_unresolved_lid_auto_alias === 1,
     status,
     policyProfiles: parsePolicyProfiles(row.profiles_json),
     pnJid: row.self_pn_jid,
@@ -68,6 +78,8 @@ const SELECT_ACCOUNT_BASE = `
     a.slot_id,
     a.display_name,
     a.role,
+    a.read_mode,
+    a.allow_unresolved_lid_auto_alias,
     a.status,
     a.self_pn_jid,
     a.self_lid_jid,
@@ -87,6 +99,8 @@ export class AccountsRepository {
   public create(input: CreateAccountInput): AccountRecord {
     const now = input.now ?? new Date().toISOString();
     const role: AccountRole = normalizeAccountRole(input.role);
+    const readMode: AccountReadMode = normalizeAccountReadMode(input.readMode);
+    const allowUnresolvedLidAutoAlias = input.allowUnresolvedLidAutoAlias === true ? 1 : 0;
     const status: AccountStatus = AccountStatusSchema.parse(
       input.status ?? (input.slotId ? 'disconnected' : 'unbound'),
     );
@@ -124,15 +138,18 @@ export class AccountsRepository {
       this.database.db
         .prepare(
           `INSERT INTO accounts (
-            id, slot_id, display_name, role, status, self_pn_jid, self_lid_jid,
+            id, slot_id, display_name, role, read_mode, allow_unresolved_lid_auto_alias,
+            status, self_pn_jid, self_lid_jid,
             disconnect_reason, linked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
         )
         .run(
           input.id,
           slotId,
           input.displayName,
           role,
+          readMode,
+          allowUnresolvedLidAutoAlias,
           status,
           pnJid,
           lidJid,
@@ -185,7 +202,89 @@ export class AccountsRepository {
     return rows.map((r) => r.slot_id);
   }
 
-  public update(accountId: string, input: UpdateAccountInput): AccountRecord {
+  /**
+   * Atomically resolves self-chat collisions against `alias_jid_index` (C2):
+   * - If any colliding alias has `source === 'owner'`, throws `ERR_FORBIDDEN_SELF_CHAT`.
+   * - If colliding aliases have `source === 'auto'`, deletes those auto-aliases and purges
+   *   their stored messages + watermarks + index rows so self-identity learning never blocks.
+   */
+  public purgeAutoAliasForSelfChat(
+    accountId: string,
+    selfJids: readonly string[],
+  ): PurgedAutoAliasInfo[] {
+    const normalizedSelfJids = [...new Set(selfJids.filter((j) => j.length > 0).map(normalizeJid))];
+    if (normalizedSelfJids.length === 0) {
+      return [];
+    }
+
+    return this.database.transaction(() => {
+      const placeholders = normalizedSelfJids.map(() => '?').join(', ');
+      const conflicts = this.database.db
+        .prepare(
+          `SELECT i.alias_id, i.jid, a.alias_name, a.source
+           FROM alias_jid_index i
+           JOIN aliases a ON a.alias_id = i.alias_id
+           WHERE i.account_id = ? AND i.jid IN (${placeholders})`,
+        )
+        .all(accountId, ...normalizedSelfJids) as {
+        alias_id: string;
+        jid: string;
+        alias_name: string;
+        source: string;
+      }[];
+
+      for (const conflict of conflicts) {
+        if (conflict.source !== 'auto') {
+          throw new GatewayError(
+            'ERR_FORBIDDEN_SELF_CHAT',
+            `Account self JID '${conflict.jid}' conflicts with registered alias '${conflict.alias_id}'`,
+            { accountId, aliasId: conflict.alias_id, jid: conflict.jid },
+          );
+        }
+      }
+
+      const purged: PurgedAutoAliasInfo[] = [];
+      const seenAliasIds = new Set<string>();
+      for (const conflict of conflicts) {
+        if (seenAliasIds.has(conflict.alias_id)) {
+          continue;
+        }
+        seenAliasIds.add(conflict.alias_id);
+
+        this.database.db
+          .prepare(
+            'UPDATE messages SET participant_alias_id = NULL WHERE account_id = ? AND participant_alias_id = ?',
+          )
+          .run(accountId, conflict.alias_id);
+        const delMsgs = this.database.db
+          .prepare('DELETE FROM messages WHERE account_id = ? AND alias_id = ?')
+          .run(accountId, conflict.alias_id);
+        this.database.db
+          .prepare('DELETE FROM alias_prune_watermarks WHERE account_id = ? AND alias_id = ?')
+          .run(accountId, conflict.alias_id);
+        this.database.db
+          .prepare('DELETE FROM alias_jid_index WHERE alias_id = ?')
+          .run(conflict.alias_id);
+        this.database.db
+          .prepare('DELETE FROM aliases WHERE alias_id = ?')
+          .run(conflict.alias_id);
+
+        purged.push({
+          aliasId: conflict.alias_id,
+          alias: conflict.alias_name,
+          jid: conflict.jid,
+          purgedMessagesCount: Number(delMsgs.changes),
+        });
+      }
+
+      return purged;
+    });
+  }
+
+  public updateWithSelfChatPurge(
+    accountId: string,
+    input: UpdateAccountInput,
+  ): UpdateAccountWithPurgeResult {
     const now = input.now ?? new Date().toISOString();
     return this.database.transaction(() => {
       const current = this.getById(accountId);
@@ -208,6 +307,10 @@ export class AccountsRepository {
 
       const nextRole =
         input.role !== undefined ? normalizeAccountRole(input.role) : current.role;
+      const nextReadMode =
+        input.readMode !== undefined ? normalizeAccountReadMode(input.readMode) : current.readMode;
+      const nextAllowUnresolvedLidAutoAlias =
+        input.allowUnresolvedLidAutoAlias ?? current.allowUnresolvedLidAutoAlias;
       const nextStatus =
         input.status !== undefined ? AccountStatusSchema.parse(input.status) : current.status;
       const nextPnJid =
@@ -223,28 +326,16 @@ export class AccountsRepository {
             : null
           : current.lidJid;
 
-      // Re-verify alias_jid_index whenever account self PN/LID identities are set/updated (M3).
+      // Re-verify alias_jid_index whenever account self PN/LID identities are set/updated (M3 + C2).
       const selfJidsToCheck = [nextPnJid, nextLidJid].filter(
         (jid): jid is string => jid !== null && jid.length > 0,
       );
+      let purgedAutoAliases: PurgedAutoAliasInfo[] = [];
       if (selfJidsToCheck.length > 0) {
-        const placeholders = selfJidsToCheck.map(() => '?').join(', ');
-        const conflict = this.database.db
-          .prepare(
-            `SELECT alias_id, jid FROM alias_jid_index
-             WHERE account_id = ? AND jid IN (${placeholders})
-             LIMIT 1`,
-          )
-          .get(accountId, ...selfJidsToCheck) as { alias_id: string; jid: string } | undefined;
-        if (conflict !== undefined) {
-          throw new GatewayError(
-            'ERR_FORBIDDEN_SELF_CHAT',
-            `Account self JID '${conflict.jid}' conflicts with registered alias '${conflict.alias_id}'`,
-            { accountId, aliasId: conflict.alias_id, jid: conflict.jid },
-          );
-        }
+        purgedAutoAliases = this.purgeAutoAliasForSelfChat(accountId, selfJidsToCheck);
 
         // Purge any previously cached self-chat entries from owner discovery cache.
+        const placeholders = selfJidsToCheck.map(() => '?').join(', ');
         this.database.db
           .prepare(
             `DELETE FROM known_chats
@@ -259,6 +350,8 @@ export class AccountsRepository {
             slot_id = ?,
             display_name = ?,
             role = ?,
+            read_mode = ?,
+            allow_unresolved_lid_auto_alias = ?,
             status = ?,
             self_pn_jid = ?,
             self_lid_jid = ?,
@@ -271,6 +364,8 @@ export class AccountsRepository {
           nextSlotId,
           input.displayName ?? current.displayName,
           nextRole,
+          nextReadMode,
+          nextAllowUnresolvedLidAutoAlias ? 1 : 0,
           nextStatus,
           nextPnJid,
           nextLidJid,
@@ -284,8 +379,12 @@ export class AccountsRepository {
       if (updated === null) {
         throw new Error(`Failed to reload updated account '${accountId}'`);
       }
-      return updated;
+      return { account: updated, purgedAutoAliases };
     });
+  }
+
+  public update(accountId: string, input: UpdateAccountInput): AccountRecord {
+    return this.updateWithSelfChatPurge(accountId, input).account;
   }
 
   public updateRole(accountId: string, role: AccountRole, now?: string): AccountRecord {

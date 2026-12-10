@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { generateTotpCode } from '@wa-mcp-gateway/policy-guard';
+import {
+  createEnrollPassphraseCommitment,
+  generateTotpCode,
+  generateTotpSecret,
+} from '@wa-mcp-gateway/policy-guard';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   TEST_PASSPHRASE,
@@ -17,8 +21,10 @@ import {
 describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   const harnesses: TestBrokerHarness[] = [];
 
-  async function setup(): Promise<TestBrokerHarness> {
-    const h = await createTestBroker();
+  async function setup(
+    overrides?: Parameters<typeof createTestBroker>[0],
+  ): Promise<TestBrokerHarness> {
+    const h = await createTestBroker(overrides);
     harnesses.push(h);
     return h;
   }
@@ -92,15 +98,17 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     const h = await setup();
     await h.initPassphrase();
 
-    // Enroll a TOTP factor using the passphrase factor
+    // Enroll a TOTP factor using the passphrase factor (client-generated secretBase32, R3-4)
+    const clientTotpSecret = generateTotpSecret().secretBase32;
     const enrollTotpParams = {
       factorType: 'totp',
       label: 'owner-totp',
       deactivateExisting: true,
+      secretBase32: clientTotpSecret,
     };
     const enrollStepUp = await createStepUpCred(h.socketPath, 'stepup:enroll', enrollTotpParams);
     const enrollRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/enroll', {
-      factor: { factorType: 'totp', label: 'owner-totp' },
+      factor: { factorType: 'totp', label: 'owner-totp', secretBase32: clientTotpSecret },
       deactivateExisting: true,
       stepUp: enrollStepUp,
     });
@@ -144,10 +152,13 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((missingStepUp.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
 
     // Now use valid TOTP code on properly bound `stepup:enroll` to rotate back to passphrase
+    const rotateCommitment = createEnrollPassphraseCommitment('new-rotated-passphrase-99');
     const rotateParams = {
       factorType: 'passphrase',
       label: 'rotated-passphrase',
       deactivateExisting: true,
+      passphraseSaltHex: rotateCommitment.saltHex,
+      passphraseCommitmentHex: rotateCommitment.commitmentHex,
     };
     const totpCred = await createStepUpCred(h.socketPath, 'stepup:enroll', rotateParams, {
       code: validTotpCode,
@@ -159,6 +170,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
         passphrase: 'new-rotated-passphrase-99',
       },
       deactivateExisting: true,
+      passphraseSaltHex: rotateCommitment.saltHex,
       stepUp: totpCred,
     });
     expect(rotateRes.status).toBe(200);
@@ -278,7 +290,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   });
 
   it('covers alias, policy, mandate, token, outbox, media stage, audit, and filename-only backup', async () => {
-    const h = await setup();
+    const h = await setup({ factorChallengeRateLimitMax: 100 });
     await h.initPassphrase();
     await h.connectSlot('slot-1');
 
@@ -490,9 +502,11 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       contentBase64: png.toString('base64'),
       stepUp: await createStepUpCred(h.socketPath, 'media:stage', {
         accountId: 'acct-1',
+        tokenId: 'owner',
         mimeType: 'image/png',
         fileName: 'logo.png',
         sha256: pngSha,
+        sizeBytes: png.byteLength,
       }),
     });
     expect(stageRes.status).toBe(201);
@@ -545,7 +559,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   });
 
   it('supports V1.1 step-up-bound token scoping/rotation, DM-only altJids with self-LID guard, mandate rate limits & 90-day cap, and owner-only expiringWithinDays filter', async () => {
-    const h = await setup();
+    const h = await setup({ factorChallengeRateLimitMax: 100 });
     await h.initPassphrase();
     await h.connectSlot('slot-1');
 
@@ -574,10 +588,16 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(unknownLidRes.status).toBe(409);
     expect((unknownLidRes.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
 
-    // Now set account self-LID
+    // Now set account self-LID (step-up gated via account:identity in V1.3)
+    const setIdParams = {
+      accountId: 'acct-1',
+      lidJid: '11112222333@lid',
+      status: 'connected',
+    };
     const setIdRes = await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct-1/identity', {
       lidJid: '11112222333@lid',
       status: 'connected',
+      stepUp: await createStepUpCred(h.socketPath, 'account:identity', setIdParams),
     });
     expect(setIdRes.status).toBe(200);
 
@@ -1367,11 +1387,18 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((unlinkedRes.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
     expect(slot1.createdGroups).toHaveLength(0);
 
-    // Link account with self PN & LID
+    // Link account with self PN & LID (step-up gated via account:identity in V1.3)
+    const linkIdParams = {
+      accountId: 'acct_bot',
+      pnJid: '15550001111@s.whatsapp.net',
+      lidJid: '99998888777@lid',
+      status: 'connected',
+    };
     await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct_bot/identity', {
       pnJid: '15550001111@s.whatsapp.net',
       lidJid: '99998888777@lid',
       status: 'connected',
+      stepUp: await createStepUpCred(h.socketPath, 'account:identity', linkIdParams),
     });
 
     // 3. Self-chat PN participant -> 403 ERR_FORBIDDEN_SELF_CHAT before RPC
@@ -1546,11 +1573,24 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((unlinked.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
     expect(slot1.fetchedHistories).toHaveLength(0);
 
-    await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct_bot/identity', {
+    const botIdentityParams = {
+      accountId: 'acct_bot',
       pnJid: '15550001111@s.whatsapp.net',
       lidJid: '99998888777@lid',
       status: 'connected',
-    });
+    };
+    const botIdentityRes = await ownerUnixRequest(
+      h.socketPath,
+      'PATCH',
+      '/owner/accounts/acct_bot/identity',
+      {
+        pnJid: botIdentityParams.pnJid,
+        lidJid: botIdentityParams.lidJid,
+        status: botIdentityParams.status,
+        stepUp: await createStepUpCred(h.socketPath, 'account:identity', botIdentityParams),
+      },
+    );
+    expect(botIdentityRes.status).toBe(200);
 
     // 3. Unknown alias -> 404 ERR_NOT_FOUND before any RPC
     const unknownAlias = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {

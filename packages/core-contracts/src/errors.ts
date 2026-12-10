@@ -10,9 +10,13 @@ export const ERROR_CODES = [
   'ERR_MANDATE_EXPIRED',
   'ERR_MANDATE_REVOKED',
   'ERR_MANDATE_BUDGET_EXCEEDED',
+  'ERR_ELEVATION_EXPIRED',
+  'ERR_ELEVATION_REVOKED',
+  'ERR_ELEVATION_BUDGET_EXCEEDED',
   'ERR_APPROVAL_REQUIRED',
   'ERR_STEP_UP_REQUIRED',
   'ERR_STEP_UP_INVALID',
+  'ERR_STEP_UP_ASSURANCE_TOO_LOW',
   'ERR_NOT_FOUND',
   'ERR_IDEMPOTENCY_CONFLICT',
   'ERR_OUTBOX_DUPLICATE',
@@ -86,6 +90,21 @@ export const ERROR_REGISTRY: Readonly<Record<ErrorCode, ErrorSpec>> = Object.fre
     retryable: false,
     defaultMessage: 'Mandate remaining budget is exhausted',
   },
+  ERR_ELEVATION_EXPIRED: {
+    httpStatus: 403,
+    retryable: false,
+    defaultMessage: 'Elevation grant has expired',
+  },
+  ERR_ELEVATION_REVOKED: {
+    httpStatus: 403,
+    retryable: false,
+    defaultMessage: 'Elevation grant has been revoked',
+  },
+  ERR_ELEVATION_BUDGET_EXCEEDED: {
+    httpStatus: 403,
+    retryable: false,
+    defaultMessage: 'Elevation grant remaining budget is exhausted',
+  },
   ERR_APPROVAL_REQUIRED: {
     httpStatus: 403,
     retryable: false,
@@ -100,6 +119,12 @@ export const ERROR_REGISTRY: Readonly<Record<ErrorCode, ErrorSpec>> = Object.fre
     httpStatus: 403,
     retryable: false,
     defaultMessage: 'Step-up confirmation code is invalid, expired, or bound to another operation',
+  },
+  ERR_STEP_UP_ASSURANCE_TOO_LOW: {
+    httpStatus: 403,
+    retryable: false,
+    defaultMessage:
+      'Operation requires a higher step-up assurance level (phishing-resistant passkey)',
   },
   ERR_NOT_FOUND: {
     httpStatus: 404,

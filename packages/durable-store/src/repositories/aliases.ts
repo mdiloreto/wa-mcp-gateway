@@ -1,16 +1,25 @@
 import {
+  AUTO_ALIAS_PREFIX,
+  AliasSourceSchema,
   AliasTypeSchema,
+  DEFAULT_ALIAS_SOURCE,
   GatewayError,
+  MandateApprovalModeSchema,
+  PolicyProfileSchema,
   getJidKind,
   isSelfChatJid,
   normalizeJid,
+  type AliasSource,
   type AliasType,
+  type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
 import type {
   AliasRecord,
   CreateAliasInput,
+  DeleteAutoAliasesResult,
+  MergeAliasesResult,
   ResolveAliasByJidsResult,
   UpdateAliasInput,
 } from '../types.js';
@@ -24,6 +33,7 @@ interface AliasRow {
   readonly kind: string;
   readonly display_name: string;
   readonly allowlisted: number;
+  readonly source: string;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -74,8 +84,116 @@ function mapRowToAlias(row: AliasRow): AliasRecord {
     jid: row.jid,
     altJids,
     allowlisted: row.allowlisted === 1,
+    source: AliasSourceSchema.parse(row.source),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function replaceAliasIdInJsonArray(
+  json: string,
+  sourceAliasId: string,
+  targetAliasId: string,
+): { readonly changed: boolean; readonly nextJson: string } {
+  const parsed: unknown = JSON.parse(json);
+  if (!Array.isArray(parsed)) {
+    return { changed: false, nextJson: json };
+  }
+  let changed = false;
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    const raw = String(item);
+    const next = raw === sourceAliasId ? targetAliasId : raw;
+    if (raw === sourceAliasId) {
+      changed = true;
+    }
+    if (!seen.has(next)) {
+      seen.add(next);
+      deduped.push(next);
+    }
+  }
+  return { changed, nextJson: changed ? JSON.stringify(deduped) : json };
+}
+
+function parsePolicyProfilesForMerge(json: string): PolicyProfile[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (Array.isArray(parsed)) {
+      return parsed.map((p) => PolicyProfileSchema.parse(p));
+    }
+  } catch {
+    // Fail-closed to read-only if malformed.
+  }
+  return ['read-only'];
+}
+
+function parsePolicyQuotasForMerge(json: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore malformed JSON.
+  }
+  return {};
+}
+
+function mergeStricterPolicyRows(
+  target: { readonly profiles_json: string; readonly approval_default: string; readonly quotas_json: string },
+  source: { readonly profiles_json: string; readonly approval_default: string; readonly quotas_json: string },
+): {
+  readonly profilesJson: string;
+  readonly approvalDefault: 'required' | 'auto';
+  readonly quotasJson: string;
+} {
+  const targetProfiles = parsePolicyProfilesForMerge(target.profiles_json);
+  const sourceProfiles = parsePolicyProfilesForMerge(source.profiles_json);
+
+  // 'read-only' always wins over writable profiles; otherwise union writable profiles
+  // because profiles compose via logical AND (strictest intersection).
+  let mergedProfiles: PolicyProfile[];
+  if (
+    targetProfiles.length === 0 ||
+    sourceProfiles.length === 0 ||
+    targetProfiles.includes('read-only') ||
+    sourceProfiles.includes('read-only')
+  ) {
+    mergedProfiles = ['read-only'];
+  } else {
+    mergedProfiles = [...new Set([...targetProfiles, ...sourceProfiles])];
+  }
+
+  const targetApproval = MandateApprovalModeSchema.parse(target.approval_default);
+  const sourceApproval = MandateApprovalModeSchema.parse(source.approval_default);
+  const approvalDefault: 'required' | 'auto' =
+    targetApproval === 'required' || sourceApproval === 'required' ? 'required' : 'auto';
+
+  const targetQuotas = parsePolicyQuotasForMerge(target.quotas_json);
+  const sourceQuotas = parsePolicyQuotasForMerge(source.quotas_json);
+  const mergedQuotas: Record<string, unknown> = {};
+  const allQuotaKeys = new Set([...Object.keys(targetQuotas), ...Object.keys(sourceQuotas)]);
+  for (const key of allQuotaKeys) {
+    const a = targetQuotas[key];
+    const b = sourceQuotas[key];
+    if (typeof a === 'number' && typeof b === 'number') {
+      mergedQuotas[key] = Math.min(a, b);
+    } else if (typeof a === 'number') {
+      mergedQuotas[key] = a;
+    } else if (typeof b === 'number') {
+      mergedQuotas[key] = b;
+    } else if (a !== undefined) {
+      mergedQuotas[key] = a;
+    } else if (b !== undefined) {
+      mergedQuotas[key] = b;
+    }
+  }
+
+  return {
+    profilesJson: JSON.stringify(mergedProfiles),
+    approvalDefault,
+    quotasJson: JSON.stringify(mergedQuotas),
   };
 }
 
@@ -154,10 +272,50 @@ export class AliasesRepository {
     }
   }
 
+  /**
+   * Automatically extends `chat_blacklist_jids` for any active blacklist entries tied
+   * to `aliasId` so pre-storage DROP never misses newly added `altJids` or merged JIDs (#18).
+   */
+  private extendActiveBlacklistsForAlias(
+    accountId: string,
+    aliasId: string,
+    allNormalizedJids: readonly string[],
+  ): void {
+    if (allNormalizedJids.length === 0) {
+      return;
+    }
+    const activeBlacklists = this.database.db
+      .prepare(
+        `SELECT id
+         FROM chat_blacklists
+         WHERE account_id = ? AND alias_id = ? AND revoked_at IS NULL`,
+      )
+      .all(accountId, aliasId) as { id: string }[];
+    if (activeBlacklists.length === 0) {
+      return;
+    }
+    const insertJid = this.database.db.prepare(
+      'INSERT OR IGNORE INTO chat_blacklist_jids (blacklist_id, account_id, jid) VALUES (?, ?, ?)',
+    );
+    for (const entry of activeBlacklists) {
+      for (const jid of allNormalizedJids) {
+        insertJid.run(entry.id, accountId, jid);
+      }
+    }
+  }
+
   public create(input: CreateAliasInput): AliasRecord {
     const now = input.now ?? new Date().toISOString();
     const aliasId = input.id ?? `als_${randomUUID()}`;
     const kind = AliasTypeSchema.parse(input.type);
+    const source: AliasSource = AliasSourceSchema.parse(input.source ?? DEFAULT_ALIAS_SOURCE);
+    if (source === 'owner' && input.alias.trim().toLowerCase().startsWith(AUTO_ALIAS_PREFIX)) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Alias names starting with '${AUTO_ALIAS_PREFIX}' are reserved for broker-managed auto-aliases`,
+        { field: 'alias' },
+      );
+    }
     const normalizedJid = normalizeJid(input.jid);
     const normalizedAltJids = normalizeAndValidateAltJids(kind, normalizedJid, input.altJids);
 
@@ -177,8 +335,8 @@ export class AliasesRepository {
       this.database.db
         .prepare(
           `INSERT INTO aliases (
-            alias_id, account_id, alias_name, jid, alt_jids_json, kind, display_name, allowlisted, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            alias_id, account_id, alias_name, jid, alt_jids_json, kind, display_name, allowlisted, source, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           aliasId,
@@ -189,6 +347,7 @@ export class AliasesRepository {
           kind,
           input.displayName,
           input.allowlisted ? 1 : 0,
+          source,
           now,
           now,
         );
@@ -339,6 +498,67 @@ export class AliasesRepository {
     return rows.map(mapRowToAlias);
   }
 
+  public countAutoByAccount(accountId: string): number {
+    const row = this.database.db
+      .prepare("SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto'")
+      .get(accountId) as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
+  }
+
+  public countAutoCreatedSince(accountId: string, sinceIso: string): number {
+    const row = this.database.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto' AND created_at >= ?",
+      )
+      .get(accountId, sinceIso) as { cnt: number } | undefined;
+    return row?.cnt ?? 0;
+  }
+
+  public deleteAutoByAccount(accountId: string): DeleteAutoAliasesResult {
+    return this.database.transaction(() => {
+      const rows = this.database.db
+        .prepare(
+          "SELECT alias_id FROM aliases WHERE account_id = ? AND source = 'auto' ORDER BY alias_id ASC",
+        )
+        .all(accountId) as { alias_id: string }[];
+      const deletedAliasIds = rows.map((r) => r.alias_id);
+      if (deletedAliasIds.length === 0) {
+        return { deletedAliasIds: [], deletedMessagesCount: 0 };
+      }
+
+      const placeholders = deletedAliasIds.map(() => '?').join(', ');
+
+      // Keep opaque `participant_alias_id` and `participant_jid` intact on group messages
+      // so read blacklists continue hiding historical group rows (#2).
+      const delMsgs = this.database.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE account_id = ? AND alias_id IN (${placeholders})`,
+        )
+        .run(accountId, ...deletedAliasIds);
+
+      this.database.db
+        .prepare(
+          `DELETE FROM alias_prune_watermarks
+           WHERE account_id = ? AND alias_id IN (${placeholders})`,
+        )
+        .run(accountId, ...deletedAliasIds);
+
+      this.database.db
+        .prepare(`DELETE FROM alias_jid_index WHERE alias_id IN (${placeholders})`)
+        .run(...deletedAliasIds);
+
+      this.database.db
+        .prepare("DELETE FROM aliases WHERE account_id = ? AND source = 'auto'")
+        .run(accountId);
+
+      return {
+        deletedAliasIds,
+        deletedMessagesCount: Number(delMsgs.changes),
+      };
+    });
+  }
+
   public update(aliasId: string, input: UpdateAliasInput): AliasRecord {
     const now = input.now ?? new Date().toISOString();
     return this.database.transaction(() => {
@@ -346,6 +566,13 @@ export class AliasesRepository {
       if (current === null) {
         throw new GatewayError('ERR_NOT_FOUND', `Alias '${aliasId}' not found`);
       }
+
+      const nextSource: AliasSource =
+        input.promoteToOwner === true
+          ? 'owner'
+          : input.source !== undefined
+            ? AliasSourceSchema.parse(input.source)
+            : current.source;
 
       const nextType = input.type !== undefined ? AliasTypeSchema.parse(input.type) : current.type;
       const nextJid = input.jid !== undefined ? normalizeJid(input.jid) : current.jid;
@@ -355,6 +582,14 @@ export class AliasesRepository {
       this.assertJidsAllowedForAccount(current.accountId, nextJid, nextAltJids);
 
       const nextAliasName = input.alias ?? current.alias;
+      if (nextSource === 'owner' && nextAliasName.trim().toLowerCase().startsWith(AUTO_ALIAS_PREFIX)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Owner alias names cannot start with reserved prefix '${AUTO_ALIAS_PREFIX}'`,
+          { field: 'alias' },
+        );
+      }
+
       if (nextAliasName !== current.alias) {
         const duplicate = this.database.db
           .prepare(
@@ -380,6 +615,7 @@ export class AliasesRepository {
             kind = ?,
             display_name = ?,
             allowlisted = ?,
+            source = ?,
             updated_at = ?
           WHERE alias_id = ?`,
         )
@@ -390,11 +626,15 @@ export class AliasesRepository {
           nextType,
           input.displayName ?? current.displayName,
           nextAllowlisted ? 1 : 0,
+          nextSource,
           now,
           aliasId,
         );
 
       this.syncAliasJidIndex(current.accountId, aliasId, [nextJid, ...nextAltJids]);
+      if (input.jid !== undefined || input.altJids !== undefined) {
+        this.extendActiveBlacklistsForAlias(current.accountId, aliasId, [nextJid, ...nextAltJids]);
+      }
 
       const updated = this.getById(aliasId);
       if (updated === null) {
@@ -404,11 +644,250 @@ export class AliasesRepository {
     });
   }
 
+  public promoteAutoToOwner(
+    aliasId: string,
+    input: {
+      readonly alias: string;
+      readonly displayName?: string;
+      readonly allowlisted?: boolean;
+      readonly now?: string;
+    },
+  ): AliasRecord {
+    return this.update(aliasId, {
+      alias: input.alias,
+      ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+      ...(input.allowlisted !== undefined ? { allowlisted: input.allowlisted } : {}),
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      source: 'owner',
+      promoteToOwner: true,
+    });
+  }
+
+  /**
+   * Atomically merges `sourceAliasId` into `targetAliasId` on `accountId` (R6),
+   * re-pointing ALL 12 persisted references (including per-alias `policies.alias_id`)
+   * and deleting `sourceAliasId`.
+   */
+  public mergeAliases(
+    accountId: string,
+    sourceAliasId: string,
+    targetAliasId: string,
+    now?: string,
+  ): MergeAliasesResult {
+    if (sourceAliasId === targetAliasId) {
+      throw new GatewayError('ERR_VALIDATION', 'Cannot merge an alias into itself', {
+        fields: ['sourceAliasId', 'targetAliasId'],
+      });
+    }
+    const updatedAt = now ?? new Date().toISOString();
+
+    return this.database.transaction(() => {
+      const source = this.getById(sourceAliasId);
+      if (source?.accountId !== accountId) {
+        throw new GatewayError(
+          'ERR_NOT_FOUND',
+          `Source alias '${sourceAliasId}' not found on account '${accountId}'`,
+        );
+      }
+      const target = this.getById(targetAliasId);
+      if (target?.accountId !== accountId) {
+        throw new GatewayError(
+          'ERR_NOT_FOUND',
+          `Target alias '${targetAliasId}' not found on account '${accountId}'`,
+        );
+      }
+      if (source.type !== target.type) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Cannot merge alias of type '${source.type}' into '${target.type}'`,
+        );
+      }
+
+      const mergedAllJids: string[] = [target.jid];
+      const seenJids = new Set<string>([target.jid]);
+      for (const candidate of [...(target.altJids ?? []), source.jid, ...(source.altJids ?? [])]) {
+        const normalized = normalizeJid(candidate);
+        if (!seenJids.has(normalized)) {
+          seenJids.add(normalized);
+          mergedAllJids.push(normalized);
+        }
+      }
+      const mergedAltJids = target.type === 'dm' ? mergedAllJids.slice(1) : [];
+
+      // 1 & 2. Re-point messages.alias_id and messages.participant_alias_id
+      this.database.db
+        .prepare('UPDATE messages SET alias_id = ? WHERE account_id = ? AND alias_id = ?')
+        .run(targetAliasId, accountId, sourceAliasId);
+      this.database.db
+        .prepare(
+          'UPDATE messages SET participant_alias_id = ? WHERE account_id = ? AND participant_alias_id = ?',
+        )
+        .run(targetAliasId, accountId, sourceAliasId);
+
+      // 3. Re-point alias_jid_index + target alt_jids_json
+      this.database.db.prepare('DELETE FROM alias_jid_index WHERE alias_id = ?').run(sourceAliasId);
+      this.database.db
+        .prepare('UPDATE aliases SET alt_jids_json = ?, updated_at = ? WHERE alias_id = ?')
+        .run(JSON.stringify(mergedAltJids), updatedAt, targetAliasId);
+      this.syncAliasJidIndex(accountId, targetAliasId, [target.jid, ...mergedAltJids]);
+
+      // 4. Re-point outbox.alias_id
+      this.database.db
+        .prepare('UPDATE outbox SET alias_id = ? WHERE account_id = ? AND alias_id = ?')
+        .run(targetAliasId, accountId, sourceAliasId);
+
+      // 5. Re-point mandates.alias_ids_json
+      const mandateRows = this.database.db
+        .prepare('SELECT id, alias_ids_json FROM mandates WHERE account_id = ?')
+        .all(accountId) as { id: string; alias_ids_json: string }[];
+      const updateMandate = this.database.db.prepare(
+        'UPDATE mandates SET alias_ids_json = ? WHERE id = ?',
+      );
+      for (const row of mandateRows) {
+        const res = replaceAliasIdInJsonArray(row.alias_ids_json, sourceAliasId, targetAliasId);
+        if (res.changed) {
+          updateMandate.run(res.nextJson, row.id);
+        }
+      }
+
+      // 6. Re-point elevation_grants.alias_ids_json
+      const grantRows = this.database.db
+        .prepare('SELECT id, alias_ids_json FROM elevation_grants WHERE account_id = ?')
+        .all(accountId) as { id: string; alias_ids_json: string }[];
+      const updateGrant = this.database.db.prepare(
+        'UPDATE elevation_grants SET alias_ids_json = ? WHERE id = ?',
+      );
+      for (const row of grantRows) {
+        const res = replaceAliasIdInJsonArray(row.alias_ids_json, sourceAliasId, targetAliasId);
+        if (res.changed) {
+          updateGrant.run(res.nextJson, row.id);
+        }
+      }
+
+      // 7 & 8. Re-point tokens.read_alias_ids_json and tokens.identity_alias_ids_json
+      const tokenRows = this.database.db
+        .prepare(
+          `SELECT id, read_alias_ids_json, identity_alias_ids_json
+           FROM tokens
+           WHERE read_alias_ids_json IS NOT NULL OR identity_alias_ids_json IS NOT NULL`,
+        )
+        .all() as {
+        id: string;
+        read_alias_ids_json: string | null;
+        identity_alias_ids_json: string | null;
+      }[];
+      const updateToken = this.database.db.prepare(
+        'UPDATE tokens SET read_alias_ids_json = ?, identity_alias_ids_json = ?, updated_at = ? WHERE id = ?',
+      );
+      for (const row of tokenRows) {
+        const readRes =
+          row.read_alias_ids_json !== null
+            ? replaceAliasIdInJsonArray(row.read_alias_ids_json, sourceAliasId, targetAliasId)
+            : { changed: false, nextJson: null };
+        const idRes =
+          row.identity_alias_ids_json !== null
+            ? replaceAliasIdInJsonArray(row.identity_alias_ids_json, sourceAliasId, targetAliasId)
+            : { changed: false, nextJson: null };
+        if (readRes.changed || idRes.changed) {
+          updateToken.run(readRes.nextJson, idRes.nextJson, updatedAt, row.id);
+        }
+      }
+
+      // 9. Re-point alias_prune_watermarks (keep MAX(max_pruned_seq))
+      const sourceWatermark = this.database.db
+        .prepare(
+          'SELECT max_pruned_seq FROM alias_prune_watermarks WHERE account_id = ? AND alias_id = ?',
+        )
+        .get(accountId, sourceAliasId) as { max_pruned_seq: number } | undefined;
+      if (sourceWatermark !== undefined) {
+        this.database.db
+          .prepare(
+            `INSERT INTO alias_prune_watermarks (account_id, alias_id, max_pruned_seq)
+             VALUES (?, ?, ?)
+             ON CONFLICT(account_id, alias_id) DO UPDATE SET
+               max_pruned_seq = MAX(max_pruned_seq, excluded.max_pruned_seq)`,
+          )
+          .run(accountId, targetAliasId, sourceWatermark.max_pruned_seq);
+        this.database.db
+          .prepare('DELETE FROM alias_prune_watermarks WHERE account_id = ? AND alias_id = ?')
+          .run(accountId, sourceAliasId);
+      }
+
+      // 10. Re-point chat_blacklists.alias_id and extend chat_blacklist_jids with merged JIDs (#18)
+      this.database.db
+        .prepare('UPDATE chat_blacklists SET alias_id = ? WHERE account_id = ? AND alias_id = ?')
+        .run(targetAliasId, accountId, sourceAliasId);
+      this.extendActiveBlacklistsForAlias(accountId, targetAliasId, [target.jid, ...mergedAltJids]);
+
+      // 11. Re-point idempotency_records.alias_id (PK-conflict safe)
+      this.database.db
+        .prepare(
+          'UPDATE OR IGNORE idempotency_records SET alias_id = ? WHERE account_id = ? AND alias_id = ?',
+        )
+        .run(targetAliasId, accountId, sourceAliasId);
+      this.database.db
+        .prepare('DELETE FROM idempotency_records WHERE account_id = ? AND alias_id = ?')
+        .run(accountId, sourceAliasId);
+
+      // 12. Re-point or merge per-alias policies.alias_id keeping the stricter policy (#12)
+      const sourcePolicy = this.database.db
+        .prepare(
+          'SELECT id, profiles_json, approval_default, quotas_json FROM policies WHERE account_id = ? AND alias_id = ?',
+        )
+        .get(accountId, sourceAliasId) as
+        | { id: string; profiles_json: string; approval_default: string; quotas_json: string }
+        | undefined;
+      if (sourcePolicy !== undefined) {
+        const targetPolicy = this.database.db
+          .prepare(
+            'SELECT id, profiles_json, approval_default, quotas_json FROM policies WHERE account_id = ? AND alias_id = ?',
+          )
+          .get(accountId, targetAliasId) as
+          | { id: string; profiles_json: string; approval_default: string; quotas_json: string }
+          | undefined;
+        if (targetPolicy === undefined) {
+          this.database.db
+            .prepare('UPDATE policies SET alias_id = ?, updated_at = ? WHERE id = ?')
+            .run(targetAliasId, updatedAt, sourcePolicy.id);
+        } else {
+          const merged = mergeStricterPolicyRows(targetPolicy, sourcePolicy);
+          this.database.db
+            .prepare(
+              `UPDATE policies
+               SET profiles_json = ?, approval_default = ?, quotas_json = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              merged.profilesJson,
+              merged.approvalDefault,
+              merged.quotasJson,
+              updatedAt,
+              targetPolicy.id,
+            );
+          this.database.db.prepare('DELETE FROM policies WHERE id = ?').run(sourcePolicy.id);
+        }
+      }
+
+      // Delete source alias
+      this.database.db.prepare('DELETE FROM aliases WHERE alias_id = ?').run(sourceAliasId);
+
+      const mergedAlias = this.getById(targetAliasId);
+      if (mergedAlias === null) {
+        throw new Error(`Failed to reload merged target alias '${targetAliasId}'`);
+      }
+
+      return {
+        mergedAlias,
+        sourceAliasId,
+        targetAliasId,
+      };
+    });
+  }
+
   public remove(aliasId: string): boolean {
     return this.database.transaction(() => {
-      this.database.db
-        .prepare('UPDATE messages SET participant_alias_id = NULL WHERE participant_alias_id = ?')
-        .run(aliasId);
+      // Keep opaque `participant_alias_id` and `participant_jid` intact on group messages
+      // so read blacklists continue hiding historical group rows (#2).
       this.database.db.prepare('DELETE FROM alias_jid_index WHERE alias_id = ?').run(aliasId);
       const result = this.database.db
         .prepare('DELETE FROM aliases WHERE alias_id = ?')

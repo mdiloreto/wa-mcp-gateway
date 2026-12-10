@@ -1,6 +1,6 @@
 # Host Owner CLI (`wa-owner`) Operator Guide
 
-`wa-owner` (`@wa-mcp-gateway/owner-cli`) is the host-side administrative CLI for the **Owner Plane** of `wa-mcp-gateway`. It communicates exclusively with the broker daemon over the host Unix domain socket (`/run/wa-gateway/owner.sock`) and has zero direct access to SQLite, Baileys, or transport secrets.
+`wa-owner` (`@wa-mcp-gateway/owner-cli`) is the host-side administrative CLI for the **Owner Plane** of `wa-mcp-gateway`. It communicates exclusively with the broker daemon over the host Unix domain socket (`/run/wa-gateway/owner.sock`) or an opt-in loopback Owner HTTP Bridge (`--bridge-url http://127.0.0.1:<port> --bridge-secret <secret>`), and has zero direct access to SQLite, Baileys, or transport secrets.
 
 Every subcommand supports `--json` for machine-readable output (and emits `{ "error": { "code", "message", "retryable", "details?" } }` on failure with a non-zero exit code).
 
@@ -58,41 +58,85 @@ wa-owner init \
 
 Once consumed, the bootstrap secret hash is invalidated in SQLite and the secret file is unlinked from disk.
 
-## 3. Operation-Bound Step-Up Confirmation
+## 3. Operation-Bound Step-Up Confirmation & Two-Phase Passkey Approval
 
-All 14 sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, and `stepup:enroll`) bind to `opHash = sha256(op + RFC 8785 canonicalJson(params))` with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
+All **23** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
+
+Once at least one active WebAuthn **passkey** factor is enrolled, **all** 23 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
+
+> **Companion Control Center UI Requirement for Browser Passkeys**: `wa-mcp-gateway` implements the complete Passkey WebAuthn backend verification protocol and `wa-owner` two-phase hand-off, while browser WebAuthn enrollment and approval UI pages are hosted by the companion `control-center` Web UI (or another explicitly configured origin). `wa-mcp-gateway` does **not** serve port `8795` itself and trusts **zero** implicit passkey origins by default — explicitly allowlist your UI origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (e.g. `http://localhost:8795` or `https://<machine>.<tailnet>.ts.net`) before enrolling or verifying passkeys.
 
 ### Factor Modes
 
-1. **TOTP**: Pass `--stepup-code <6-digit-code>` (or pre-create a challenge via `wa-owner stepup challenge` and pass `--stepup-challenge <id> --stepup-code <code>`).
-2. **Passphrase**: Pass `--stepup-passphrase <passphrase>`.
-3. **WhatsApp Self-Chat Out-of-Band (OOB)**:
+1. **Two-Phase Passkey Approval (`ACR-3`, Recommended when Control Center Web UI is configured)**:
+   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically:
+     ```bash
+     wa-owner account update work --read-mode all_except_blacklist --wait-passkey --json
+     ```
+   - **Manual two-step (`--stepup-passkey` -> `--stepup-challenge-id <id>`)**:
+     ```bash
+     # Step 1: Create challenge and print approval URL + server-computed summary & params
+     wa-owner blacklist remove <blacklistId> --stepup-passkey --approval-url-base http://localhost:8795 --json
+
+     # Step 2: After approving with your passkey in the browser, consume the challenge atomically
+     wa-owner blacklist remove <blacklistId> --stepup-challenge-id <challengeId> --json
+     ```
+2. **TOTP (`ACR-2`)**: Pass `--stepup-code <6-digit-code>` (or pre-create a challenge via `wa-owner stepup challenge` and pass `--stepup-challenge-id <id> --stepup-code <code>`).
+3. **Passphrase (`ACR-2`)**: Pass `--stepup-passphrase <passphrase>`.
+4. **WhatsApp Self-Chat Out-of-Band (OOB, `ACR-2`)**:
    - Trigger delivery to the linked account's own self-chat (`pnJid`/`lidJid`) by passing `--stepup-oob-account <accountId>` on the command. The CLI returns `{ "status": "challenge_sent", "challenge": { "challengeId": "..." } }`.
-   - Re-run the exact same command with `--stepup-challenge <challengeId> --stepup-code <XXXX-XXXX>` from your WhatsApp self-chat.
+   - Re-run the exact same command with `--stepup-challenge-id <challengeId> --stepup-code <XXXX-XXXX>` from your WhatsApp self-chat.
    - Self-chat messages and receipts across PN, LID, and `:N` device suffixes are dropped by the broker before storage, audit logs, and Agent APIs.
 
-### Rotating Factors (`wa-owner stepup enroll`)
+### Managing Step-Up Factors (`stepup factors | enroll | revoke`)
 
 ```bash
+# List active factors (pass --include-revoked to include revoked factors)
+wa-owner stepup factors --json
+wa-owner stepup factors --include-revoked --json
+
+# Add or rotate a factor: MUST explicitly specify --keep-existing OR --deactivate-existing (no implicit default).
+# If --deactivate-existing would deactivate an active passkey, --confirm-deactivate-passkey is also required.
 wa-owner stepup enroll \
   --type totp \
   --label rotated-totp \
+  --keep-existing \
   --stepup-passphrase "<current-passphrase>" \
   --json
-```
 
-Pass `--keep-existing` to keep previously enrolled factors active alongside the new one.
+# Revoke a factor (step-up gated; revoking the last active factor is rejected with ERR_VALIDATION)
+wa-owner stepup revoke <factorId> --wait-passkey --json
+```
 
 ## 4. Key Operator Commands
 
 All examples below accept `--json` for structured scripting.
 
-### Accounts & Pre-Provisioned Transport Slots
+### Accounts, Roles, `readMode` & Identity
 
 ```bash
 # Bind an online pre-provisioned transport slot (fails with ERR_SLOT_OFFLINE / ERR_SLOT_UNAVAILABLE if not ready)
-wa-owner account add --id work --name "Work Account" --slot slot-1 --json
+wa-owner account add --id work --name "Work Account" --role bot --slot slot-1 --json
 wa-owner account list --json
+
+# Widen account readMode to all_except_blacklist (step-up gated; auto-aliases require both self PN and LID)
+wa-owner account update work \
+  --read-mode all_except_blacklist \
+  --allow-unresolved-lid-auto-alias false \
+  --stepup-code 123456 --json
+
+# Narrow back to whitelist (UNGATED — immediately hides all source=auto aliases & messages)
+wa-owner account update work --read-mode whitelist --json
+
+# Hard-purge all source=auto aliases and their stored messages (step-up gated)
+wa-owner account update work --purge-auto-aliases --stepup-code 123456 --json
+
+# Update account self-identity or status (step-up gated: account:identity)
+wa-owner account identity work \
+  --pn-jid 15550001111@s.whatsapp.net \
+  --lid-jid 111222333@lid \
+  --status connected \
+  --stepup-code 123456 --json
 
 # Link via streaming terminal QR (never logged or persisted)
 wa-owner account link --account work --stepup-code 123456
@@ -104,7 +148,43 @@ wa-owner account link --account work --pairing-code +15551234567 --stepup-code 1
 wa-owner account unlink --account work --stepup-code 123456 --json
 ```
 
-### Aliases, Policies, Tokens & Mandates
+### Explicit Multi-JID Blacklists (`blacklist add | list | remove`)
+
+Explicit blacklists sit at **Layer 1** and override whitelists, `readMode: 'all_except_blacklist'`, mandates, and elevation grants:
+
+```bash
+# Add an account-wide read+write blacklist by JID(s) or registered alias (UNGATED tombstone — hides immediately)
+wa-owner blacklist add \
+  --account work \
+  --jid 15556667777@s.whatsapp.net \
+  --scope both \
+  --reason "private family chat" \
+  --json
+
+# Add a token-specific read blacklist by alias ID
+wa-owner blacklist add \
+  --account work \
+  --alias <aliasId> \
+  --token <tokenId> \
+  --scope read \
+  --json
+
+# Add a read blacklist AND hard-purge stored messages for matching aliases (step-up gated!)
+wa-owner blacklist add \
+  --account work \
+  --jid 15556667778@s.whatsapp.net \
+  --scope read \
+  --purge \
+  --stepup-code 123456 --json
+
+# List active blacklists (optional --account, --token, --scope, --include-revoked)
+wa-owner blacklist list --account work --json
+
+# Remove (revoke) a blacklist entry (step-up gated: blacklist:remove)
+wa-owner blacklist remove <blacklistId> --stepup-code 123456 --json
+```
+
+### Aliases, Policies, Tokens, Permission Tiers & Mandates
 
 ```bash
 # Register a DM alias with optional secondary LID/PN JIDs (DM only; repeatable or comma-separated;
@@ -124,18 +204,25 @@ wa-owner policy set \
   --stepup-code 123456 --json
 wa-owner policy get --account work --json
 
-# Issue an alias-scoped capability token (--read-aliases restricts read/media:download;
-# --identity-aliases grants group participantAliasId visibility without DM read access;
-# omitting --read-aliases on a read or media:download token emits an explicit operator warning)
+# Issue an alias-scoped, tiered capability token (--tier L0|L1|L2|L3|L4)
+# Over Owner HTTP Bridge (--bridge-url), plaintext tokens are redacted unless --reveal-tokens is passed
 wa-owner token issue \
   --name support-agent --account work --scope read,send:text \
+  --tier L3 \
   --read-aliases <groupAliasId> \
   --identity-aliases <aliceAliasId> \
   --stepup-code 123456 --json
 
+# Instant kill-switch / tier downgrade (UNGATED — moving to L0 cancels pending/queued outbox & aborts waiters)
+wa-owner token tier <tokenId> --tier L0 --json
+
+# Tier upgrade (step-up gated: token:update_tier)
+wa-owner token tier <tokenId> --tier L4 --stepup-code 123456 --json
+
 # Rotate an existing token while preserving principalId idempotency lineage
 wa-owner token issue \
   --name support-agent-v2 --account work --scope read,send:text \
+  --tier L3 \
   --read-aliases <groupAliasId> \
   --identity-aliases <aliceAliasId> \
   --replaces <oldTokenId> \
@@ -145,7 +232,6 @@ wa-owner token list --json
 wa-owner token revoke --id <tokenId> --json
 
 # Create, renew, list, and revoke token-bound mandates
-# (create/renew enforce a 90-day expiry cap; --rate-count 1..10000 and --rate-period-seconds 60..7776000 must be paired)
 wa-owner mandate create \
   --account work --tokens <tokenId> --aliases <aliasId> \
   --actions send:text --budget 10 \
@@ -153,31 +239,81 @@ wa-owner mandate create \
   --expires 2026-12-31T00:00:00Z \
   --approval-mode required --stepup-code 123456 --json
 
-# Renew preserves inherited rateLimit when rate flags are omitted; pass --clear-rate-limit to remove it
-# (--clear-rate-limit is mutually exclusive with --rate-count / --rate-period-seconds)
 wa-owner mandate renew \
   --id <mandateId> --budget 20 --expires 2027-01-31T00:00:00Z \
   --clear-rate-limit --stepup-code 123456 --json
 
-# List mandates with optional --active-only or owner-only --expiring-within-days <n>
-# Output surfaces rateLimit, rateUsedInWindow, expiringSoon, and lowBudget
 wa-owner mandate list --account work --active-only --expiring-within-days 7 --json
 wa-owner mandate revoke --id <mandateId> --json
 ```
 
-#### V1.1 Subcommand Flag Reference (Matches `wa-owner --help`)
+### Scoped JIT Elevation Grants (`elevation grant | list | revoke`)
+
+Short-lived (`5m`–`60m`), bounded (`budget 1..100`) outbound elevation grants for `L4` tokens under `mandate-scoped` (never bypassing Layer 0 invariants, Layer 1 blacklists, `read-only` accounts, taint, or media approval):
+
+```bash
+# Grant a 15-minute JIT elevation (step-up gated: elevation:grant)
+wa-owner elevation grant \
+  --account work \
+  --token <l4TokenId> \
+  --actions send:text,send:menu \
+  --ttl 15m \
+  --budget 10 \
+  --reason "incident response escalation" \
+  --target-mode whitelist \
+  --aliases <aliasId> \
+  --approval required \
+  --rate-limit 5/60m \
+  --stepup-code 123456 --json
+
+# List active elevation grants (pass --include-inactive to include revoked/expired grants)
+wa-owner elevation list --account work --token <l4TokenId> --json
+
+# Instant kill-switch revocation (UNGATED)
+wa-owner elevation revoke <grantId> --json
+```
+
+### Atomic Batch Step-Up (`batch` & `batch status`)
+
+Execute `1..8` setup operations (`alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`) under a single step-up confirmation with explicit literal IDs (no `$refStep`):
+
+```bash
+# Execute from a JSON file (array of { op, params } or { batchId?, operations, revealTokens? })
+wa-owner batch \
+  --file ./onboard-agent.json \
+  --batch-id setup_2026_12_10 \
+  --wait-passkey --json
+
+# Or pass inline JSON directly
+wa-owner batch \
+  --json '[{"op":"blacklist:add","params":{"accountId":"work","jids":["15559990002@s.whatsapp.net"],"scope":"read"}}]' \
+  --stepup-code 123456 --json
+
+# Inspect a recorded batch execution (sanitized summary — never exposes plaintext tokens)
+wa-owner batch status setup_2026_12_10 --json
+```
+
+#### Subcommand Flag Reference (V1.1 – V1.3, Matches `wa-owner --help`)
 
 | Command | Flag | Behavior |
 | --- | --- | --- |
+| *(all gated ops)* | `--stepup-challenge-id <id>` | Consume a pre-verified two-phase passkey challenge (or pre-created challenge; alias `--stepup-challenge`). |
+| *(all gated ops)* | `--stepup-passkey` / `--wait-passkey` | Initiate a two-phase passkey challenge and print the approval URL; `--wait-passkey` polls until verified and submits atomically. |
+| *(all gated ops)* | `--approval-url-base <url>` | Companion Control Center Web UI base URL for passkey approval links (default: `http://localhost:8795`, or `WA_APPROVAL_URL_BASE`; origin must be explicitly allowlisted in `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`). |
+| `stepup enroll` | `--keep-existing` / `--deactivate-existing <true\|false>`, `--confirm-deactivate-passkey` | **Required** explicit choice (`--keep-existing` or `--deactivate-existing`; no implicit default). Deactivating an active passkey also requires `--confirm-deactivate-passkey`. |
+| `stepup factors` | `--include-revoked` | Include revoked factors alongside active factors. |
+| `account update` | `--read-mode <whitelist\|all_except_blacklist>` | Switch account read mode (widening gated; narrowing to `whitelist` ungated). |
+| `account update` | `--allow-unresolved-lid-auto-alias <true\|false>` | Allow auto-aliasing unresolved `@lid` chats without paired PN (enabling gated; disabling ungated). |
+| `account update` | `--purge-auto-aliases` | Atomically delete all `source=auto` aliases and their stored messages (step-up gated). |
+| `blacklist add` | `--jid <jid>` / `--alias <aliasId>`, `--scope`, `--token`, `--reason`, `--purge` | Add account-wide or token-specific hard-deny blacklist (`--purge` hard-deletes chat & participant group messages under `blacklist:purge` step-up and cannot be combined with `--token`). |
 | `alias add` / `alias update` | `--alt-jid <jid>` | Secondary DM JID(s), repeatable or comma-separated (`dm` aliases only; rejected on `group` aliases; normalized via `normalizeJid`; bound into step-up). |
-| `token issue` | `--read-aliases <id1,id2>` | Restricts `read` and `media:download` to specific alias IDs (repeatable/comma-separated; empty sets rejected; omitting on `read`/`media:download` prints a warning). |
-| `token issue` | `--identity-aliases <id1,id2>` | Restricts group `participantAliasId` projection to specific alias IDs without granting DM read access (repeatable/comma-separated; empty sets rejected). |
-| `token issue` | `--replaces <tokenId>` | Rotates an existing token while inheriting its `principalId` so in-flight idempotency keys deduplicate safely across rotation. |
-| `mandate create` / `mandate renew` | `--rate-count <n>` | Rolling rate limit max sends (`1..10000`; requires `--rate-period-seconds`). |
-| `mandate create` / `mandate renew` | `--rate-period-seconds <s>` | Rolling rate limit window in seconds (`60..7776000`; requires `--rate-count`). |
-| `mandate renew` | `--clear-rate-limit` | Clears the inherited rolling rate limit (`rateLimit: null`); mutually exclusive with `--rate-count` / `--rate-period-seconds`. |
-| `mandate list` | `--active-only` | Excludes revoked and expired mandates. |
-| `mandate list` | `--expiring-within-days <n>` | Owner-only filter returning active mandates expiring within `N` days (positive integer). |
+| `token issue` | `--tier <L0\|L1\|L2\|L3\|L4>`, `--reveal-tokens` | Assign declarative permission ceiling tier; `--reveal-tokens` reveals plaintext token over `OwnerHttpBridge` (bound in `opHash`). |
+| `token issue` | `--read-aliases <id1,id2>`, `--identity-aliases <id1,id2>`, `--replaces <tokenId>` | Alias-scoped read/identity grants and token rotation preserving `principalId` idempotency lineage and token-scoped blacklists. |
+| `token tier` | `--tier <L0\|L1\|L2\|L3\|L4>` | Adjust token permission ceiling (downgrades ungated; upgrades step-up gated). |
+| `mandate create` / `mandate renew` | `--rate-count <n>`, `--rate-period-seconds <s>`, `--clear-rate-limit` | Rolling rate limit (`1..10000` / `60..7776000s`); `--clear-rate-limit` on renew removes inherited rate limit. |
+| `mandate list` | `--active-only`, `--expiring-within-days <n>` | Exclude inactive mandates or filter active mandates expiring within `N` days. |
+| `elevation grant` | `--actions`, `--ttl` / `--expires-at`, `--budget`, `--reason`, `--target-mode`, `--aliases`, `--approval`, `--rate-limit` | Grant short-lived (`5m..60m`), bounded (`1..100`) elevation to an `L4` token (`--rate-limit <count>/<period>` or `none`). Manual two-phase passkey flows print `--expires-at <iso>` and automatically reuse the challenge's bound `expiresAt` when `--stepup-challenge-id` is supplied. |
+| `batch` | `--file <path>` / `--json <raw>`, `--batch-id <id>`, `--reveal-tokens` | Execute `1..8` operations atomically under one step-up confirmation. |
 
 ### Chat Discovery & History Backfill
 
@@ -218,15 +354,15 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 ### Outbox Approvals, Media Staging, Audit & Backups
 
 ```bash
-# Inspect pending approvals or uncertain sends
+# Inspect pending approvals or uncertain sends (includes sanitized payloadPreview)
 wa-owner outbox list --account work --status pending_approval --json
 
-# Approve (re-evaluates policy/mandate; cancels with policy_reeval + refunds budget if invalidated)
-wa-owner outbox approve --id <outboxId> --stepup-code 123456 --json
-wa-owner outbox reject --id <outboxId> --json
+# Approve (fetches & displays target alias, action, and sanitized payloadPreview before confirming so approvals are never blind)
+wa-owner outbox approve <outboxId> --stepup-code 123456 --json
+wa-owner outbox reject <outboxId> --json
 
 # Manually resolve an `uncertain` row after verifying WhatsApp delivery state
-wa-owner outbox resolve --id <outboxId> --status delivered --stepup-code 123456 --json
+wa-owner outbox resolve <outboxId> --status delivered --stepup-code 123456 --json
 
 # Stage owner media (<= 64 MiB, strict MIME allowlist + magic-byte validation)
 wa-owner media stage \
@@ -238,7 +374,7 @@ wa-owner audit list --account work --limit 50 --json
 wa-owner audit export --after-seq 0 --json
 
 # WAL-consistent VACUUM INTO backup (filename-only inside broker backupsDir; path traversal rejected)
-wa-owner backup --out broker-2026-12-04.db --stepup-code 123456 --json
+wa-owner backup --out broker-2026-12-10.db --stepup-code 123456 --json
 ```
 
 ## 5. Security & Durability Verification (`wa-owner doctor`)

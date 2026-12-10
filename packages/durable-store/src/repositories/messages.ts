@@ -5,6 +5,7 @@ import {
   MessageOriginSchema,
   UntrustedInboundFieldsSchema,
   UntrustedMenuOptionsSchema,
+  normalizeJid,
   sanitizeMenuOptions,
   type UntrustedInboundFields,
   type UntrustedMenuOptions,
@@ -29,11 +30,52 @@ export interface AliasScopeFilterOptions {
   readonly aliasId?: string;
   readonly aliasIds?: readonly string[];
   readonly allowedAliasIds?: readonly string[];
+  readonly excludedAliasIds?: readonly string[];
+  readonly excludedParticipantJids?: readonly string[];
+  readonly hideAutoAliases?: boolean;
+}
+
+export interface MessageCommitInternalMeta {
+  readonly participantJid?: string | null;
+}
+
+function normalizeOptionalParticipantJid(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    return normalizeJid(trimmed);
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function normalizeParticipantJidList(jids: readonly string[] | undefined): string[] {
+  if (jids === undefined || jids.length === 0) {
+    return [];
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of jids) {
+    const normalized = normalizeOptionalParticipantJid(raw);
+    if (normalized !== null && !seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
 }
 
 /**
  * Combines explicit `aliasId` / `aliasIds` filters with an optional caller `allowedAliasIds`
- * scope. Returns `null` only when both explicit filter and caller scope are unscoped.
+ * scope. Does NOT strip `excludedAliasIds` so unscoped queries for a blacklisted alias preserve
+ * cursor/afterSeq parity with nonexistent aliases (M4); `excludedAliasIds` is enforced strictly
+ * in SQL `WHERE` clauses and watermark filtering.
+ * Returns `null` only when both explicit filter and caller scope are unscoped.
  * Returns an empty array `[]` when the caller has zero authorized aliases (fail-closed).
  */
 export function resolveEffectiveAliasIds(
@@ -132,6 +174,7 @@ interface MessageRow {
   readonly direction: string;
   readonly origin: string;
   readonly participant_alias_id: string | null;
+  readonly participant_jid: string | null;
   readonly quoted_message_id: string | null;
   readonly timestamp: string;
   readonly fields_json: string;
@@ -181,7 +224,10 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
 
 export interface MessagesRepositoryOptions {
   readonly maxMessagesPerChat?: number;
-  readonly onMessageCommitted?: (record: StoredMessageRecord) => void;
+  readonly onMessageCommitted?: (
+    record: StoredMessageRecord,
+    internalMeta?: MessageCommitInternalMeta,
+  ) => void;
 }
 
 export interface CursorExpirationEvaluation {
@@ -191,7 +237,10 @@ export interface CursorExpirationEvaluation {
 
 export class MessagesRepository {
   private readonly maxMessagesPerChat: number;
-  private onMessageCommitted?: (record: StoredMessageRecord) => void;
+  private onMessageCommitted?: (
+    record: StoredMessageRecord,
+    internalMeta?: MessageCommitInternalMeta,
+  ) => void;
 
   public constructor(
     private readonly database: DurableSqliteDatabase,
@@ -203,13 +252,15 @@ export class MessagesRepository {
     }
   }
 
-  public setCommitNotifier(listener: (record: StoredMessageRecord) => void): void {
+  public setCommitNotifier(
+    listener: (record: StoredMessageRecord, internalMeta?: MessageCommitInternalMeta) => void,
+  ): void {
     this.onMessageCommitted = listener;
   }
 
   /**
-   * Advances both per-alias prune watermarks (`alias_prune_watermarks`) and account-level
-   * `min_retained_seq` inside the active SQLite transaction whenever messages are deleted.
+   * Advances per-alias prune watermarks (`alias_prune_watermarks`) and optionally
+   * account-level `min_retained_seq` inside the active SQLite transaction.
    */
   private recordPrunedWatermarks(
     prunedGroups: readonly {
@@ -217,10 +268,13 @@ export class MessagesRepository {
       readonly aliasId: string;
       readonly maxSeq: number;
     }[],
+    options?: { readonly advanceMinRetainedSeq?: boolean },
   ): void {
     if (prunedGroups.length === 0) {
       return;
     }
+
+    const advanceMinRetainedSeq = options?.advanceMinRetainedSeq ?? true;
 
     const upsertWatermark = this.database.db.prepare(
       `INSERT INTO alias_prune_watermarks (account_id, alias_id, max_pruned_seq)
@@ -246,8 +300,10 @@ export class MessagesRepository {
       }
     }
 
-    for (const [accountId, maxSeq] of maxByAccount.entries()) {
-      updateMinRetained.run(maxSeq + 1, accountId);
+    if (advanceMinRetainedSeq) {
+      for (const [accountId, maxSeq] of maxByAccount.entries()) {
+        updateMinRetained.run(maxSeq + 1, accountId);
+      }
     }
   }
 
@@ -274,6 +330,7 @@ export class MessagesRepository {
     }
     const validatedOrigin = MessageOriginSchema.parse(input.origin ?? 'device');
     const participantAliasId = input.participantAliasId ?? null;
+    const participantJid = normalizeOptionalParticipantJid(input.participantJid);
     const quotedMessageId = input.quotedMessageId ?? null;
     const now = input.now ?? new Date().toISOString();
 
@@ -319,9 +376,9 @@ export class MessagesRepository {
         .prepare(
           `INSERT INTO messages (
             id, account_id, alias_id, message_id, account_seq, direction,
-            origin, participant_alias_id, quoted_message_id,
+            origin, participant_alias_id, participant_jid, quoted_message_id,
             timestamp, fields_json, media_meta_json, interactive_menu_json, menu_options_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           rowId,
@@ -332,6 +389,7 @@ export class MessagesRepository {
           input.direction,
           validatedOrigin,
           participantAliasId,
+          participantJid,
           quotedMessageId,
           input.timestamp,
           JSON.stringify(validatedFields),
@@ -396,7 +454,7 @@ export class MessagesRepository {
     });
 
     if (outcome.inserted && this.onMessageCommitted !== undefined) {
-      this.onMessageCommitted(outcome.record);
+      this.onMessageCommitted(outcome.record, { participantJid });
     }
 
     return outcome;
@@ -433,6 +491,153 @@ export class MessagesRepository {
              AND (? IS NULL OR account_id = ?)`,
         )
         .run(beforeIso, accountId ?? null, accountId ?? null);
+
+      this.recordPrunedWatermarks(
+        grouped.map((g) => ({
+          accountId: g.account_id,
+          aliasId: g.alias_id,
+          maxSeq: g.max_seq,
+        })),
+      );
+
+      return Number(result.changes);
+    });
+  }
+
+  /**
+   * Blacklist hard purge (#2, #8, #11): atomically deletes all messages on `accountId`
+   * matching any purged chat `aliasIds`, `participant_alias_id IN (aliasIds)`, or
+   * `participant_jid IN (participantJids)` (including inline media metadata).
+   * Records ONLY `alias_prune_watermarks` for the purged chat aliases — never advances
+   * `account_message_counters.min_retained_seq` and never NULLs `participant_alias_id`.
+   */
+  public purgeForBlacklist(
+    accountId: string,
+    input: {
+      readonly aliasIds?: readonly string[];
+      readonly participantJids?: readonly string[];
+    },
+  ): number {
+    const uniqueAliasIds = [
+      ...new Set((input.aliasIds ?? []).filter((id) => id.length > 0)),
+    ];
+    const uniqueParticipantJids = normalizeParticipantJidList(input.participantJids);
+    if (uniqueAliasIds.length === 0 && uniqueParticipantJids.length === 0) {
+      return 0;
+    }
+
+    return this.database.transaction(() => {
+      let grouped: { account_id: string; alias_id: string; max_seq: number }[] = [];
+      if (uniqueAliasIds.length > 0) {
+        const aliasPlaceholders = uniqueAliasIds.map(() => '?').join(', ');
+        grouped = this.database.db
+          .prepare(
+            `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+             FROM messages
+             WHERE account_id = ? AND alias_id IN (${aliasPlaceholders})
+             GROUP BY account_id, alias_id`,
+          )
+          .all(accountId, ...uniqueAliasIds) as {
+          account_id: string;
+          alias_id: string;
+          max_seq: number;
+        }[];
+      }
+
+      const matchClauses: string[] = [];
+      const params: string[] = [accountId];
+      if (uniqueAliasIds.length > 0) {
+        const aliasPlaceholders = uniqueAliasIds.map(() => '?').join(', ');
+        matchClauses.push(`alias_id IN (${aliasPlaceholders})`);
+        params.push(...uniqueAliasIds);
+        matchClauses.push(`participant_alias_id IN (${aliasPlaceholders})`);
+        params.push(...uniqueAliasIds);
+      }
+      if (uniqueParticipantJids.length > 0) {
+        const jidPlaceholders = uniqueParticipantJids.map(() => '?').join(', ');
+        matchClauses.push(`participant_jid IN (${jidPlaceholders})`);
+        params.push(...uniqueParticipantJids);
+      }
+
+      const result = this.database.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE account_id = ? AND (${matchClauses.join(' OR ')})`,
+        )
+        .run(...params);
+
+      if (grouped.length > 0) {
+        this.recordPrunedWatermarks(
+          grouped.map((g) => ({
+            accountId: g.account_id,
+            aliasId: g.alias_id,
+            maxSeq: g.max_seq,
+          })),
+          { advanceMinRetainedSeq: false },
+        );
+      }
+
+      return Number(result.changes);
+    });
+  }
+
+  /**
+   * Atomically deletes stored messages for `aliasIds` on `accountId`.
+   * - `mode: 'blacklist_purge'` (default): delegates to `purgeForBlacklist`, deleting
+   *   direct chat rows AND participant-authored group rows (by `participant_alias_id` and
+   *   optional `participantJids`) without advancing `min_retained_seq`.
+   * - `mode: 'alias_cleanup'`: deletes chat rows `WHERE alias_id IN (...)` while keeping
+   *   opaque `participant_alias_id`/`participant_jid` intact on group messages.
+   */
+  public deleteByAliasIds(
+    accountId: string,
+    aliasIds: readonly string[],
+    options?: {
+      readonly mode?: 'blacklist_purge' | 'alias_cleanup';
+      readonly participantJids?: readonly string[];
+    },
+  ): number {
+    const mode = options?.mode ?? 'blacklist_purge';
+    if (mode === 'blacklist_purge') {
+      return this.purgeForBlacklist(accountId, {
+        aliasIds,
+        ...(options?.participantJids !== undefined
+          ? { participantJids: options.participantJids }
+          : {}),
+      });
+    }
+
+    const unique = [...new Set(aliasIds.filter((id) => id.length > 0))];
+    if (unique.length === 0) {
+      return 0;
+    }
+
+    return this.database.transaction(() => {
+      const placeholders = unique.map(() => '?').join(', ');
+
+      const grouped = this.database.db
+        .prepare(
+          `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+           FROM messages
+           WHERE account_id = ? AND alias_id IN (${placeholders})
+           GROUP BY account_id, alias_id`,
+        )
+        .all(accountId, ...unique) as {
+        account_id: string;
+        alias_id: string;
+        max_seq: number;
+      }[];
+
+      if (grouped.length === 0) {
+        return 0;
+      }
+
+      const result = this.database.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE account_id = ? AND alias_id IN (${placeholders})`,
+        )
+        .run(accountId, ...unique);
 
       this.recordPrunedWatermarks(
         grouped.map((g) => ({
@@ -497,28 +702,48 @@ export class MessagesRepository {
   }
 
   /**
+   * Internal store/broker helper returning the stored normalized `participant_jid`
+   * for a message (never exposed in agent-facing DTOs).
+   */
+  public getParticipantJidByMessageId(accountId: string, messageId: string): string | null {
+    const row = this.database.db
+      .prepare('SELECT participant_jid FROM messages WHERE account_id = ? AND message_id = ?')
+      .get(accountId, messageId) as { participant_jid: string | null } | undefined;
+    return row?.participant_jid ?? null;
+  }
+
+  /**
    * Evaluates whether a caller's cursor sequence has fallen behind retention/TTL pruning.
    * - Scoped/filtered queries (`effectiveAliasIds !== null`) inspect ONLY `alias_prune_watermarks`
-   *   for the effective alias set (zero cross-alias noise or side channel).
+   *   for non-excluded aliases in the effective alias set (zero cross-alias or blacklist-purge oracle).
    * - Legacy unscoped queries (`effectiveAliasIds === null`) inspect `min_retained_seq`.
    */
   public evaluateCursorExpiration(
     accountId: string,
     afterSeq: number,
     effectiveAliasIds: readonly string[] | null,
+    excludedAliasIds?: readonly string[],
   ): CursorExpirationEvaluation {
     if (effectiveAliasIds !== null) {
-      if (effectiveAliasIds.length === 0) {
+      const excludedSet =
+        excludedAliasIds !== undefined && excludedAliasIds.length > 0
+          ? new Set(excludedAliasIds)
+          : null;
+      const watermarkAliasIds =
+        excludedSet !== null
+          ? effectiveAliasIds.filter((id) => !excludedSet.has(id))
+          : effectiveAliasIds;
+      if (watermarkAliasIds.length === 0) {
         return { cursorExpired: false, effectiveMaxPrunedSeq: 0 };
       }
-      const placeholders = effectiveAliasIds.map(() => '?').join(', ');
+      const placeholders = watermarkAliasIds.map(() => '?').join(', ');
       const row = this.database.db
         .prepare(
           `SELECT MAX(max_pruned_seq) AS max_pruned
            FROM alias_prune_watermarks
            WHERE account_id = ? AND alias_id IN (${placeholders})`,
         )
-        .get(accountId, ...effectiveAliasIds) as { max_pruned: number | null } | undefined;
+        .get(accountId, ...watermarkAliasIds) as { max_pruned: number | null } | undefined;
       const effectiveMaxPrunedSeq = row?.max_pruned ?? 0;
       return {
         cursorExpired: afterSeq > 0 && effectiveMaxPrunedSeq > afterSeq,
@@ -546,27 +771,56 @@ export class MessagesRepository {
       return [];
     }
 
-    const rows = (
-      effectiveAliasIds !== null
-        ? this.database.db
-            .prepare(
-              `SELECT * FROM messages
-               WHERE account_id = ?
-                 AND alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})
-                 AND account_seq > ?
-               ORDER BY account_seq ASC
-               LIMIT ?`,
-            )
-            .all(accountId, ...effectiveAliasIds, afterSeq, limit)
-        : this.database.db
-            .prepare(
-              `SELECT * FROM messages
-               WHERE account_id = ? AND account_seq > ?
-               ORDER BY account_seq ASC
-               LIMIT ?`,
-            )
-            .all(accountId, afterSeq, limit)
-    ) as unknown as MessageRow[];
+    const excludedAliasIds =
+      options?.excludedAliasIds !== undefined
+        ? [...new Set(options.excludedAliasIds.filter((id) => id.length > 0))]
+        : [];
+    const excludedParticipantJids = normalizeParticipantJidList(options?.excludedParticipantJids);
+    const hideAutoAliases = options?.hideAutoAliases === true;
+
+    const clauses: string[] = ['m.account_id = ?', 'm.account_seq > ?'];
+    const params: (string | number)[] = [accountId, afterSeq];
+
+    if (effectiveAliasIds !== null) {
+      clauses.push(`m.alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})`);
+      params.push(...effectiveAliasIds);
+    }
+
+    if (excludedAliasIds.length > 0) {
+      const exclPlaceholders = excludedAliasIds.map(() => '?').join(', ');
+      clauses.push(`m.alias_id NOT IN (${exclPlaceholders})`);
+      params.push(...excludedAliasIds);
+      clauses.push(
+        `(m.participant_alias_id IS NULL OR m.participant_alias_id NOT IN (${exclPlaceholders}))`,
+      );
+      params.push(...excludedAliasIds);
+    }
+
+    if (excludedParticipantJids.length > 0) {
+      const exclJidPlaceholders = excludedParticipantJids.map(() => '?').join(', ');
+      clauses.push(
+        `(m.participant_jid IS NULL OR m.participant_jid NOT IN (${exclJidPlaceholders}))`,
+      );
+      params.push(...excludedParticipantJids);
+    }
+
+    if (hideAutoAliases) {
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM aliases al WHERE al.alias_id = m.alias_id AND al.source = 'auto')`,
+      );
+    }
+
+    params.push(limit);
+
+    const rows = this.database.db
+      .prepare(
+        `SELECT m.*
+         FROM messages m
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY m.account_seq ASC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as MessageRow[];
 
     return rows.map(mapRowToMessage);
   }
@@ -590,6 +844,7 @@ export class MessagesRepository {
       options.accountId,
       afterSeq,
       effectiveAliasIds,
+      options.excludedAliasIds,
     );
 
     const messages = this.listAfterSeq(options.accountId, afterSeq, {
@@ -597,6 +852,15 @@ export class MessagesRepository {
       ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
       ...(options.allowedAliasIds !== undefined
         ? { allowedAliasIds: options.allowedAliasIds }
+        : {}),
+      ...(options.excludedAliasIds !== undefined
+        ? { excludedAliasIds: options.excludedAliasIds }
+        : {}),
+      ...(options.excludedParticipantJids !== undefined
+        ? { excludedParticipantJids: options.excludedParticipantJids }
+        : {}),
+      ...(options.hideAutoAliases !== undefined
+        ? { hideAutoAliases: options.hideAutoAliases }
         : {}),
       ...(options.limit !== undefined ? { limit: options.limit } : {}),
     });

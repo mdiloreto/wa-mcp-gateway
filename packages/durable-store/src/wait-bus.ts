@@ -2,11 +2,13 @@ import {
   GatewayError,
   MAX_WAIT_MESSAGES,
   MAX_WAIT_TIMEOUT_SECONDS,
+  normalizeJid,
 } from '@wa-mcp-gateway/core-contracts';
 import {
   decodeMessageCursor,
   encodeMessageCursor,
   resolveEffectiveAliasIds,
+  type MessageCommitInternalMeta,
   type MessagesRepository,
 } from './repositories/messages.js';
 import type {
@@ -28,10 +30,27 @@ interface ActiveWaiter {
   readonly tokenId: string;
   readonly accountId: string;
   readonly allowedAliasIds?: ReadonlySet<string>;
+  readonly excludedAliasIds?: ReadonlySet<string>;
+  readonly excludedParticipantJids?: ReadonlySet<string>;
   readonly afterSeq: number;
   readonly limit: number;
   readonly onNotify: (record: StoredMessageRecord) => void;
   readonly cancel: (reason: Error) => void;
+}
+
+function normalizeOptionalParticipantJid(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    return normalizeJid(trimmed);
+  } catch {
+    return trimmed.toLowerCase();
+  }
 }
 
 export class MessageWaitBus {
@@ -64,15 +83,31 @@ export class MessageWaitBus {
    * Filters wakeups server-side by each waiter's `allowedAliasIds` set so unrelated consumers
    * on the same account experience zero spurious wakeups.
    */
-  public notify(record: StoredMessageRecord): void {
+  public notify(record: StoredMessageRecord, internalMeta?: MessageCommitInternalMeta): void {
     const waiters = this.waitersByAccount.get(record.accountId);
     if (waiters === undefined || waiters.size === 0) {
       return;
     }
 
+    const participantJid = normalizeOptionalParticipantJid(internalMeta?.participantJid);
+
     // Snapshot iteration because handlers remove themselves synchronously when waking.
     for (const waiter of [...waiters]) {
       if (waiter.allowedAliasIds !== undefined && !waiter.allowedAliasIds.has(record.aliasId)) {
+        continue;
+      }
+      if (
+        waiter.excludedAliasIds !== undefined &&
+        (waiter.excludedAliasIds.has(record.aliasId) ||
+          (record.participantAliasId !== undefined &&
+            waiter.excludedAliasIds.has(record.participantAliasId)))
+      ) {
+        continue;
+      }
+      if (
+        participantJid !== null &&
+        waiter.excludedParticipantJids?.has(participantJid) === true
+      ) {
         continue;
       }
       if (record.seq <= waiter.afterSeq) {
@@ -80,6 +115,26 @@ export class MessageWaitBus {
       }
       waiter.onNotify(record);
     }
+  }
+
+  /**
+   * Immediately aborts all active waiters owned by `tokenId` (used by L0 kill-switch
+   * and token revocation). Returns the number of waiters aborted.
+   */
+  public abortWaitersForToken(tokenId: string, reason?: Error): number {
+    const err =
+      reason ??
+      new GatewayError('ERR_FORBIDDEN', `Token '${tokenId}' is no longer authorized to wait`);
+    let aborted = 0;
+    for (const accountSet of [...this.waitersByAccount.values()]) {
+      for (const waiter of [...accountSet]) {
+        if (waiter.tokenId === tokenId) {
+          waiter.cancel(err);
+          aborted += 1;
+        }
+      }
+    }
+    return aborted;
   }
 
   /**
@@ -117,6 +172,23 @@ export class MessageWaitBus {
 
     const allowedAliasSet: ReadonlySet<string> | undefined =
       effectiveAliasIds !== null ? new Set(effectiveAliasIds) : undefined;
+    const excludedAliasSet: ReadonlySet<string> | undefined =
+      options.excludedAliasIds !== undefined && options.excludedAliasIds.length > 0
+        ? new Set(options.excludedAliasIds)
+        : undefined;
+    const normalizedExcludedParticipantJids: string[] = [];
+    if (options.excludedParticipantJids !== undefined) {
+      for (const raw of options.excludedParticipantJids) {
+        const norm = normalizeOptionalParticipantJid(raw);
+        if (norm !== null) {
+          normalizedExcludedParticipantJids.push(norm);
+        }
+      }
+    }
+    const excludedParticipantJidSet: ReadonlySet<string> | undefined =
+      normalizedExcludedParticipantJids.length > 0
+        ? new Set(normalizedExcludedParticipantJids)
+        : undefined;
 
     if (options.signal?.aborted) {
       const abortReason: unknown = options.signal.reason;
@@ -193,6 +265,7 @@ export class MessageWaitBus {
           options.accountId,
           afterSeq,
           effectiveAliasIds,
+          options.excludedAliasIds,
         );
 
         const rows = this.messages.listAfterSeq(options.accountId, afterSeq, {
@@ -200,6 +273,15 @@ export class MessageWaitBus {
           ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
           ...(options.allowedAliasIds !== undefined
             ? { allowedAliasIds: options.allowedAliasIds }
+            : {}),
+          ...(options.excludedAliasIds !== undefined
+            ? { excludedAliasIds: options.excludedAliasIds }
+            : {}),
+          ...(options.excludedParticipantJids !== undefined
+            ? { excludedParticipantJids: options.excludedParticipantJids }
+            : {}),
+          ...(options.hideAutoAliases !== undefined
+            ? { hideAutoAliases: options.hideAutoAliases }
             : {}),
           limit,
         });
@@ -234,6 +316,10 @@ export class MessageWaitBus {
         tokenId: options.tokenId,
         accountId: options.accountId,
         ...(allowedAliasSet !== undefined ? { allowedAliasIds: allowedAliasSet } : {}),
+        ...(excludedAliasSet !== undefined ? { excludedAliasIds: excludedAliasSet } : {}),
+        ...(excludedParticipantJidSet !== undefined
+          ? { excludedParticipantJids: excludedParticipantJidSet }
+          : {}),
         afterSeq,
         limit,
         onNotify: () => {
