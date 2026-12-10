@@ -9,9 +9,11 @@ It has **zero** runtime dependencies outside `zod` (no `durable-store`, `transpo
 - Every shared domain, RPC, and MCP tool schema is constructed with pure `z.strictObject(...)` primitives without `.transform`, `.pipe`, or `.refine`, so Zod v4 `z.toJSONSchema(schema)` emits `additionalProperties: false` and rejects undeclared keys (such as `rawJid`) with `ERR_VALIDATION`.
 - **E.164 validation & normalization**: `E164_REGEX` (`^\+?[1-9]\d{6,14}$`) validates 7–15 digit phone numbers with optional leading `+`. `normalizeE164Digits()` strips any leading `+` and throws `GatewayError('ERR_VALIDATION')` on invalid inputs.
 - **JID normalization**: `normalizeJid()` strips `:N` device suffixes and lowercases domains across PN (`<pn>@s.whatsapp.net`), LID (`<lid>@lid`), and group (`<id>@g.us`) JIDs. `isSelfChatJid()` compares normalized candidates against both PN and LID self identities.
-- **RFC 8785 Canonical JSON**: `canonicalJson()` and `canonicalSha256Hex()` serialize JSON deterministically (UTF-16 key ordering, `-0` -> `0`, finite numbers only) for step-up operation binding and idempotency payload hashing.
+- **RFC 8785 Canonical JSON**: `canonicalJson()` and `canonicalSha256Hex()` serialize JSON deterministically (UTF-16 key ordering, `-0` -> `0`, finite numbers only) for step-up operation binding (`opHash = sha256(op + "\n" + canonicalJson(params))`) and idempotency payload hashing.
 
 ### Curated 12 MCP Tools & `TokenScope` Mapping
+
+The Agent Plane MCP surface remains **strictly locked at 12 tools** across V1, V1.1, V1.2, and V1.3:
 
 | `TokenScope` | Granted MCP Tools |
 | --- | --- |
@@ -26,9 +28,9 @@ It has **zero** runtime dependencies outside `zod` (no `durable-store`, `transpo
 
 Read-tainting scopes (fail-closed taint at token issuance): `read`, `media:download`.
 
-## 2. Canonical Error Code Registry (28 Codes)
+## 2. Canonical Error Code Registry (32 Codes)
 
-All gateway boundaries emit `{ code, message, retryable, details? }` via `GatewayError.toEnvelope()` without leaking stack traces or secrets.
+All gateway boundaries emit `{ code, message, retryable, details? }` via `GatewayError.toEnvelope()` without leaking stack traces or secrets. V1.3 adds 4 error codes (`ERR_ELEVATION_EXPIRED`, `ERR_ELEVATION_REVOKED`, `ERR_ELEVATION_BUDGET_EXCEEDED`, `ERR_STEP_UP_ASSURANCE_TOO_LOW`):
 
 | ErrorCode | HTTP Status | Retryable |
 | --- | ---: | :---: |
@@ -41,9 +43,13 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_MANDATE_EXPIRED` | 403 | `false` |
 | `ERR_MANDATE_REVOKED` | 403 | `false` |
 | `ERR_MANDATE_BUDGET_EXCEEDED` | 403 | `false` |
+| `ERR_ELEVATION_EXPIRED` | 403 | `false` |
+| `ERR_ELEVATION_REVOKED` | 403 | `false` |
+| `ERR_ELEVATION_BUDGET_EXCEEDED` | 403 | `false` |
 | `ERR_APPROVAL_REQUIRED` | 403 | `false` |
 | `ERR_STEP_UP_REQUIRED` | 403 | `false` |
 | `ERR_STEP_UP_INVALID` | 403 | `false` |
+| `ERR_STEP_UP_ASSURANCE_TOO_LOW` | 403 | `false` |
 | `ERR_NOT_FOUND` | 404 | `false` |
 | `ERR_IDEMPOTENCY_CONFLICT` | 409 | `false` |
 | `ERR_OUTBOX_DUPLICATE` | 409 | `false` |
@@ -61,26 +67,32 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_SLOT_OFFLINE` | 503 | `true` |
 | `ERR_TRANSPORT_DISCONNECTED` | 503 | `true` |
 
-### V1.1 Additive Agent-Mesh Contracts (Exact 12-Tool Surface Preserved)
+### Additive Capabilities & Domain Contracts (V1.1 – V1.3, 12-Tool Surface Preserved)
 
-All V1.1 extensions are additive, pull-only, domain-agnostic, and built with pure `z.strictObject` (`additionalProperties: false`, zero `.refine`/`.transform`):
+All V1.1, V1.2, and V1.3 extensions are additive, pull-only, domain-agnostic, and built with pure `z.strictObject` (`additionalProperties: false`, zero `.refine`/`.transform`):
 
-- **Capability advertisement & token scope introspection (`WaAccountsListOutputSchema`, `TokenIntrospectResponseSchema`)**:
-  - `WaAccountsListOutputSchema` exposes `gatewayCapabilities` advertising all 8 V1.1 flags (`GATEWAY_V1_1_CAPABILITIES`): `read_alias_scoping`, `participant_alias_id`, `message_origin`, `quoted_message_id`, `wait_alias_filter`, `cursor_gap_signal`, `rolling_rate_mandates`, `account_alias_idempotency`.
-  - Both schemas expose nullable non-empty (`min(1)`, rejecting `[]`) `readAliasIds` and `identityAliasIds` arrays (`TokenIntrospectResponseSchema` also exposes `principalId`).
-- **LID/PN alias unification (`AliasSchema`, `TransportInboundMessageEventPayloadSchema`)**:
-  - Owner `AliasSchema` exposes DM-only `altJids: string[]` (`AgentAliasSchema` continues to omit all JIDs).
-  - `TransportInboundMessageEventPayloadSchema` carries optional `remoteJidAlt`, `participantAltJid`, and format-validated `quotedMessageId` (`QUOTED_MESSAGE_ID_REGEX`: `^[A-Za-z0-9_-]{8,64}$`).
-- **Enriched agent messages (`AgentMessageSchema`)**:
-  - Adds `origin: "device" | "gateway"`, optional scoped `participantAliasId`, and optional same-chat-verified `quotedMessageId` without exposing raw JIDs.
-- **Multi-alias filtering & per-alias cursor gap signals (`WaMessagesList*`, `WaMessagesWait*`)**:
-  - Inputs accept optional `aliasIds` (`1..64` IDs); passing both `aliasId` and `aliasIds` fails validation via `resolveRequestedAliasFilter` with `ERR_VALIDATION`.
-  - Outputs include `cursorExpired: boolean`; when `true`, `nextCursor` / `cursor` advances past the pruned watermark to prevent hot-loops.
-- **Rolling-rate mandates & lifecycle signals (`MandateSchema`)**:
-  - `rateLimit: { count: 1..10000, periodSeconds: 60..7776000 } | null`, `rateUsedInWindow: number | null` (`null` when `rateLimit` is `null`), `expiringSoon: boolean` (`false` when already expired; threshold `7` days), and edge-safe `lowBudget: boolean` (`<= 10%` remaining). Create and renew cap `expiresAt` at `90` days (`MAX_MANDATE_TTL_DAYS = 90`).
-- **Canonical send `messageId` & principal-scoped idempotency**:
-  - `WaSendTextOutputSchema`, `WaSendMediaOutputSchema`, and `WaMenuReplyOutputSchema` expose optional `messageId` (matching `wa_outbox_status`) once claimed or dispatched.
-  - Idempotency is keyed by `(principalId, accountId, aliasId, toolName, idempotencyKey)` (`aliasId = ""` for non-alias tools), surviving `--replaces` token rotation while keeping distinct principals isolated.
+- **Gateway Capabilities (`GATEWAY_CAPABILITIES` — 17 total)**:
+  - **V1.1 (8 — `GATEWAY_V1_1_CAPABILITIES`)**: `read_alias_scoping`, `participant_alias_id`, `message_origin`, `quoted_message_id`, `wait_alias_filter`, `cursor_gap_signal`, `rolling_rate_mandates`, `account_alias_idempotency`.
+  - **V1.2 (3 — `GATEWAY_V1_2_CAPABILITIES`)**: `owner_group_create`, `structured_menu_options`, `account_role_metadata`.
+  - **V1.3 (6 — `GATEWAY_V1_3_CAPABILITIES`)**: `permission_tiers`, `chat_blacklists`, `read_all_except_blacklist`, `passkey_stepup_acr`, `batch_stepup`, `jit_elevation_grants`.
+  - Advertised via `WaAccountsListOutputSchema.gatewayCapabilities`.
+- **V1.1 Agent-Mesh Additions**:
+  - `readAliasIds` and `identityAliasIds` (nullable non-empty arrays, rejecting `[]`) on `WaAccountsListOutputSchema` and `TokenIntrospectResponseSchema` (`principalId` on introspection).
+  - DM-only `altJids: string[]` on `AliasSchema` (`AgentAliasSchema` omits all JIDs); `remoteJidAlt`, `participantAltJid`, and format-validated `quotedMessageId` (`^[A-Za-z0-9_-]{8,64}$`) on `TransportInboundMessageEventPayloadSchema`.
+  - `AgentMessageSchema` adds `origin: "device" | "gateway"`, optional `participantAliasId`, optional `quotedMessageId`, and V1.2 `menuOptions`.
+  - `WaMessagesList*` / `WaMessagesWait*` accept `aliasIds` (`1..64`) and return `cursorExpired: boolean`.
+  - `MandateSchema` exposes `rateLimit`, `rateUsedInWindow`, `expiringSoon`, and `lowBudget` (90-day TTL cap).
+  - Principal-scoped idempotency `(principalId, accountId, aliasId, toolName, idempotencyKey)` surviving `--replaces` rotation.
+- **V1.3 Permission Hierarchy, Blacklists, Tiers, Elevation Grants, Passkeys & Batch Contracts**:
+  - **`AccountReadMode` (`AccountReadModeSchema`)**: `'whitelist' | 'all_except_blacklist'` (default `'whitelist'`), plus `allowUnresolvedLidAutoAlias?: boolean` and `autoAliasState?: AutoAliasState` (`{ enabled, disabledReason: 'missing_self_identity' | 'cap_reached' | null, autoAliasCount, autoAliasCap }`) on `AccountSchema`.
+  - **Additive `AgentAlias.source` & `wa_aliases_list` Pagination**: `AliasSchema` and `AgentAliasSchema` expose additive `source?: 'owner' | 'auto'` (`AliasSourceSchema`). `WaAliasesListInputSchema` adds optional `limit` (`1..500`, `MAX_AUTO_ALIASES_PER_ACCOUNT`) and opaque `cursor`; `WaAliasesListOutputSchema` adds optional `nextCursor: string | null`.
+  - **`PermissionTier` (`PermissionTierSchema`)**: `'L0' | 'L1' | 'L2' | 'L3' | 'L4'` with `PERMISSION_TIER_RANK` and `resolvePermissionTierRank()` (legacy `null` ranks as `L3` = `3`). Exposed via `TokenIntrospectResponseSchema.permissionTier`.
+  - **`ChatBlacklistEntry` (`ChatBlacklistEntrySchema`)**: `{ id, accountId, tokenId, aliasId, jids, scope: 'read' | 'write' | 'both', reason, createdAt, revokedAt }` (Owner Plane only; never exposed to agents).
+  - **`ElevationGrant` & `wa_mandates_list.elevations`**:
+    - Owner `ElevationGrantSchema`: `{ id, accountId, tokenId, actions, targetMode: 'whitelist' | 'all_except_blacklist', aliasIds, budgetTotal (1..100), budgetRemaining, rateLimit ({ count: 1..1000, periodSeconds: 60..3600 } | null), approvalMode, approverAcr, reason, expiresAt, revokedAt, createdAt }` (`ELEVATION_ACTIONS = ['send:text', 'send:menu', 'send:media']`, TTL `300..3600s`).
+    - Agent `WaMandatesListOutputSchema` adds optional `elevations?: AgentElevationSummary[]` (opaque alias IDs, remaining budget, rate limit/window usage, actions, expiry — zero raw JIDs).
+  - **`StepUpAcr` & WebAuthn Contracts**: `StepUpAcrSchema` (`'mfa' | 'phishing_resistant'`), `StepUpFactorTypeSchema` (`'totp' | 'passphrase' | 'passkey'`), `WebAuthnCoseAlgorithmSchema` (`-7 | -8 | -257`), `WebAuthnAssertionSchema`, `WebAuthnPopAssertionSchema`, `WebAuthnPasskeyEnrollPayloadSchema`, and `OwnerStepUpCredentialSchema` (`{ challengeId, code?, passphrase?, webAuthnAssertion? }`).
+  - **`BatchStepUp` (`OwnerBatchStepUpBodySchema`)**: `{ batchId?, operations: BatchStepUpOperation[] (1..8), revealTokens?, stepUp? }` with `BATCH_STEP_UP_ALLOWED_OPS` (9 ops: `alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`).
 
 ### Strict Pull-Only, Domain-Agnostic Boundary
 
@@ -124,8 +136,8 @@ Unknown states or reverse downgrades (e.g. `read -> delivered`) fail `assertOutb
 ### Transport RPC Framing & Auth
 - **Frame header**: 5 bytes (`[uint8 frameType][uint32BE payloadLength]`): `0x01` JSON control frame (max `1 MiB` = `1,048,576` bytes), `0x02` binary `blobStream` chunk frame (max `64 KiB` = `65,536` payload bytes). Oversized control frame headers fail closed in `RpcFrameDecoder` with `ERR_PAYLOAD_TOO_LARGE` before buffer allocation.
 - **Handshake**: HMAC-SHA256 challenge-response (`auth.challenge` -> `auth.response` -> `auth.result`) verified via `crypto.timingSafeEqual` against the slot's unique secret.
-- **Commands (11)**: `connect`, `disconnect`, `linkQr`, `linkPairingCode`, `sendText`, `sendMedia`, `sendMenuReply`, `downloadMedia`, `queryOutboxSeen`, `tombstoneOutbox`, `wipeAuth`.
-- **Push events (5)**: `qr`, `pairingCode`, `inboundMessage`, `receipt`, `disconnect`.
+- **Commands (12)**: `connect`, `disconnect`, `linkQr`, `linkPairingCode`, `createGroup`, `sendText`, `sendMedia`, `sendMenuReply`, `downloadMedia`, `queryOutboxSeen`, `tombstoneOutbox`, `wipeAuth`.
+- **Push events (6)**: `qr`, `pairingCode`, `connected`, `inboundMessage`, `receipt`, `disconnect`.
 
 ### Broker Agent HTTP API v1 Routes (`AGENT_API_V1_ROUTES`)
 - `POST /v1/token/introspect`

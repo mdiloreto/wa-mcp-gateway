@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,9 +13,63 @@ import {
   encodeControlFrame,
   type RpcCommandResponse,
   type RpcPushEvent,
+  type WebAuthnAssertion,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OwnerSocketClient, runOwnerCli, type OwnerCliResult } from '../src/index.js';
+
+function createEs256PasskeyFixture(rpId = 'localhost', origin = 'http://localhost:8795'): {
+  readonly credentialId: string;
+  readonly rpId: string;
+  readonly origin: string;
+  readonly coseAlgorithm: -7;
+  readonly publicKeySpkiBase64: string;
+  readonly publicKeySpkiSha256: string;
+  readonly privateKey: KeyObject;
+  signAssertion(challengeBase64Url: string, signCount: number): WebAuthnAssertion;
+} {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+  const publicKeySpkiBase64 = spkiDer.toString('base64');
+  const publicKeySpkiSha256 = createHash('sha256').update(spkiDer).digest('hex');
+  const credentialId = Buffer.from(`cred-${publicKeySpkiSha256.slice(0, 16)}`, 'utf8').toString(
+    'base64url',
+  );
+
+  return {
+    credentialId,
+    rpId,
+    origin,
+    coseAlgorithm: -7,
+    publicKeySpkiBase64,
+    publicKeySpkiSha256,
+    privateKey,
+    signAssertion(challengeBase64Url: string, signCount: number): WebAuthnAssertion {
+      const clientDataRaw = Buffer.from(
+        JSON.stringify({
+          type: 'webauthn.get',
+          challenge: challengeBase64Url,
+          origin,
+          crossOrigin: false,
+        }),
+        'utf8',
+      );
+      const rpIdHash = createHash('sha256').update(rpId, 'utf8').digest();
+      const flags = Buffer.from([0x05]); // UP=1 | UV=1, AT=0
+      const counter = Buffer.alloc(4);
+      counter.writeUInt32BE(signCount, 0);
+      const authData = Buffer.concat([rpIdHash, flags, counter]);
+      const clientDataHash = createHash('sha256').update(clientDataRaw).digest();
+      const signature = cryptoSign('sha256', Buffer.concat([authData, clientDataHash]), privateKey);
+      return {
+        rawId: credentialId,
+        clientDataJSON: clientDataRaw.toString('base64url'),
+        authenticatorData: authData.toString('base64url'),
+        signature: signature.toString('base64url'),
+      };
+    },
+  };
+}
 
 const PASSPHRASE = 'owner-cli-e2e-passphrase-2026';
 
@@ -2242,5 +2297,836 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       expect(renderedBridgeQrs).toEqual(['2@CLI-E2E-QR-TOKEN']);
       expect(out.join('')).toContain('[BRIDGE-QR:2@CLI-E2E-QR-TOKEN]');
     }
+  });
+
+  it('supports V1.3 blacklists, readMode narrowing/widening, account identity, token tiers & reveal-tokens, elevation grants, atomic batch, stepup factors/revoke, and non-blind outbox approve', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-v13-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const pairingSecret = 'obp_v13_cli_pairing_secret_0123456789abcdef';
+    const slotSecret = 'cli-v13-slot-secret-0123456789abcdef';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      ownerHttpBridge: {
+        enabled: true,
+        host: '127.0.0.1',
+        port: 0,
+        pairingSecret,
+      },
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep = broker.slotRpc.getSlotEndpoint('slot-1');
+    const bridgeAddr = broker.ownerHttpBridge?.getAddress() ?? null;
+    if (ep === null || bridgeAddr === null) {
+      throw new Error('slot or bridge endpoint missing');
+    }
+    const slot = await connectFakeSlot(ep.host, ep.port, 'slot-1', slotSecret);
+
+    cleanups.push(async () => {
+      await slot.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    // Verify V1.3 help text
+    const helpRun = await execCli(socketPath, ['--help']);
+    expect(helpRun.result.exitCode).toBe(0);
+    for (const token of [
+      'blacklist add|list|remove',
+      'elevation grant|list|revoke',
+      'token issue|tier|list|revoke',
+      'stepup challenge|factors|enroll|revoke',
+      '--read-mode',
+      '--allow-unresolved-lid-auto-alias',
+      '--purge-auto-aliases',
+      '--tier',
+      '--reveal-tokens',
+      '--stepup-challenge-id',
+      '--wait-passkey',
+      '--approval-url-base',
+    ]) {
+      expect(helpRun.stdout).toContain(token);
+    }
+
+    // Init passphrase factor
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'v13-primary',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    // Stepup factors + enroll secondary (explicit deactivateExisting=false via --keep-existing) + revoke
+    const enrollSecond = await execCli(socketPath, [
+      'stepup',
+      'enroll',
+      '--type',
+      'totp',
+      '--label',
+      'v13-totp-backup',
+      '--keep-existing',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(enrollSecond.result.exitCode).toBe(0);
+    const secondFactorId = (enrollSecond.json as { factor: { id: string } }).factor.id;
+
+    const factorsRes = await execCli(socketPath, ['stepup', 'factors', '--json']);
+    expect(factorsRes.result.exitCode).toBe(0);
+    expect((factorsRes.json as { factors: { id: string }[] }).factors).toHaveLength(2);
+
+    const revokeFactorRes = await execCli(socketPath, [
+      'stepup',
+      'revoke',
+      secondFactorId,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(revokeFactorRes.result.exitCode).toBe(0);
+    expect((revokeFactorRes.json as { factor: { revokedAt: string | null } }).factor.revokedAt).not.toBeNull();
+
+    // Add account & test account identity (step-up gated)
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--name',
+      'Work V13',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550004444@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+
+    const idNoStepUp = await execCli(socketPath, [
+      'account',
+      'identity',
+      'work',
+      '--lid-jid',
+      '444400001@lid',
+      '--json',
+    ]);
+    expect(idNoStepUp.result.exitCode).toBe(1);
+    expect((idNoStepUp.json as { error: { code: string } }).error.code).toBe('ERR_STEP_UP_REQUIRED');
+
+    const idOk = await execCli(socketPath, [
+      'account',
+      'identity',
+      'work',
+      '--lid-jid',
+      '444400001@lid',
+      '--status',
+      'connected',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(idOk.result.exitCode).toBe(0);
+    expect((idOk.json as { account: { lidJid: string; status: string } }).account).toMatchObject({
+      lidJid: '444400001@lid',
+      status: 'connected',
+    });
+
+    // Account update: widening readMode requires step-up; narrowing skips step-up!
+    const widenDenied = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--read-mode',
+      'all_except_blacklist',
+      '--json',
+    ]);
+    expect(widenDenied.result.exitCode).toBe(1);
+    expect((widenDenied.json as { error: { code: string } }).error.code).toBe('ERR_STEP_UP_REQUIRED');
+
+    const widenOk = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--read-mode',
+      'all_except_blacklist',
+      '--allow-unresolved-lid-auto-alias',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(widenOk.result.exitCode).toBe(0);
+    expect(
+      (widenOk.json as { account: { readMode: string; allowUnresolvedLidAutoAlias: boolean } })
+        .account,
+    ).toMatchObject({
+      readMode: 'all_except_blacklist',
+      allowUnresolvedLidAutoAlias: true,
+    });
+
+    // Narrowing-only (readMode=whitelist & allowUnresolvedLidAutoAlias=false) succeeds UNGATED!
+    const narrowOk = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--read-mode',
+      'whitelist',
+      '--allow-unresolved-lid-auto-alias',
+      'false',
+      '--json',
+    ]);
+    expect(narrowOk.result.exitCode).toBe(0);
+    expect(
+      (narrowOk.json as { account: { readMode: string; allowUnresolvedLidAutoAlias: boolean } })
+        .account,
+    ).toMatchObject({
+      readMode: 'whitelist',
+      allowUnresolvedLidAutoAlias: false,
+    });
+
+    // --purge-auto-aliases requires step-up
+    const purgeDenied = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--purge-auto-aliases',
+      '--json',
+    ]);
+    expect(purgeDenied.result.exitCode).toBe(1);
+    expect((purgeDenied.json as { error: { code: string } }).error.code).toBe('ERR_STEP_UP_REQUIRED');
+
+    // Add alias + policy
+    const aliasAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      'bob',
+      '--jid',
+      '15557778888@s.whatsapp.net',
+      '--type',
+      'dm',
+      '--name',
+      'Bob',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(aliasAdd.result.exitCode).toBe(0);
+    const bobAliasId = (aliasAdd.json as { alias: { id: string } }).alias.id;
+
+    const polSet = await execCli(socketPath, [
+      'policy',
+      'set',
+      '--account',
+      'work',
+      '--profiles',
+      'mandate-scoped',
+      '--approval-default',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(polSet.result.exitCode).toBe(0);
+
+    // Blacklist add (ungated tombstone), list, add with --purge (step-up gated), remove (step-up gated)
+    const blkAdd = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--jid',
+      '15556667777@s.whatsapp.net',
+      '--scope',
+      'both',
+      '--reason',
+      'private contact',
+      '--json',
+    ]);
+    expect(blkAdd.result.exitCode).toBe(0);
+    const blkId = (blkAdd.json as { blacklist: { id: string; scope: string } }).blacklist.id;
+
+    const blkList = await execCli(socketPath, [
+      'blacklist',
+      'list',
+      '--account',
+      'work',
+      '--json',
+    ]);
+    expect(blkList.result.exitCode).toBe(0);
+    expect((blkList.json as { blacklists: { id: string }[] }).blacklists.map((b) => b.id)).toContain(
+      blkId,
+    );
+
+    const blkPurgeNoStepUp = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--jid',
+      '15556667778@s.whatsapp.net',
+      '--scope',
+      'read',
+      '--purge',
+      '--json',
+    ]);
+    expect(blkPurgeNoStepUp.result.exitCode).toBe(1);
+    expect((blkPurgeNoStepUp.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const blkPurgeOk = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--jid',
+      '15556667778@s.whatsapp.net',
+      '--scope',
+      'read',
+      '--purge',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(blkPurgeOk.result.exitCode).toBe(0);
+
+    const blkRemoveDenied = await execCli(socketPath, ['blacklist', 'remove', blkId, '--json']);
+    expect(blkRemoveDenied.result.exitCode).toBe(1);
+    expect((blkRemoveDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const blkRemoveOk = await execCli(socketPath, [
+      'blacklist',
+      'remove',
+      blkId,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(blkRemoveOk.result.exitCode).toBe(0);
+    expect(
+      (blkRemoveOk.json as { blacklist: { revokedAt: string | null } }).blacklist.revokedAt,
+    ).not.toBeNull();
+
+    // Token issue with --tier L4 + Owner HTTP Bridge --reveal-tokens check
+    const pairingClient = new OwnerSocketClient({ bridgeUrl: bridgeAddr.baseUrl });
+    const paired = await pairingClient.pairWithBridge(pairingSecret);
+
+    const redactedBridgeOut: string[] = [];
+    const redactedBridgeRes = await runOwnerCli(
+      [
+        '--bridge-url',
+        bridgeAddr.baseUrl,
+        '--bridge-secret',
+        paired.sessionSecret,
+        'token',
+        'issue',
+        '--name',
+        'bridge-redacted',
+        '--account',
+        'work',
+        '--scope',
+        'read',
+        '--tier',
+        'L1',
+        '--read-aliases',
+        bobAliasId,
+        '--stepup-passphrase',
+        PASSPHRASE,
+        '--json',
+      ],
+      { stdout: (t) => redactedBridgeOut.push(t), stderr: () => undefined, env: {} },
+    );
+    expect(redactedBridgeRes.exitCode).toBe(0);
+    const redactedBridgeJson = JSON.parse(redactedBridgeOut.join('')) as {
+      token: string | null;
+      tokenRedacted?: boolean;
+      record: { permissionTier: string };
+    };
+    expect(redactedBridgeJson.token).toBeNull();
+    expect(redactedBridgeJson.tokenRedacted).toBe(true);
+    expect(redactedBridgeJson.record.permissionTier).toBe('L1');
+
+    const revealedBridgeOut: string[] = [];
+    const revealedBridgeRes = await runOwnerCli(
+      [
+        '--bridge-url',
+        bridgeAddr.baseUrl,
+        '--bridge-secret',
+        paired.sessionSecret,
+        'token',
+        'issue',
+        '--name',
+        'bridge-revealed',
+        '--account',
+        'work',
+        '--scope',
+        'read,send:text',
+        '--tier',
+        'L4',
+        '--read-aliases',
+        bobAliasId,
+        '--reveal-tokens',
+        '--stepup-passphrase',
+        PASSPHRASE,
+        '--json',
+      ],
+      { stdout: (t) => revealedBridgeOut.push(t), stderr: () => undefined, env: {} },
+    );
+    expect(revealedBridgeRes.exitCode).toBe(0);
+    const revealedBridgeJson = JSON.parse(revealedBridgeOut.join('')) as {
+      token: string;
+      record: { id: string; permissionTier: string };
+    };
+    expect(revealedBridgeJson.token.startsWith('wag_')).toBe(true);
+    expect(revealedBridgeJson.record.permissionTier).toBe('L4');
+    const l4TokenId = revealedBridgeJson.record.id;
+
+    // token tier: downgrade L4 -> L2 is UNGATED; upgrade L2 -> L4 requires step-up
+    const tierDown = await execCli(socketPath, ['token', 'tier', l4TokenId, '--tier', 'L2', '--json']);
+    expect(tierDown.result.exitCode).toBe(0);
+    expect((tierDown.json as { token: { permissionTier: string } }).token.permissionTier).toBe('L2');
+
+    const tierUpDenied = await execCli(socketPath, [
+      'token',
+      'tier',
+      l4TokenId,
+      '--tier',
+      'L4',
+      '--json',
+    ]);
+    expect(tierUpDenied.result.exitCode).toBe(1);
+    expect((tierUpDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+
+    const tierUpOk = await execCli(socketPath, [
+      'token',
+      'tier',
+      l4TokenId,
+      '--tier',
+      'L4',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tierUpOk.result.exitCode).toBe(0);
+    expect((tierUpOk.json as { token: { permissionTier: string } }).token.permissionTier).toBe('L4');
+
+    // Elevation grant / list / ungated revoke
+    const elvGrant = await execCli(socketPath, [
+      'elevation',
+      'grant',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--actions',
+      'send:text',
+      '--ttl',
+      '15m',
+      '--budget',
+      '10',
+      '--reason',
+      'incident response',
+      '--target-mode',
+      'whitelist',
+      '--aliases',
+      bobAliasId,
+      '--approval',
+      'required',
+      '--rate-limit',
+      '5/60m',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(elvGrant.result.exitCode).toBe(0);
+    const grantId = (elvGrant.json as { elevation: { id: string; budgetTotal: number } }).elevation.id;
+
+    const elvList = await execCli(socketPath, [
+      'elevation',
+      'list',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--json',
+    ]);
+    expect(elvList.result.exitCode).toBe(0);
+    expect((elvList.json as { elevations: { id: string }[] }).elevations.map((e) => e.id)).toEqual([
+      grantId,
+    ]);
+
+    // Non-blind outbox approve: verify stderr prints target alias, action, and sanitized payloadPreview!
+    const obPending = broker.store.outbox.create({
+      accountId: 'work',
+      aliasId: bobAliasId,
+      tokenId: l4TokenId,
+      mandateId: null,
+      elevationGrantId: grantId,
+      action: 'send:text',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'v13-cli-ob-preview',
+      payload: { action: 'send:text', text: 'Quarterly summary ready' },
+      approvalReason: 'default_policy',
+    });
+
+    const obApprove = await execCli(socketPath, [
+      'outbox',
+      'approve',
+      obPending.id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(obApprove.result.exitCode).toBe(0);
+    expect(obApprove.stderr).toContain(`Target alias: ${bobAliasId}`);
+    expect(obApprove.stderr).toContain('Action: send:text');
+    expect(obApprove.stderr).toContain('Quarterly summary ready');
+    expect((obApprove.json as { item: { status: string } }).item.status).toBe('queued');
+
+    // Elevation revoke is an ungated kill-switch
+    const elvRevoke = await execCli(socketPath, ['elevation', 'revoke', grantId, '--json']);
+    expect(elvRevoke.result.exitCode).toBe(0);
+    expect((elvRevoke.json as { elevation: { revokedAt: string | null } }).elevation.revokedAt).not.toBeNull();
+
+    // Atomic batch via --file and inline --json + batch status
+    const batchFile = path.join(rootDir, 'batch-ops.json');
+    writeFileSync(
+      batchFile,
+      JSON.stringify([
+        {
+          op: 'alias:add',
+          params: {
+            id: 'als_batch_cli_1',
+            accountId: 'work',
+            alias: 'carol',
+            jid: '15559990001@s.whatsapp.net',
+            type: 'dm',
+            displayName: 'Carol',
+            allowlisted: true,
+          },
+        },
+        {
+          op: 'token:issue',
+          params: {
+            id: 'tok_batch_cli_1',
+            name: 'batch-observer',
+            accountIds: ['work'],
+            scopes: ['read'],
+            readAliasIds: ['als_batch_cli_1'],
+            permissionTier: 'L1',
+          },
+        },
+      ]),
+    );
+
+    const batchRun = await execCli(socketPath, [
+      'batch',
+      '--file',
+      batchFile,
+      '--batch-id',
+      'batch_cli_setup_01',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(batchRun.result.exitCode).toBe(0);
+    expect((batchRun.json as { status: string; results: unknown[] }).status).toBe('completed');
+    expect((batchRun.json as { results: unknown[] }).results).toHaveLength(2);
+
+    const batchStatus = await execCli(socketPath, [
+      'batch',
+      'status',
+      'batch_cli_setup_01',
+      '--json',
+    ]);
+    expect(batchStatus.result.exitCode).toBe(0);
+    expect((batchStatus.json as { batch: { batchId: string; status: string } }).batch).toMatchObject({
+      batchId: 'batch_cli_setup_01',
+      status: 'completed',
+    });
+
+    // Inline --json batch payload
+    const inlineOps = JSON.stringify([
+      {
+        op: 'blacklist:add',
+        params: {
+          accountId: 'work',
+          jids: ['15559990002@s.whatsapp.net'],
+          scope: 'read',
+          reason: 'inline batch test',
+        },
+      },
+    ]);
+    const inlineBatchRun = await execCli(socketPath, [
+      'batch',
+      '--json',
+      inlineOps,
+      '--batch-id',
+      'batch_cli_inline_02',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(inlineBatchRun.result.exitCode).toBe(0);
+    expect((inlineBatchRun.json as { status: string }).status).toBe('completed');
+  });
+
+  it('supports two-phase Passkey CLI approval (--stepup-passkey + --stepup-challenge-id and --wait-passkey)', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-passkey-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const slotSecret = 'cli-passkey-slot-secret-0123456789ab';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep = broker.slotRpc.getSlotEndpoint('slot-1');
+    if (ep === null) {
+      throw new Error('slot-1 missing');
+    }
+    const slot = await connectFakeSlot(ep.host, ep.port, 'slot-1', slotSecret);
+
+    cleanups.push(async () => {
+      await slot.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    const client = new OwnerSocketClient({ socketPath });
+
+    // 1. Bootstrap with passphrase, then enroll ES256 passkey with PoP
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'bootstrap-pp',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    const passkey = createEs256PasskeyFixture('localhost', 'http://localhost:8795');
+    const popCh = await client.createPasskeyPopChallenge({
+      publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+      coseAlgorithm: passkey.coseAlgorithm,
+      rpId: passkey.rpId,
+    });
+    const popSig = passkey.signAssertion(popCh.popChallenge, 1);
+
+    const enrollCh = await client.createStepUpChallenge({
+      operation: 'stepup:enroll',
+      params: {
+        factorType: 'passkey',
+        label: 'yubikey-cli',
+        deactivateExisting: true,
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiSha256: passkey.publicKeySpkiSha256,
+      },
+    });
+    const enrolled = await client.enrollStepUpFactor({
+      factor: {
+        factorType: 'passkey',
+        label: 'yubikey-cli',
+        credentialId: passkey.credentialId,
+        rpId: passkey.rpId,
+        coseAlgorithm: passkey.coseAlgorithm,
+        publicKeySpkiBase64: passkey.publicKeySpkiBase64,
+        transports: ['usb'],
+        popAssertion: {
+          popChallengeId: popCh.popChallengeId,
+          ...popSig,
+        },
+      },
+      deactivateExisting: true,
+      stepUp: { challengeId: enrollCh.challengeId, passphrase: PASSPHRASE },
+    });
+    expect(enrolled.factor.factorType).toBe('passkey');
+
+    // Add account + ungated blacklist entry
+    const acctRes = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550005555@s.whatsapp.net',
+      '--lid-jid',
+      '555500001@lid',
+      '--json',
+    ]);
+    expect(acctRes.result.exitCode).toBe(0);
+
+    const blkRes = await execCli(socketPath, [
+      'blacklist',
+      'add',
+      '--account',
+      'work',
+      '--jid',
+      '15558889999@s.whatsapp.net',
+      '--scope',
+      'read',
+      '--json',
+    ]);
+    expect(blkRes.result.exitCode).toBe(0);
+    const blkId = (blkRes.json as { blacklist: { id: string } }).blacklist.id;
+
+    // 2. Two-phase manual flow: --stepup-passkey prints challengeId, summary, approvalUrl
+    const phase1 = await execCli(socketPath, [
+      'blacklist',
+      'remove',
+      blkId,
+      '--stepup-passkey',
+      '--approval-url-base',
+      'http://localhost:8795',
+      '--json',
+    ]);
+    expect(phase1.result.exitCode).toBe(0);
+    const phase1Json = phase1.json as {
+      status: string;
+      challengeId: string;
+      summary: string;
+      approvalUrl: string;
+      challenge: { webAuthnChallenge: string };
+    };
+    expect(phase1Json.status).toBe('passkey_approval_required');
+    expect(phase1Json.approvalUrl).toBe(`http://localhost:8795/approve/${phase1Json.challengeId}`);
+    expect(phase1Json.summary).toContain('blacklist:remove');
+
+    // Browser asserts the challenge via POST /owner/stepup/challenges/:id/assert
+    const assertRes = await client.assertStepUpChallenge(
+      phase1Json.challengeId,
+      passkey.signAssertion(phase1Json.challenge.webAuthnChallenge, 2),
+    );
+    expect(assertRes.verifiedAcr).toBe('phishing_resistant');
+
+    // Phase 2: CLI consumes pre-verified challenge via --stepup-challenge-id
+    const phase2 = await execCli(socketPath, [
+      'blacklist',
+      'remove',
+      blkId,
+      '--stepup-challenge-id',
+      phase1Json.challengeId,
+      '--json',
+    ]);
+    expect(phase2.result.exitCode).toBe(0);
+    expect(
+      (phase2.json as { blacklist: { revokedAt: string | null } }).blacklist.revokedAt,
+    ).not.toBeNull();
+
+    // 3. --wait-passkey polling flow: prints approval URL to stderr, polls until verifiedAt !== null, consumes atomically
+    const waitStdout: string[] = [];
+    const waitStderr: string[] = [];
+    const waitPromise = runOwnerCli(
+      [
+        '--socket',
+        socketPath,
+        'account',
+        'update',
+        'work',
+        '--read-mode',
+        'all_except_blacklist',
+        '--wait-passkey',
+        '--approval-url-base',
+        'http://localhost:8795',
+        '--json',
+      ],
+      {
+        stdout: (t) => waitStdout.push(t),
+        stderr: (t) => waitStderr.push(t),
+        env: {},
+        passkeyPollIntervalMs: 20,
+      },
+    );
+
+    // Wait for stderr to contain the approval URL, extract challengeId, fetch challenge details, and assert it!
+    const deadline = Date.now() + 4_000;
+    let extractedChallengeId: string | undefined;
+    while (Date.now() < deadline) {
+      const stderrJoined = waitStderr.join('');
+      const match = /Approval URL:\s+http:\/\/localhost:8795\/approve\/([^\s]+)/.exec(stderrJoined);
+      if (match?.[1] !== undefined) {
+        extractedChallengeId = decodeURIComponent(match[1]);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    if (extractedChallengeId === undefined) {
+      throw new Error('Failed to extract passkey challengeId from stderr');
+    }
+
+    const details = await client.getStepUpChallenge(extractedChallengeId);
+    expect(details.verifiedAt).toBeNull();
+    if (details.webAuthnChallenge === undefined) {
+      throw new Error('Expected webAuthnChallenge on passkey challenge details');
+    }
+
+    await client.assertStepUpChallenge(
+      extractedChallengeId,
+      passkey.signAssertion(details.webAuthnChallenge, 3),
+    );
+
+    const waitResult = await waitPromise;
+    expect(waitResult.exitCode).toBe(0);
+    const waitJson = JSON.parse(waitStdout.join('')) as { account: { readMode: string } };
+    expect(waitJson.account.readMode).toBe('all_except_blacklist');
   });
 });
