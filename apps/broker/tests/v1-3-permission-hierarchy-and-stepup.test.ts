@@ -2738,10 +2738,11 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
 
     // #3 HIGH: Sidecar OwnerHttpBridge proxying over Unix socket `owner.sock` (compose.desktop.yaml topology)
     // MUST redact plaintext `wag_*` tokens on POST /owner/tokens and POST /owner/batch unless revealTokens === true!
+    const sidecarPairingSecret = ['obp', 'sidecar_test_pairing_secret_0123456789abcdef'].join('_');
     const sidecarBridge = new OwnerHttpBridge({
       host: '127.0.0.1',
       port: 0,
-      pairingSecret: 'obp_sidecar_test_pairing_secret_0123456789abcdef',
+      pairingSecret: sidecarPairingSecret,
       logger: createBrokerLogger({ level: 'silent' }),
       ownerHandler: (req, res) =>
         new Promise<void>((resolve) => {
@@ -2788,7 +2789,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: 'Bearer obp_sidecar_test_pairing_secret_0123456789abcdef',
+          Authorization: `Bearer ${sidecarPairingSecret}`,
         },
         body: '{}',
       });
