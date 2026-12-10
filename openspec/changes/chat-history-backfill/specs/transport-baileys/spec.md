@@ -14,7 +14,7 @@ The Baileys transport MUST keep `syncFullHistory: false`. It MUST process `ON_DE
 
 ### Requirement: Link-time history is kept and emitted
 
-The Baileys transport MUST keep link-time history sync (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`) whether or not a fetch is pending, and MUST emit every message of such a batch through the same `inboundMessage` mapping path as live messages, without transport-side alias or JID filtering; the broker drops unregistered chats and the self-chat before storage. For a LID-keyed message without `remoteJidAlt`, the transport MUST inject the phone-number JID from `lidPnMappings` or from the matching chat's `pnJid`. `PUSH_NAME`, `NON_BLOCKING_DATA`, and `INITIAL_STATUS_V3` MUST stay rejected, and a link-time batch MUST NOT count toward or settle a pending `fetchHistory`.
+The Baileys transport MUST keep link-time history sync (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`) whether or not a fetch is pending, and MUST emit such a batch oldest-first through the same `inboundMessage` mapping path as live messages, without transport-side alias filtering; the broker drops unregistered chats and the self-chat before storage. It MUST skip `status@broadcast`, `@newsletter`, and keyless messages, and MUST NOT put link-time messages in the inbound lookup cache. For a LID-keyed message without `remoteJidAlt`, the transport MUST inject the phone-number JID from the socket's stored LID mapping (device suffixes normalized), falling back to `lidPnMappings` and then the matching chat's `pnJid`. `PUSH_NAME`, `NON_BLOCKING_DATA`, and `INITIAL_STATUS_V3` MUST stay rejected, and a link-time batch MUST NOT count toward or settle a pending `fetchHistory`.
 
 #### Scenario: Link-time batch is emitted
 

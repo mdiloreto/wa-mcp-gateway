@@ -48,6 +48,7 @@ import makeWASocket, {
   fetchLatestWaWebVersion,
   generateWAMessage,
   generateWAMessageFromContent,
+  jidNormalizedUser,
   normalizeMessageContent,
   proto,
   type AnyMessageContent,
@@ -107,6 +108,11 @@ export interface BaileysSocketLike {
   readonly ev: Pick<BaileysEventEmitter, 'on' | 'off'>;
   readonly ws?: { readonly isOpen?: boolean };
   readonly user?: { readonly id?: string; readonly lid?: string };
+  readonly signalRepository?: {
+    readonly lidMapping?: {
+      getPNsForLIDs?(lids: string[]): Promise<{ lid: string; pn: string }[] | null>;
+    };
+  };
   readonly waUploadToServer?: WAMediaUploadFunction;
   relayMessage(
     jid: string,
@@ -488,38 +494,123 @@ function resolvePnJidForAcceptedMessage(
 }
 
 /**
- * Finds the phone-number JID for a LID-keyed history message so the broker can resolve its
- * alias. Returns undefined when the key already carries an alternative JID or is not LID-keyed.
+ * Converts a history `messageTimestamp` (unix seconds as number or Long) to a number for
+ * ordering. Missing/invalid values sort as 0; callers keep input order for ties.
  */
-function resolvePnJidForLinkTimeMessage(
-  msg: WAMessage,
-  lidPnMappings: BaileysEventMap['messaging-history.set']['lidPnMappings'],
-  chats: BaileysEventMap['messaging-history.set']['chats'],
-): string | undefined {
-  const remoteJid = msg.key.remoteJid;
-  if (typeof remoteJid !== 'string' || !remoteJid.endsWith('@lid')) {
-    return undefined;
+function historyMessageTimestampSeconds(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
   }
-  const remoteJidAlt = msg.key.remoteJidAlt;
-  if (typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0) {
-    return undefined;
+  if (typeof value === 'bigint') {
+    return Number(value);
   }
-  for (const mapping of lidPnMappings ?? []) {
-    if (mapping.lid === remoteJid && typeof mapping.pn === 'string' && mapping.pn.length > 0) {
-      return mapping.pn;
-    }
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toNumber' in value &&
+    typeof (value as { toNumber?: unknown }).toNumber === 'function'
+  ) {
+    const converted = (value as { toNumber(): number }).toNumber();
+    return Number.isFinite(converted) ? converted : 0;
   }
-  for (const chat of chats) {
+  return 0;
+}
+
+/**
+ * Whether a link-time history message can be emitted. Messages without a key/remoteJid are
+ * skipped (history payloads are best-effort), as are status broadcasts and newsletters, which
+ * can never be registered chats.
+ */
+function isEmittableLinkTimeMessage(msg: WAMessage): boolean {
+  const remoteJid = (msg as { key?: { remoteJid?: unknown } }).key?.remoteJid;
+  if (typeof remoteJid !== 'string' || remoteJid.length === 0) {
+    return false;
+  }
+  return remoteJid !== 'status@broadcast' && !remoteJid.endsWith('@newsletter');
+}
+
+/**
+ * Builds the LID -> phone-number JID map for one link-time batch, once per batch.
+ * Priority: the socket's stored `signalRepository.lidMapping` (normalized with
+ * `jidNormalizedUser` to strip device suffixes), then `payload.lidPnMappings`, then the
+ * matching chat's `pnJid`. Baileys consolidates history chunks and can drop `lidPnMappings`
+ * from the delivered payload, so the stored mapping is the primary source.
+ */
+async function resolveLinkTimePnJidMap(
+  sock: BaileysSocketLike,
+  payload: BaileysEventMap['messaging-history.set'],
+  messages: readonly WAMessage[],
+  logger: Logger,
+): Promise<Map<string, string>> {
+  const byLid = new Map<string, string>();
+
+  // Lowest priority: chat pnJid for chats keyed by the message's LID.
+  for (const chat of payload.chats) {
     const identity = chat as unknown as HistorySyncChatIdentity;
-    if (identity.id !== remoteJid && identity.lidJid !== remoteJid) {
+    const pnJid = identity.pnJid;
+    if (typeof pnJid !== 'string' || pnJid.length === 0) {
       continue;
     }
-    const pnJid = identity.pnJid;
-    if (typeof pnJid === 'string' && pnJid.length > 0 && pnJid !== remoteJid) {
-      return pnJid;
+    for (const candidate of [identity.id, identity.lidJid]) {
+      if (
+        typeof candidate === 'string' &&
+        candidate.endsWith('@lid') &&
+        candidate !== pnJid &&
+        !byLid.has(candidate)
+      ) {
+        byLid.set(candidate, pnJid);
+      }
     }
   }
-  return undefined;
+
+  // Next: payload lidPnMappings when present.
+  for (const mapping of payload.lidPnMappings ?? []) {
+    if (
+      typeof mapping.lid === 'string' &&
+      typeof mapping.pn === 'string' &&
+      mapping.pn.length > 0 &&
+      mapping.pn !== mapping.lid
+    ) {
+      byLid.set(mapping.lid, mapping.pn);
+    }
+  }
+
+  // Highest priority: mappings Baileys stored on the socket. Skipped silently when the
+  // socket (fakes, older versions) lacks signalRepository/lidMapping.
+  const lids = new Set<string>();
+  for (const msg of messages) {
+    const remoteJid = msg.key.remoteJid;
+    const remoteJidAlt = msg.key.remoteJidAlt;
+    if (
+      typeof remoteJid === 'string' &&
+      remoteJid.endsWith('@lid') &&
+      !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
+    ) {
+      lids.add(remoteJid);
+    }
+  }
+  const lidMapping = sock.signalRepository?.lidMapping;
+  if (lidMapping !== undefined && typeof lidMapping.getPNsForLIDs === 'function' && lids.size > 0) {
+    try {
+      const mappings = await lidMapping.getPNsForLIDs([...lids]);
+      for (const mapping of mappings ?? []) {
+        if (typeof mapping.lid !== 'string' || typeof mapping.pn !== 'string') {
+          continue;
+        }
+        const normalizedPn = jidNormalizedUser(mapping.pn);
+        if (normalizedPn.length > 0 && normalizedPn !== mapping.lid) {
+          byLid.set(mapping.lid, normalizedPn);
+        }
+      }
+    } catch (error) {
+      logger.warn(
+        { err: error instanceof Error ? error.message : 'unknown' },
+        'Failed to resolve LID mappings for link-time history batch',
+      );
+    }
+  }
+
+  return byLid;
 }
 
 function createChunkedAsyncIterable(
@@ -1243,8 +1334,13 @@ export class BaileysAccountTransport implements AccountTransport {
    * Maps one WAMessage through the shared inbound pipeline and emits it.
    * Returns the mapped payload (or null when the message has no usable key/content).
    */
-  private emitMappedInboundMessage(msg: WAMessage): TransportInboundMessageEventPayload | null {
-    this.cacheInboundMessageForLookup(msg);
+  private emitMappedInboundMessage(
+    msg: WAMessage,
+    options?: { cacheForLookup?: boolean },
+  ): TransportInboundMessageEventPayload | null {
+    if (options?.cacheForLookup !== false) {
+      this.cacheInboundMessageForLookup(msg);
+    }
     const mapped = mapInboundWAMessage(msg, this.now());
     if (mapped !== null) {
       this.emitEvent({
@@ -1254,6 +1350,48 @@ export class BaileysAccountTransport implements AccountTransport {
       });
     }
     return mapped;
+  }
+
+  /**
+   * Emits one link-time history batch oldest-first through the inbound pipeline. LID-keyed
+   * messages get their phone-number JID injected as `remoteJidAlt` so the broker can resolve
+   * the alias. Messages are not put in the bounded lookup cache (it serves live menu replies
+   * and media downloads; a history burst would evict those entries).
+   */
+  private async emitLinkTimeHistoryBatch(
+    sock: BaileysSocketLike,
+    payload: BaileysEventMap['messaging-history.set'],
+  ): Promise<void> {
+    const eligible = payload.messages.filter(isEmittableLinkTimeMessage);
+    const pnByLid = await resolveLinkTimePnJidMap(sock, payload, eligible, this.logger);
+    // The socket may have been torn down while LID mappings were resolving.
+    if (this.socket !== sock) {
+      return;
+    }
+    const ordered = eligible
+      .map((msg, index) => ({ msg, index, ts: historyMessageTimestampSeconds(msg.messageTimestamp) }))
+      .sort((a, b) => a.ts - b.ts || a.index - b.index);
+    for (const { msg } of ordered) {
+      const remoteJid = msg.key.remoteJid;
+      const remoteJidAlt = msg.key.remoteJidAlt;
+      const pnJid =
+        typeof remoteJid === 'string' &&
+        remoteJid.endsWith('@lid') &&
+        !(typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0)
+          ? pnByLid.get(remoteJid)
+          : undefined;
+      const mappedMessage =
+        pnJid !== undefined
+          ? ({
+              ...msg,
+              key: {
+                ...msg.key,
+                remoteJidAlt: pnJid,
+              },
+            } as WAMessage)
+          : msg;
+      this.emitMappedInboundMessage(mappedMessage, { cacheForLookup: false });
+    }
   }
 
   /**
@@ -1845,21 +1983,12 @@ export class BaileysAccountTransport implements AccountTransport {
         payload.syncType === proto.HistorySync.HistorySyncType.RECENT ||
         payload.syncType === proto.HistorySync.HistorySyncType.FULL
       ) {
-        const lidPnMappings = payload.lidPnMappings;
-        for (const msg of payload.messages) {
-          const pnJid = resolvePnJidForLinkTimeMessage(msg, lidPnMappings, payload.chats);
-          const mappedMessage =
-            pnJid !== undefined
-              ? ({
-                  ...msg,
-                  key: {
-                    ...msg.key,
-                    remoteJidAlt: pnJid,
-                  },
-                } as WAMessage)
-              : msg;
-          this.emitMappedInboundMessage(mappedMessage);
-        }
+        void this.emitLinkTimeHistoryBatch(sock, payload).catch((error: unknown) => {
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : 'unknown' },
+            'Failed to emit link-time history batch',
+          );
+        });
         return;
       }
       const pending = this.pendingHistoryFetch;

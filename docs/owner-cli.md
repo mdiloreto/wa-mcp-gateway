@@ -183,7 +183,7 @@ wa-owner mandate revoke --id <mandateId> --json
 
 `wa-owner chats` exposes synced chat/group metadata and on-demand history for ONE registered alias chat. Backfill asks the linked phone for older messages (WhatsApp on-demand history sync), is gated by operation-bound step-up (`chat:backfill`), and stores whatever comes back through the normal inbound pipeline so agents with read scope on that alias see it via `wa_messages_list`.
 
-A fresh link (`account unlink` then `account link`) now also stores the link-time history WhatsApp sends, for registered chats only: the broker drops unregistered chats and the account's own self-chat before storage. Existing links get no history without a relink. `chats backfill` needs a stored message in the chat to anchor on.
+A fresh link (`account unlink` then `account link`) now also stores the link-time history WhatsApp sends, for registered chats only: the broker drops unregistered chats and the account's own self-chat before storage. Existing links get no history without a relink. With no stored message in a chat, `chats backfill` sends a synthetic anchor, which the phone ignored in a live test, so relink first to store link-time history. Media in link-time messages cannot be downloaded through the gateway (they are not kept in the transport lookup cache). After this change, an account linked before it waits up to 20 s on its first reconnect while Baileys waits for history, then reconnects normally.
 
 ```bash
 # List synced known chats/groups (normalized JID, type, display name, registered alias id)

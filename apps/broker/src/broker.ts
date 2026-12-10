@@ -111,7 +111,18 @@ export class BrokerDaemon {
         ? { commandTimeoutMs: options.commandTimeoutMs }
         : {}),
       onEvent: (slotId, event) => {
-        coreRef?.handleTransportEvent(slotId, event);
+        try {
+          coreRef?.handleTransportEvent(slotId, event);
+        } catch (error: unknown) {
+          this.logger.error(
+            {
+              slotId,
+              event: event.event,
+              err: error instanceof Error ? error.message : 'unknown',
+            },
+            'Failed to handle transport event',
+          );
+        }
       },
       onSlotOnline: (slotId) => {
         coreRef?.handleSlotOnline(slotId);
