@@ -1089,17 +1089,9 @@ export class OwnerHttpBridge {
       const rawRespBuffer = Buffer.concat(captureRes.chunks);
       let finalBodyBuffer = rawRespBuffer;
 
-      const rawContentType = captureRes.getHeader('content-type');
-      const contentTypeStr = Array.isArray(rawContentType)
-        ? rawContentType.join('; ')
-        : typeof rawContentType === 'string'
-          ? rawContentType
-          : '';
-
       if (
         captureRes.statusCode >= 200 &&
         captureRes.statusCode < 300 &&
-        contentTypeStr.toLowerCase().includes('application/json') &&
         rawRespBuffer.byteLength > 0
       ) {
         try {
@@ -1138,7 +1130,25 @@ export class OwnerHttpBridge {
             finalBodyBuffer = Buffer.from(JSON.stringify(payloadToEncode), 'utf8');
           }
         } catch {
-          // Never corrupt non-JSON or malformed payloads.
+          // R2-8: Fail closed on unparseable 2xx bodies for token-issuing routes so raw
+          // plaintext `wag_*` secrets can NEVER leak unredacted across the HTTP bridge.
+          const failClosedPayload = Buffer.from(
+            JSON.stringify({
+              code: 'ERR_UNSUPPORTED_OPERATION',
+              message: 'Bridge refused unparseable token response',
+              retryable: true,
+            }),
+            'utf8',
+          );
+          res.writeHead(502, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-security-policy': "default-src 'self'; script-src 'self'",
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer',
+            'content-length': failClosedPayload.byteLength,
+          });
+          res.end(failClosedPayload);
+          return;
         }
       }
 

@@ -35,6 +35,8 @@ export interface BrokerDaemonOptions {
   readonly requireDeviceBoundPasskey?: boolean;
   readonly passkeyAllowedOrigins?: readonly string[];
   readonly passkeyAllowedRpIds?: readonly string[];
+  readonly factorChallengeRateLimitMax?: number;
+  readonly factorChallengeRateLimitWindowMs?: number;
   readonly egress?: BrokerEgressHealth;
   readonly slots: readonly SlotListenerConfig[];
   readonly mountGuard?: DurableStoreOptions['mountGuard'];
@@ -144,6 +146,12 @@ export class BrokerDaemon {
         : {}),
       ...(options.passkeyAllowedRpIds !== undefined
         ? { passkeyAllowedRpIds: options.passkeyAllowedRpIds }
+        : {}),
+      ...(options.factorChallengeRateLimitMax !== undefined
+        ? { factorChallengeRateLimitMax: options.factorChallengeRateLimitMax }
+        : {}),
+      ...(options.factorChallengeRateLimitWindowMs !== undefined
+        ? { factorChallengeRateLimitWindowMs: options.factorChallengeRateLimitWindowMs }
         : {}),
     });
 

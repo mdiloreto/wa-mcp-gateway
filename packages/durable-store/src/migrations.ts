@@ -727,6 +727,23 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       );
     `,
   },
+  {
+    version: 5,
+    name: 'v5_stepup_factor_lockout_and_compat',
+    upSql: `
+      ALTER TABLE stepup_factors ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0);
+      ALTER TABLE stepup_factors ADD COLUMN locked_until TEXT NULL;
+    `,
+    upFn: (db) => {
+      const msgCols = db.prepare('PRAGMA table_info(messages)').all() as { name: string }[];
+      if (!msgCols.some((c) => c.name === 'participant_jid')) {
+        db.exec('ALTER TABLE messages ADD COLUMN participant_jid TEXT NULL');
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_messages_account_participant_jid ON messages (account_id, participant_jid)',
+      );
+    },
+  },
 ]);
 
 export function applyMigrations(

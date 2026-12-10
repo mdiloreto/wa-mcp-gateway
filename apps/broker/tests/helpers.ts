@@ -628,6 +628,8 @@ export async function createTestBroker(
       | 'requireDeviceBoundPasskey'
       | 'passkeyAllowedOrigins'
       | 'passkeyAllowedRpIds'
+      | 'factorChallengeRateLimitMax'
+      | 'factorChallengeRateLimitWindowMs'
       | 'egress'
     >
   >,
@@ -690,6 +692,12 @@ export async function createTestBroker(
       : {}),
     ...(overrides?.passkeyAllowedRpIds !== undefined
       ? { passkeyAllowedRpIds: overrides.passkeyAllowedRpIds }
+      : {}),
+    ...(overrides?.factorChallengeRateLimitMax !== undefined
+      ? { factorChallengeRateLimitMax: overrides.factorChallengeRateLimitMax }
+      : {}),
+    ...(overrides?.factorChallengeRateLimitWindowMs !== undefined
+      ? { factorChallengeRateLimitWindowMs: overrides.factorChallengeRateLimitWindowMs }
       : {}),
     ...(overrides?.egress !== undefined ? { egress: overrides.egress } : {}),
     logLevel: 'debug',

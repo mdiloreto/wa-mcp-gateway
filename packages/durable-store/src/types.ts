@@ -243,6 +243,8 @@ export interface StepUpFactorRecord {
   readonly active: boolean;
   readonly createdAt: string;
   readonly revokedAt: string | null;
+  readonly failedAttempts: number;
+  readonly lockedUntil: string | null;
 }
 
 export interface StepUpChallengeRecord {
@@ -316,6 +318,7 @@ export interface CreateElevationGrantInput {
   readonly approverAcr: StepUpAcr;
   readonly reason: string;
   readonly expiresAt: string;
+  readonly ttlReferenceNow?: string;
   readonly now?: string;
 }
 

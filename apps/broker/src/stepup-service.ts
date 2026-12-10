@@ -6,6 +6,7 @@ import {
   SHA256_HEX_REGEX,
   canonicalJson,
   canonicalSha256Hex,
+  isGatewayError,
   type Account,
   type StepUpAcr,
   type StepUpFactorType,
@@ -16,6 +17,7 @@ import {
 import {
   DEFAULT_POP_CHALLENGE_TTL_MS,
   DEFAULT_STEPUP_VERIFIED_TTL_MS,
+  STEPUP_FACTOR_LOCKOUT_THRESHOLD,
   generateBaileysMessageId,
   type DurableStore,
   type StepUpChallengeRecord,
@@ -40,6 +42,7 @@ import {
   generateOobStepUpCode,
   generateTotpSecret,
   hashBootstrapSecret,
+  hashEnrollPassphraseCommitment,
   parseAndValidatePasskeySpki,
   validatePasskeyRpId,
   verifyOobStepUpCode,
@@ -59,8 +62,12 @@ export const DEFAULT_PASSKEY_ALLOWED_RP_IDS: readonly string[] = Object.freeze([
 
 const OOB_CHALLENGE_RATE_LIMIT_MAX = 5;
 const OOB_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+export const DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_MAX = 15;
+export const DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_SUMMARY_LENGTH = 512;
 const MAX_BATCH_SUMMARY_LENGTH = 1024;
+const SUMMARY_STRIP_REGEX = /[\p{Cc}\p{Cf}\uFE0E\uFE0F]/gu;
+const SUMMARY_TRUNCATED_MARKER = ' [TRUNCATED — inspect full params]';
 
 export interface StepUpCredentialInput {
   readonly challengeId: string;
@@ -182,6 +189,8 @@ export interface BrokerStepUpServiceOptions {
   readonly requireDeviceBoundPasskey?: boolean;
   readonly passkeyAllowedOrigins?: readonly string[];
   readonly passkeyAllowedRpIds?: readonly string[];
+  readonly factorChallengeRateLimitMax?: number;
+  readonly factorChallengeRateLimitWindowMs?: number;
 }
 
 interface TotpStoredMetadata {
@@ -205,39 +214,37 @@ interface PasskeyStoredMetadata {
   readonly allowedOrigins: readonly string[];
 }
 
-function isStrippedSummaryCodePoint(code: number): boolean {
-  // C0 controls (0x00..0x1F), DEL (0x7F), C1 controls (0x80..0x9F)
-  if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
-    return true;
-  }
-  // Bidi marks/overrides/isolates & zero-width characters (#35)
-  if (
-    code === 0x061c ||
-    (code >= 0x200b && code <= 0x200f) ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069) ||
-    code === 0xfeff
-  ) {
-    return true;
-  }
-  return false;
+function stripUnsafeSummaryChars(raw: string): string {
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(SUMMARY_STRIP_REGEX, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function sanitizeSummaryText(raw: string, maxLen: number = MAX_SUMMARY_LENGTH): string {
-  let cleaned = '';
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code === 0x0a || code === 0x0d || code === 0x09) {
-      cleaned += ' ';
-    } else if (!isStrippedSummaryCodePoint(code)) {
-      cleaned += raw[i] ?? '';
-    }
-  }
-  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  const collapsed = stripUnsafeSummaryChars(raw);
   if (collapsed.length <= maxLen) {
     return collapsed;
   }
-  return `${collapsed.slice(0, maxLen - 3)}...`;
+  if (maxLen > SUMMARY_TRUNCATED_MARKER.length) {
+    return `${collapsed.slice(0, maxLen - SUMMARY_TRUNCATED_MARKER.length).trimEnd()}${SUMMARY_TRUNCATED_MARKER}`;
+  }
+  return `${collapsed.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+
+function formatSummaryStringValue(key: string, val: string): string {
+  const clean = stripUnsafeSummaryChars(val);
+  if (
+    (key === 'payloadSha256' ||
+      key === 'publicKeySpkiSha256' ||
+      key === 'secretBase32Sha256' ||
+      key === 'passphraseSha256') &&
+    clean.length > 16
+  ) {
+    return JSON.stringify(clean.slice(0, 16));
+  }
+  return JSON.stringify(clean);
 }
 
 function formatSummaryScalarOrCompound(key: string, val: unknown): string | null {
@@ -251,15 +258,7 @@ function formatSummaryScalarOrCompound(key: string, val: unknown): string | null
     if (val.length === 0) {
       return null;
     }
-    if (
-      (key === 'payloadSha256' ||
-        key === 'publicKeySpkiSha256' ||
-        key === 'secretBase32Sha256') &&
-      val.length > 16
-    ) {
-      return val.slice(0, 16);
-    }
-    return val;
+    return formatSummaryStringValue(key, val);
   }
   if (typeof val === 'number' || typeof val === 'boolean') {
     return String(val);
@@ -267,13 +266,19 @@ function formatSummaryScalarOrCompound(key: string, val: unknown): string | null
   if (Array.isArray(val)) {
     const items = val
       .map((item) => {
-        if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        if (typeof item === 'string') {
+          return JSON.stringify(stripUnsafeSummaryChars(item));
+        }
+        if (typeof item === 'number' || typeof item === 'boolean') {
           return String(item);
         }
         return null;
       })
       .filter((item): item is string => item !== null);
-    return `[${items.join(',')}]`;
+    if (items.length > 2) {
+      return `[${items.length} items: ${items[0]}, ${items[1]}, ...]`;
+    }
+    return `[${items.join(', ')}]`;
   }
   if (typeof val === 'object') {
     const entries = Object.entries(val as Record<string, unknown>)
@@ -282,9 +287,11 @@ function formatSummaryScalarOrCompound(key: string, val: unknown): string | null
         const rendered =
           v === null
             ? 'null'
-            : typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
-              ? String(v)
-              : JSON.stringify(v);
+            : typeof v === 'string'
+              ? JSON.stringify(stripUnsafeSummaryChars(v))
+              : typeof v === 'number' || typeof v === 'boolean'
+                ? String(v)
+                : JSON.stringify(v);
         return `${k}:${rendered}`;
       });
     return `{${entries.join(',')}}`;
@@ -294,93 +301,95 @@ function formatSummaryScalarOrCompound(key: string, val: unknown): string | null
 
 const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   'elevation:grant': [
-    'accountId',
-    'tokenId',
-    'targetMode',
-    'actions',
-    'aliasIds',
-    'budgetTotal',
     'approvalMode',
+    'targetMode',
+    'budgetTotal',
     'expiresAt',
     'rateLimit',
     'allowMultiAliasPersonal',
     'allowUnthrottledPersonal',
+    'accountId',
+    'tokenId',
+    'actions',
+    'aliasIds',
     'reason',
   ],
   'mandate:create': [
-    'accountId',
-    'tokenIds',
-    'aliasIds',
-    'actions',
-    'budgetTotal',
     'approvalMode',
+    'budgetTotal',
     'expiresAt',
     'rateLimit',
     'allowMultiAliasPersonal',
     'allowUnthrottledPersonal',
-  ],
-  'mandate:renew': [
-    'previousMandateId',
+    'accountId',
+    'actions',
     'tokenIds',
     'aliasIds',
-    'actions',
-    'budgetTotal',
+  ],
+  'mandate:renew': [
     'approvalMode',
+    'budgetTotal',
     'expiresAt',
-    'rateLimit',
     'clearRateLimit',
+    'rateLimit',
     'revokePrevious',
     'allowMultiAliasPersonal',
     'allowUnthrottledPersonal',
+    'previousMandateId',
+    'actions',
+    'tokenIds',
+    'aliasIds',
   ],
   'token:issue': [
-    'name',
-    'accountIds',
-    'scopes',
     'permissionTier',
     'revealTokens',
+    'expiresAt',
+    'name',
+    'replacesTokenId',
+    'accountIds',
+    'scopes',
     'readAliasIds',
     'identityAliasIds',
-    'replacesTokenId',
-    'expiresAt',
   ],
-  'token:update_tier': ['tokenId', 'permissionTier'],
+  'token:update_tier': ['permissionTier', 'tokenId'],
   'stepup:enroll': [
-    'factorType',
-    'label',
     'deactivateExisting',
-    'rpId',
-    'credentialId',
+    'factorType',
     'publicKeySpkiSha256',
-    'allowedOrigins',
-    'transports',
+    'passphraseSha256',
+    'secretBase32Sha256',
+    'label',
+    'rpId',
+    'coseAlgorithm',
+    'credentialId',
     'issuer',
     'accountName',
-    'secretBase32Sha256',
+    'allowedOrigins',
+    'transports',
   ],
   'stepup:revoke': ['factorId'],
   'account:update': [
-    'accountId',
     'role',
     'readMode',
-    'allowUnresolvedLidAutoAlias',
     'purgeAutoAliases',
+    'allowUnresolvedLidAutoAlias',
+    'accountId',
     'displayName',
   ],
-  'account:identity': ['accountId', 'pnJid', 'lidJid', 'status'],
-  'account:link': ['accountId', 'mode', 'phoneNumberE164'],
+  'account:identity': ['status', 'accountId', 'pnJid', 'lidJid'],
+  'account:link': ['mode', 'accountId', 'phoneNumberE164'],
   'account:unlink': ['accountId'],
-  'policy:set': ['accountId', 'aliasId', 'profiles', 'approvalDefault', 'quotas'],
-  'alias:add': ['accountId', 'alias', 'jid', 'altJids', 'type', 'allowlisted'],
-  'alias:update': ['aliasId', 'alias', 'jid', 'altJids', 'type', 'allowlisted'],
+  'policy:set': ['profiles', 'approvalDefault', 'quotas', 'accountId', 'aliasId'],
+  'alias:add': ['allowlisted', 'type', 'accountId', 'alias', 'jid', 'altJids', 'displayName'],
+  'alias:update': ['allowlisted', 'type', 'aliasId', 'alias', 'jid', 'altJids', 'displayName'],
   'alias:remove': ['aliasId'],
-  'group:create': ['accountId', 'subject', 'alias', 'participants', 'allowlisted'],
-  'outbox:approve': ['outboxId', 'aliasId', 'action', 'payloadSha256'],
-  'outbox:resolve': ['outboxId', 'status'],
-  'blacklist:add': ['accountId', 'tokenId', 'aliasId', 'jids', 'scope', 'purge'],
-  'blacklist:purge': ['accountId', 'tokenId', 'aliasId', 'jids', 'scope', 'purge'],
-  'blacklist:remove': ['blacklistId', 'accountId', 'aliasId', 'jids', 'scope', 'purge'],
-  'media:stage': ['accountId', 'tokenId', 'mimeType', 'fileName', 'sha256', 'sizeBytes'],
+  'group:create': ['allowlisted', 'accountId', 'subject', 'alias', 'participants'],
+  'outbox:approve': ['payloadSha256', 'action', 'outboxId', 'aliasId'],
+  'outbox:resolve': ['status', 'outboxId'],
+  'blacklist:add': ['purge', 'scope', 'accountId', 'tokenId', 'aliasId', 'jids', 'reason'],
+  'blacklist:purge': ['purge', 'scope', 'accountId', 'tokenId', 'aliasId', 'jids', 'reason'],
+  'blacklist:remove': ['purge', 'scope', 'blacklistId', 'accountId', 'aliasId', 'jids'],
+  'media:stage': ['sizeBytes', 'mimeType', 'sha256', 'accountId', 'tokenId', 'fileName'],
   'backup:create': ['filename'],
 };
 
@@ -406,15 +415,18 @@ export function buildChallengeSummary(operation: StepUpGatedOp, params: unknown)
   const rec = params as Record<string, unknown>;
   if (operation === 'stepup:batch') {
     const parts: string[] = ['stepup:batch'];
-    if (typeof rec.batchId === 'string' && rec.batchId.length > 0) {
-      parts.push(`batchId=${rec.batchId}`);
-    }
     if (typeof rec.revealTokens === 'boolean') {
       parts.push(`revealTokens=${String(rec.revealTokens)}`);
     }
+    if (typeof rec.batchId === 'string' && rec.batchId.length > 0) {
+      parts.push(`batchId=${formatSummaryStringValue('batchId', rec.batchId)}`);
+    }
+    let anyTruncated = false;
     if (Array.isArray(rec.operations)) {
-      parts.push(`ops=${rec.operations.length}`);
-      for (let i = 0; i < rec.operations.length; i += 1) {
+      const opsCount = rec.operations.length;
+      parts.push(`ops=${opsCount}`);
+      const perOpBudget = Math.max(120, Math.floor(MAX_BATCH_SUMMARY_LENGTH / Math.max(1, opsCount)));
+      for (let i = 0; i < opsCount; i += 1) {
         const entry = rec.operations[i] as Record<string, unknown> | null | undefined;
         if (entry && typeof entry.op === 'string') {
           const opRec =
@@ -423,12 +435,18 @@ export function buildChallengeSummary(operation: StepUpGatedOp, params: unknown)
             !Array.isArray(entry.params)
               ? (entry.params as Record<string, unknown>)
               : {};
-          const opParts = renderOpFields(entry.op, opRec);
-          parts.push(`[${i}:${opParts.join(' ')}]`);
+          const rawOpText = renderOpFields(stripUnsafeSummaryChars(entry.op), opRec).join(' ');
+          let opText = rawOpText;
+          if (rawOpText.length > perOpBudget) {
+            opText = `${rawOpText.slice(0, Math.max(1, perOpBudget - 3)).trimEnd()}...`;
+            anyTruncated = true;
+          }
+          parts.push(`[${i}:${opText}]`);
         }
       }
     }
-    return sanitizeSummaryText(parts.join(' '), MAX_BATCH_SUMMARY_LENGTH);
+    const assembled = parts.join(' ');
+    return anyTruncated ? `${assembled}${SUMMARY_TRUNCATED_MARKER}` : assembled;
   }
 
   return sanitizeSummaryText(renderOpFields(operation, rec).join(' '), MAX_SUMMARY_LENGTH);
@@ -650,12 +668,15 @@ export class BrokerStepUpService {
   private readonly bootstrapSecretFilePath: string;
   private readonly maxAttempts: number;
   private readonly challengeTtlMs: number;
+  private readonly factorChallengeRateLimitMax: number;
+  private readonly factorChallengeRateLimitWindowMs: number;
   public readonly allowAcrFallback: boolean;
   public readonly requireDeviceBoundPasskey: boolean;
   public readonly passkeyAllowedOrigins: readonly string[];
   public readonly passkeyAllowedRpIds: readonly string[];
   private readonly totpLastAcceptedStep = new Map<string, number>();
   private readonly oobChallengeTimestamps: number[] = [];
+  private readonly factorChallengeTimestamps = new Map<string, number[]>();
   private startupFallbackAudited = false;
   private startupFallbackSelfChatNotified = false;
 
@@ -666,6 +687,10 @@ export class BrokerStepUpService {
     this.bootstrapSecretFilePath = path.resolve(options.bootstrapSecretFilePath);
     this.maxAttempts = options.maxAttempts ?? STEP_UP_MAX_ATTEMPTS;
     this.challengeTtlMs = options.challengeTtlMs ?? STEP_UP_CHALLENGE_TTL_MS;
+    this.factorChallengeRateLimitMax =
+      options.factorChallengeRateLimitMax ?? DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_MAX;
+    this.factorChallengeRateLimitWindowMs =
+      options.factorChallengeRateLimitWindowMs ?? DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_WINDOW_MS;
     this.allowAcrFallback = options.allowAcrFallback ?? false;
     this.requireDeviceBoundPasskey = options.requireDeviceBoundPasskey ?? false;
     // #13: Require explicit passkeyAllowedOrigins configuration — never trust implicit localhost defaults.
@@ -992,6 +1017,9 @@ export class BrokerStepUpService {
     const summary = buildChallengeSummary(input.operation, resolvedParams);
     const nowDate = input.now ?? new Date();
 
+    // R2-1: Refuse challenge creation while the factor is durably locked out.
+    this.assertFactorNotLocked(factor, nowDate.getTime());
+
     if (mode === 'oob_self_chat') {
       this.consumeOobChallengeRateLimit(nowDate.getTime());
 
@@ -1074,6 +1102,9 @@ export class BrokerStepUpService {
         verifiedAcr: challenge.verifiedAcr,
       };
     }
+
+    // R2-1: Rate-limit factor-mode challenge creation per factor to block cross-challenge brute force.
+    this.consumeFactorChallengeRateLimit(factor.id, nowDate.getTime());
 
     const challenge = this.store.stepUp.createChallenge({
       factorId: factor.id,
@@ -1241,6 +1272,7 @@ export class BrokerStepUpService {
         'Step-up challenge is not bound to an active passkey factor',
       );
     }
+    this.assertFactorNotLocked(factor, nowDate.getTime());
     if (challenge.challengeNonce === null || challenge.challengeNonce.length === 0) {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge is missing challengeNonce');
     }
@@ -1273,6 +1305,7 @@ export class BrokerStepUpService {
         requireDeviceBound: this.requireDeviceBoundPasskey,
       });
     } catch (err) {
+      let rateLimitErr: GatewayError | null = null;
       try {
         this.store.stepUp.markChallengeVerified({
           challengeId: challenge.id,
@@ -1281,10 +1314,22 @@ export class BrokerStepUpService {
           acr: 'mfa',
           now: nowDate,
         });
-      } catch {
-        // markChallengeVerified throws ERR_STEP_UP_INVALID after committing attempts++;
+      } catch (markErr) {
+        if (isGatewayError(markErr) && markErr.code === 'ERR_RATE_LIMITED') {
+          rateLimitErr = markErr;
+        }
+        // markChallengeVerified throws ERR_STEP_UP_INVALID after committing attempts++ and factor failure++;
         // rethrow original error to preserve ERR_STEP_UP_ASSURANCE_TOO_LOW when applicable.
       }
+      if (rateLimitErr !== null) {
+        throw rateLimitErr;
+      }
+      this.auditVerificationFailure({
+        challengeId: challenge.id,
+        factor,
+        operation: challenge.operation,
+        expectedOpHash: challenge.opHash,
+      });
       throw err;
     }
 
@@ -1378,6 +1423,7 @@ export class BrokerStepUpService {
     if (!factor?.active || factor.revokedAt !== null) {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor is no longer active');
     }
+    this.assertFactorNotLocked(factor, nowDate.getTime());
 
     const hasActivePasskey = this.store.stepUp.hasActivePasskeyFactor();
 
@@ -1403,11 +1449,24 @@ export class BrokerStepUpService {
         allowAcrFallback: this.allowAcrFallback,
       });
 
-      const consumed = this.store.stepUp.consumeVerifiedChallenge({
-        challengeId: challenge.id,
-        expectedOpHash,
-        now: nowDate,
-      });
+      let consumed: StepUpChallengeRecord;
+      try {
+        consumed = this.store.stepUp.consumeVerifiedChallenge({
+          challengeId: challenge.id,
+          expectedOpHash,
+          now: nowDate,
+        });
+      } catch (err) {
+        if (isGatewayError(err) && err.code === 'ERR_STEP_UP_INVALID') {
+          this.auditVerificationFailure({
+            challengeId: challenge.id,
+            factor,
+            operation: input.operation,
+            expectedOpHash,
+          });
+        }
+        throw err;
+      }
 
       const method: StepUpVerificationMethod =
         challenge.codeHash !== null
@@ -1468,16 +1527,20 @@ export class BrokerStepUpService {
     } else if (factor.factorType === 'passkey') {
       // Check opHash match before cryptographic verify so cross-op replay never advances signCount.
       if (challenge.opHash.toLowerCase() !== expectedOpHash.toLowerCase()) {
-        this.store.stepUp.recordChallengeAttempt({
+        this.recordChallengeAttemptWithAudit({
           challengeId: challenge.id,
+          factor,
+          operation: input.operation,
           expectedOpHash,
           verified: false,
           now: nowDate,
         });
       }
       if (input.stepUp.webAuthnAssertion === undefined) {
-        this.store.stepUp.recordChallengeAttempt({
+        this.recordChallengeAttemptWithAudit({
           challengeId: challenge.id,
+          factor,
+          operation: input.operation,
           expectedOpHash,
           verified: false,
           now: nowDate,
@@ -1521,16 +1584,25 @@ export class BrokerStepUpService {
           backupState: res.backupState,
         };
       } catch (err) {
+        let rateLimitErr: GatewayError | null = null;
         try {
-          this.store.stepUp.recordChallengeAttempt({
+          this.recordChallengeAttemptWithAudit({
             challengeId: challenge.id,
+            factor,
+            operation: input.operation,
             expectedOpHash,
             verified: false,
             now: nowDate,
           });
-        } catch {
+        } catch (recErr) {
+          if (isGatewayError(recErr) && recErr.code === 'ERR_RATE_LIMITED') {
+            rateLimitErr = recErr;
+          }
           // recordChallengeAttempt commits attempts++ and throws ERR_STEP_UP_INVALID;
           // rethrow original error to preserve ERR_STEP_UP_ASSURANCE_TOO_LOW when applicable.
+        }
+        if (rateLimitErr !== null) {
+          throw rateLimitErr;
         }
         throw err;
       }
@@ -1559,10 +1631,13 @@ export class BrokerStepUpService {
 
     // #1 CRITICAL: Call `recordChallengeAttempt` strictly at top level (NEVER inside an outer
     // transaction!) so failed attempts (`verified === false` or opHash mismatch) commit
-    // `attempts++` / `invalidated_at` cleanly BEFORE throwing `ERR_STEP_UP_INVALID`, while
-    // `onVerified` atomically persists passkey signCount / TOTP lastAcceptedStep on success.
-    const updated = this.store.stepUp.recordChallengeAttempt({
+    // `attempts++` / `invalidated_at` / durable factor lockout cleanly BEFORE throwing
+    // `ERR_STEP_UP_INVALID`, while `onVerified` atomically persists passkey signCount /
+    // TOTP lastAcceptedStep on success.
+    const updated = this.recordChallengeAttemptWithAudit({
       challengeId: challenge.id,
+      factor,
+      operation: input.operation,
       expectedOpHash,
       verified,
       now: nowDate,
@@ -1682,9 +1757,10 @@ export class BrokerStepUpService {
       };
     } else {
       canonicalParams = {
-        factorType: input.factor.factorType,
+        factorType: 'passphrase',
         label: trimmedLabel,
         deactivateExisting: input.deactivateExisting,
+        passphraseSha256: hashEnrollPassphraseCommitment(input.factor.passphrase),
       };
     }
 
@@ -1966,6 +2042,45 @@ export class BrokerStepUpService {
           .digest('hex');
         delete next.secretBase32;
       }
+      // R2-3: Require and bind passphraseSha256 commitment; never persist plaintext passphrase.
+      if (next.factorType === 'passphrase') {
+        if (typeof next.passphrase === 'string') {
+          if (next.passphrase.length === 0) {
+            throw new GatewayError('ERR_VALIDATION', 'passphrase must not be empty', {
+              field: 'passphrase',
+            });
+          }
+          const computed = hashEnrollPassphraseCommitment(next.passphrase);
+          if (
+            typeof next.passphraseSha256 === 'string' &&
+            next.passphraseSha256.trim().toLowerCase() !== computed
+          ) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'passphraseSha256 does not match passphrase commitment',
+              { fields: ['passphrase', 'passphraseSha256'] },
+            );
+          }
+          next.passphraseSha256 = computed;
+          delete next.passphrase;
+        } else if (typeof next.passphraseSha256 === 'string') {
+          const normalized = next.passphraseSha256.trim().toLowerCase();
+          if (!SHA256_HEX_REGEX.test(normalized)) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              'passphraseSha256 must be a 64-character SHA-256 hex digest',
+              { field: 'passphraseSha256' },
+            );
+          }
+          next.passphraseSha256 = normalized;
+        } else {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Passphrase stepup:enroll challenge requires passphraseSha256 commitment',
+            { field: 'passphraseSha256' },
+          );
+        }
+      }
       if (next.factorType === 'passkey' && Array.isArray(next.allowedOrigins)) {
         const stringOrigins = next.allowedOrigins.filter(
           (v): v is string => typeof v === 'string',
@@ -1976,6 +2091,104 @@ export class BrokerStepUpService {
     }
 
     return params;
+  }
+
+  private assertFactorNotLocked(factor: StepUpFactorRecord, nowMs: number): void {
+    if (factor.lockedUntil !== null) {
+      const lockedUntilMs = Date.parse(factor.lockedUntil);
+      if (Number.isFinite(lockedUntilMs) && lockedUntilMs > nowMs) {
+        throw new GatewayError(
+          'ERR_RATE_LIMITED',
+          'Step-up factor is temporarily locked due to repeated failed attempts',
+          { factorId: factor.id, lockedUntil: factor.lockedUntil },
+        );
+      }
+    }
+  }
+
+  private consumeFactorChallengeRateLimit(factorId: string, nowMs: number): void {
+    const cutoff = nowMs - this.factorChallengeRateLimitWindowMs;
+    let timestamps = this.factorChallengeTimestamps.get(factorId);
+    if (timestamps === undefined) {
+      timestamps = [];
+      this.factorChallengeTimestamps.set(factorId, timestamps);
+    }
+    while (timestamps.length > 0 && (timestamps[0] ?? 0) <= cutoff) {
+      timestamps.shift();
+    }
+    if (timestamps.length >= this.factorChallengeRateLimitMax) {
+      throw new GatewayError(
+        'ERR_RATE_LIMITED',
+        `Factor step-up challenge rate limit exceeded (max ${this.factorChallengeRateLimitMax} per ${Math.round(this.factorChallengeRateLimitWindowMs / 60_000)} minutes)`,
+        { factorId },
+      );
+    }
+    timestamps.push(nowMs);
+  }
+
+  private recordChallengeAttemptWithAudit(input: {
+    readonly challengeId: string;
+    readonly factor: StepUpFactorRecord;
+    readonly operation: string;
+    readonly expectedOpHash: string;
+    readonly verified: boolean;
+    readonly now?: Date;
+    readonly onVerified?: () => void;
+  }): StepUpChallengeRecord {
+    try {
+      return this.store.stepUp.recordChallengeAttempt({
+        challengeId: input.challengeId,
+        expectedOpHash: input.expectedOpHash,
+        verified: input.verified,
+        ...(input.now !== undefined ? { now: input.now } : {}),
+        ...(input.onVerified !== undefined ? { onVerified: input.onVerified } : {}),
+      });
+    } catch (err) {
+      if (isGatewayError(err) && err.code === 'ERR_STEP_UP_INVALID') {
+        this.auditVerificationFailure({
+          challengeId: input.challengeId,
+          factor: input.factor,
+          operation: input.operation,
+          expectedOpHash: input.expectedOpHash,
+        });
+      }
+      throw err;
+    }
+  }
+
+  private auditVerificationFailure(input: {
+    readonly challengeId: string;
+    readonly factor: StepUpFactorRecord;
+    readonly operation: string;
+    readonly expectedOpHash: string;
+  }): void {
+    const lockState = this.store.stepUp.getFactorLockState(input.factor.id);
+    const failedAttempts = lockState?.failedAttempts ?? input.factor.failedAttempts;
+    const lockedUntil = lockState?.lockedUntil ?? input.factor.lockedUntil;
+    const isLockoutThreshold = failedAttempts >= STEPUP_FACTOR_LOCKOUT_THRESHOLD;
+
+    this.store.audit.append({
+      severity: isLockoutThreshold ? 'high' : 'warn',
+      eventType: 'stepup_verification_failed',
+      actorType: 'owner',
+      actorId: 'owner',
+      payloadHash: input.expectedOpHash,
+      metadata: {
+        challengeId: input.challengeId,
+        factorId: input.factor.id,
+        factorType: input.factor.factorType,
+        operation: input.operation,
+        failedAttempts,
+        lockedUntil,
+      },
+    });
+
+    if (isLockoutThreshold) {
+      const lockSuffix = lockedUntil !== null ? ` lockedUntil=${lockedUntil}` : '';
+      void this.sendBestEffortSelfChatNotice(
+        `[wa-mcp-gateway security] Repeated step-up verification failures (${failedAttempts}) on factor type=${input.factor.factorType} id=${input.factor.id} operation=${input.operation}.${lockSuffix}`,
+      );
+    }
   }
 
   private consumeOobChallengeRateLimit(nowMs: number): void {

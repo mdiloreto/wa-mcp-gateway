@@ -274,15 +274,16 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
         expect(isGatewayError(err) && err.code === 'ERR_STEP_UP_INVALID').toBe(true);
       }
       expect(store.stepUp.getChallengeById(c1.id)?.invalidatedAt).not.toBeNull();
+      expect(store.stepUp.getFactorLockState(factor.id)?.failedAttempts).toBe(1);
 
-      // 5 failed attempts lock out and invalidate the challenge.
+      // 4 more failed attempts on c2 bring the cumulative factor failures to 5, triggering durable lockout!
       const c2 = store.stepUp.createChallenge({
         factorId: factor.id,
         operation: 'token.issue',
         opHash: opHashA,
         maxAttempts: 5,
       });
-      for (let i = 0; i < 5; i += 1) {
+      for (let i = 0; i < 4; i += 1) {
         expect(() =>
           store.stepUp.recordChallengeAttempt({
             challengeId: c2.id,
@@ -291,7 +292,44 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
           }),
         ).toThrow();
       }
-      const locked = store.stepUp.getChallengeById(c2.id);
+      const lockState = store.stepUp.getFactorLockState(factor.id);
+      expect(lockState?.failedAttempts).toBe(5);
+      expect(lockState?.lockedUntil).not.toBeNull();
+
+      // Next attempt while locked returns ERR_RATE_LIMITED before evaluating!
+      try {
+        store.stepUp.recordChallengeAttempt({
+          challengeId: c2.id,
+          expectedOpHash: opHashA,
+          verified: true,
+        });
+        expect.unreachable('Expected ERR_RATE_LIMITED while factor is locked');
+      } catch (err) {
+        expect(isGatewayError(err) && err.code === 'ERR_RATE_LIMITED').toBe(true);
+      }
+
+      // On a clean factor, 5 failed attempts on a single challenge also invalidate the challenge itself.
+      const factor2 = store.stepUp.enrollFactor({
+        factorType: 'passphrase',
+        label: 'secondary',
+        metadata: { salt: 'xyz' },
+      });
+      const c3 = store.stepUp.createChallenge({
+        factorId: factor2.id,
+        operation: 'token.issue',
+        opHash: opHashA,
+        maxAttempts: 5,
+      });
+      for (let i = 0; i < 5; i += 1) {
+        expect(() =>
+          store.stepUp.recordChallengeAttempt({
+            challengeId: c3.id,
+            expectedOpHash: opHashA,
+            verified: false,
+          }),
+        ).toThrow();
+      }
+      const locked = store.stepUp.getChallengeById(c3.id);
       expect(locked?.attempts).toBe(5);
       expect(locked?.invalidatedAt).not.toBeNull();
     } finally {

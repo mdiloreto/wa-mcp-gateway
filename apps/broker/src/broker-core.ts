@@ -922,9 +922,8 @@ export class BrokerCore {
           getJidKindSafe(event.payload.participantJid) === 'lid' &&
           getJidKindSafe(event.payload.participantAltJid) !== 'pn'
         ) {
-          const hasActiveAccountReadBlacklist = this.store.blacklists
-            .list({ accountId: account.id, tokenId: null, includeRevoked: false })
-            .some((entry) => entry.scope === 'read' || entry.scope === 'both');
+          const hasActiveAccountReadBlacklist =
+            this.store.blacklists.hasAnyActiveAccountReadBlacklist(account.id);
           if (hasActiveAccountReadBlacklist) {
             const relatedParticipantJids = this.store.jidPairs.resolveRelatedJids(account.id, [
               event.payload.participantJid,
@@ -3844,6 +3843,42 @@ export class BrokerCore {
       canonicalParams.allowUnthrottledPersonal = input.allowUnthrottledPersonal;
     }
 
+    if (input.stepUp === undefined || input.stepUp.challengeId.trim().length === 0) {
+      throw new GatewayError(
+        'ERR_STEP_UP_REQUIRED',
+        `Operation 'elevation:grant' requires operation-bound step-up confirmation`,
+      );
+    }
+
+    // R2-4: Resolve ttlReferenceNow from the bound challenge (read-only) and validate ALL
+    // non-step-up preconditions BEFORE consuming the step-up challenge so invalid inputs
+    // never burn an approval and `--ttl 5m` succeeds reliably across approval latency.
+    const pendingChallenge = this.store.stepUp.getChallengeById(input.stepUp.challengeId);
+    const ttlReferenceNow =
+      pendingChallenge !== null && pendingChallenge.operation === 'elevation:grant'
+        ? pendingChallenge.createdAt
+        : undefined;
+
+    this.validateElevationGrantPreconditions({
+      accountId: input.accountId,
+      tokenId: input.tokenId,
+      actions: input.actions,
+      ...(input.targetMode !== undefined ? { targetMode: input.targetMode } : {}),
+      ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
+      budgetTotal: input.budgetTotal,
+      ...(input.rateLimit !== undefined ? { rateLimit: input.rateLimit } : {}),
+      ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+      reason: input.reason,
+      expiresAt: input.expiresAt,
+      ...(input.allowMultiAliasPersonal !== undefined
+        ? { allowMultiAliasPersonal: input.allowMultiAliasPersonal }
+        : {}),
+      ...(input.allowUnthrottledPersonal !== undefined
+        ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
+        : {}),
+      ...(ttlReferenceNow !== undefined ? { ttlReferenceNow } : {}),
+    });
+
     const verified = this.stepUp.verifyOperationStepUp({
       operation: 'elevation:grant',
       params: canonicalParams,
@@ -3853,11 +3888,11 @@ export class BrokerCore {
     return this.grantElevationNoStepUp({
       ...input,
       approverAcr: verified.achievedAcr,
+      ttlReferenceNow: verified.challenge.createdAt,
     });
   }
 
-  private grantElevationNoStepUp(input: {
-    readonly id?: string;
+  private validateElevationGrantPreconditions(input: {
     readonly accountId: string;
     readonly tokenId: string;
     readonly actions: readonly ElevationAction[];
@@ -3870,8 +3905,8 @@ export class BrokerCore {
     readonly expiresAt: string;
     readonly allowMultiAliasPersonal?: boolean;
     readonly allowUnthrottledPersonal?: boolean;
-    readonly approverAcr: StepUpAcr;
-  }): { readonly elevation: ElevationGrantRecord; readonly warnings?: readonly PersonalAccountWarningCode[] } {
+    readonly ttlReferenceNow?: string;
+  }) {
     const account = this.store.accounts.getById(input.accountId);
     if (account === null) {
       throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
@@ -3900,6 +3935,7 @@ export class BrokerCore {
       ...(input.allowUnthrottledPersonal !== undefined
         ? { allowUnthrottledPersonal: input.allowUnthrottledPersonal }
         : {}),
+      ...(input.ttlReferenceNow !== undefined ? { ttlReferenceNow: input.ttlReferenceNow } : {}),
     });
 
     if (validated.targetMode === 'whitelist') {
@@ -3925,6 +3961,28 @@ export class BrokerCore {
       }
     }
 
+    return validated;
+  }
+
+  private grantElevationNoStepUp(input: {
+    readonly id?: string;
+    readonly accountId: string;
+    readonly tokenId: string;
+    readonly actions: readonly ElevationAction[];
+    readonly targetMode?: ElevationTargetMode;
+    readonly aliasIds?: readonly string[];
+    readonly budgetTotal: number;
+    readonly rateLimit?: ElevationRateLimit | null;
+    readonly approvalMode?: MandateApprovalMode;
+    readonly reason: string;
+    readonly expiresAt: string;
+    readonly allowMultiAliasPersonal?: boolean;
+    readonly allowUnthrottledPersonal?: boolean;
+    readonly approverAcr: StepUpAcr;
+    readonly ttlReferenceNow?: string;
+  }): { readonly elevation: ElevationGrantRecord; readonly warnings?: readonly PersonalAccountWarningCode[] } {
+    const validated = this.validateElevationGrantPreconditions(input);
+
     const elevation = this.store.elevations.create({
       ...(input.id !== undefined ? { id: input.id } : {}),
       accountId: input.accountId,
@@ -3938,6 +3996,7 @@ export class BrokerCore {
       approverAcr: input.approverAcr,
       reason: validated.reason,
       expiresAt: validated.expiresAt,
+      ...(input.ttlReferenceNow !== undefined ? { ttlReferenceNow: input.ttlReferenceNow } : {}),
     });
 
     this.store.audit.append({
@@ -4287,6 +4346,7 @@ export class BrokerCore {
             previousActions: prev.actions,
             previousBudgetTotal: prev.budgetTotal,
             previousHadRateLimit: prev.rateLimit !== null,
+            previousRateLimit: prev.rateLimit,
           };
           resolvedMandateRenewals[String(i)] = ctx;
           resolvedMandateRenewals[prev.id] = ctx;
@@ -4514,6 +4574,7 @@ export class BrokerCore {
                 ? { allowUnthrottledPersonal: p.allowUnthrottledPersonal }
                 : {}),
               approverAcr: verified.achievedAcr,
+              ttlReferenceNow: verified.challenge.createdAt,
             });
             opResults.push({
               index: i,
@@ -4619,13 +4680,17 @@ export class BrokerCore {
       actor: 'owner',
     });
 
+    const effectiveTokenId = input.tokenId ?? 'owner';
+
     this.stepUp.verifyOperationStepUp({
       operation: 'media:stage',
       params: {
         accountId: input.accountId,
+        tokenId: effectiveTokenId,
         mimeType: validated.mimeType,
         fileName: input.fileName,
         sha256: validated.sha256,
+        sizeBytes: validated.sizeBytes,
       },
       stepUp: input.stepUp,
     });
@@ -4633,7 +4698,7 @@ export class BrokerCore {
     assertNoOutboundSecrets({ fileName: input.fileName });
 
     const staged = this.store.mediaBlobs.stage({
-      tokenId: input.tokenId ?? 'owner',
+      tokenId: effectiveTokenId,
       accountId: input.accountId,
       mimeType: validated.mimeType,
       fileName: input.fileName,

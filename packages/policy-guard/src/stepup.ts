@@ -102,6 +102,15 @@ export function computeStepUpOpHash(op: string, params: unknown): string {
   return createHash('sha256').update(`${op}\n${canonicalParams}`, 'utf8').digest('hex');
 }
 
+/**
+ * Computes a domain-separated SHA-256 commitment for a passphrase being enrolled via
+ * `stepup:enroll` so the challenge's `opHash` cryptographically binds the target passphrase
+ * without storing plaintext passphrase material in challenge records (R2-3).
+ */
+export function hashEnrollPassphraseCommitment(passphrase: string): string {
+  return createHash('sha256').update(`wa-passphrase-enroll:${passphrase}`, 'utf8').digest('hex');
+}
+
 export interface PasskeyEnrollCanonicalParamsInput {
   readonly label: string;
   readonly deactivateExisting: boolean;
@@ -208,6 +217,7 @@ export interface ResolvedMandateRenewalContext {
   readonly previousActions?: readonly string[];
   readonly previousBudgetTotal?: number;
   readonly previousHadRateLimit?: boolean;
+  readonly previousRateLimit?: { readonly count: number; readonly periodSeconds: number } | null;
 }
 
 export interface AssertBatchAllowedForAcrOptions {
@@ -398,12 +408,40 @@ export function assertBatchAllowedForAcr(
               { index: i, op: entry.op },
             );
           }
-          if (prevCtx.previousHadRateLimit === true && params.rateLimit === null) {
+          const prevRateLimit = prevCtx.previousRateLimit ?? null;
+          const hadPrevRateLimit = prevCtx.previousHadRateLimit === true || prevRateLimit !== null;
+          if (hadPrevRateLimit && params.rateLimit === null) {
             throw new GatewayError(
               'ERR_STEP_UP_ASSURANCE_TOO_LOW',
               'mandate:renew clearing rateLimit inside stepup:batch requires phishing-resistant (ACR-3) step-up',
               { index: i, op: entry.op },
             );
+          }
+          if (
+            prevRateLimit !== null &&
+            typeof params.rateLimit === 'object' &&
+            params.rateLimit !== null
+          ) {
+            const nextRate = params.rateLimit as { count?: unknown; periodSeconds?: unknown };
+            if (
+              typeof nextRate.count === 'number' &&
+              typeof nextRate.periodSeconds === 'number' &&
+              nextRate.periodSeconds > 0 &&
+              prevRateLimit.periodSeconds > 0
+            ) {
+              const loosened =
+                nextRate.count * prevRateLimit.periodSeconds >
+                  prevRateLimit.count * nextRate.periodSeconds ||
+                (nextRate.count > prevRateLimit.count &&
+                  nextRate.periodSeconds <= prevRateLimit.periodSeconds);
+              if (loosened) {
+                throw new GatewayError(
+                  'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+                  'mandate:renew loosening rateLimit inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+                  { index: i, op: entry.op },
+                );
+              }
+            }
           }
         }
         break;

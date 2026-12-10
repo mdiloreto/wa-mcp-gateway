@@ -2036,13 +2036,24 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
       }
     }
 
-    // 6th attempt with the REAL passphrase MUST be rejected!
+    // 6th attempt with the REAL passphrase MUST be rejected by durable factor lockout (429 ERR_RATE_LIMITED),
+    // AND even after clearing the factor lock, the exhausted challenge remains invalidated (403 ERR_STEP_UP_INVALID)!
     const validAfterPwLockout = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
       filename: 'pw-lockout.db',
       stepUp: { challengeId: pwChallengeId, passphrase: TEST_PASSPHRASE },
     });
-    expect(validAfterPwLockout.status).toBe(403);
-    expect((validAfterPwLockout.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    expect(validAfterPwLockout.status).toBe(429);
+    expect((validAfterPwLockout.body as { code: string }).code).toBe('ERR_RATE_LIMITED');
+
+    h.broker.store.database.db
+      .prepare('UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL')
+      .run();
+    const validAfterLockClear = await ownerUnixRequest(h.socketPath, 'POST', '/owner/backup', {
+      filename: 'pw-lockout.db',
+      stepUp: { challengeId: pwChallengeId, passphrase: TEST_PASSPHRASE },
+    });
+    expect(validAfterLockClear.status).toBe(403);
+    expect((validAfterLockClear.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
 
     // 2. Enroll TOTP factor and verify 5 wrong TOTP codes lock out even before a valid 6th code
     const totpEnrollParams = {
@@ -2086,8 +2097,13 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
       filename: 'totp-lockout.db',
       stepUp: { challengeId: totpChallengeId, code: realTotpCode },
     });
-    expect(validAfterTotpLockout.status).toBe(403);
-    expect((validAfterTotpLockout.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    expect(validAfterTotpLockout.status).toBe(429);
+    expect((validAfterTotpLockout.body as { code: string }).code).toBe('ERR_RATE_LIMITED');
+
+    // Clear factor lock before testing OOB challenge opHash-mismatch invalidation.
+    h.broker.store.database.db
+      .prepare('UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL')
+      .run();
 
     // 3. OOB self-chat challenge with mismatched opHash is immediately invalidated and cannot be reused with valid params
     const oobChRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/stepup/challenges', {
@@ -2126,6 +2142,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     const h = await setup({
       allowAcrFallback: true,
       passkeyAllowedOrigins: ['http://localhost:8790', 'http://localhost:8795'],
+      factorChallengeRateLimitMax: 100,
     });
     await h.initPassphrase();
 
@@ -2886,10 +2903,10 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
       expiresAt: '2026-12-10T12:00:00.000Z',
       reason: 'urgent',
     });
-    expect(elevSummary).toContain('targetMode=all_except_blacklist');
+    expect(elevSummary).toContain('targetMode="all_except_blacklist"');
     expect(elevSummary).toContain('budgetTotal=100');
-    expect(elevSummary).toContain('approvalMode=required');
-    expect(elevSummary).toContain('reason=urgent');
+    expect(elevSummary).toContain('approvalMode="required"');
+    expect(elevSummary).toContain('reason="urgent"');
 
     const enrollSummary = buildChallengeSummary('stepup:enroll', {
       factorType: 'totp',
@@ -2997,7 +3014,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
   });
 
   it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 23 STEP_UP_GATED_OPS (#17)', async () => {
-    const h = await setup();
+    const h = await setup({ factorChallengeRateLimitMax: 500 });
     await h.initPassphrase();
 
     interface OpTamperCase {
@@ -3390,6 +3407,9 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     for (const tc of cases) {
       const baseHash = computeStepUpOpHash(tc.op, tc.baseParams);
       for (const mut of tc.mutations) {
+        h.broker.store.database.db
+          .prepare('UPDATE stepup_factors SET failed_attempts = 0, locked_until = NULL')
+          .run();
         const tamperedParams = { ...tc.baseParams, [mut.field]: mut.value };
         const tamperedHash = computeStepUpOpHash(tc.op, tamperedParams);
         expect(tamperedHash).not.toBe(baseHash);

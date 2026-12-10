@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { generateTotpCode } from '@wa-mcp-gateway/policy-guard';
+import { generateTotpCode, hashEnrollPassphraseCommitment } from '@wa-mcp-gateway/policy-guard';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   TEST_PASSPHRASE,
@@ -17,8 +17,10 @@ import {
 describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   const harnesses: TestBrokerHarness[] = [];
 
-  async function setup(): Promise<TestBrokerHarness> {
-    const h = await createTestBroker();
+  async function setup(
+    overrides?: Parameters<typeof createTestBroker>[0],
+  ): Promise<TestBrokerHarness> {
+    const h = await createTestBroker(overrides);
     harnesses.push(h);
     return h;
   }
@@ -148,6 +150,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       factorType: 'passphrase',
       label: 'rotated-passphrase',
       deactivateExisting: true,
+      passphraseSha256: hashEnrollPassphraseCommitment('new-rotated-passphrase-99'),
     };
     const totpCred = await createStepUpCred(h.socketPath, 'stepup:enroll', rotateParams, {
       code: validTotpCode,
@@ -278,7 +281,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   });
 
   it('covers alias, policy, mandate, token, outbox, media stage, audit, and filename-only backup', async () => {
-    const h = await setup();
+    const h = await setup({ factorChallengeRateLimitMax: 100 });
     await h.initPassphrase();
     await h.connectSlot('slot-1');
 
@@ -490,9 +493,11 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       contentBase64: png.toString('base64'),
       stepUp: await createStepUpCred(h.socketPath, 'media:stage', {
         accountId: 'acct-1',
+        tokenId: 'owner',
         mimeType: 'image/png',
         fileName: 'logo.png',
         sha256: pngSha,
+        sizeBytes: png.byteLength,
       }),
     });
     expect(stageRes.status).toBe(201);
@@ -545,7 +550,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
   });
 
   it('supports V1.1 step-up-bound token scoping/rotation, DM-only altJids with self-LID guard, mandate rate limits & 90-day cap, and owner-only expiringWithinDays filter', async () => {
-    const h = await setup();
+    const h = await setup({ factorChallengeRateLimitMax: 100 });
     await h.initPassphrase();
     await h.connectSlot('slot-1');
 

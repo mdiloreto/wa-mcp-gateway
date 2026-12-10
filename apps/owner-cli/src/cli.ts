@@ -903,8 +903,25 @@ function delayMs(ms: number): Promise<void> {
   });
 }
 
-function formatSanitizedServerDisplay(text: string, maxLen = 512): string {
-  return stripAsciiControls(sanitizeUntrustedText(text, maxLen).value).trim();
+const CLI_UNSAFE_DISPLAY_CHARS = /[\p{Cc}\p{Cf}\uFE0E\uFE0F]/gu;
+const CLI_DISPLAY_TRUNCATED_MARKER = ' ... [TRUNCATED]';
+const CLI_MAX_PARAMS_DISPLAY_LENGTH = 4096;
+
+function hashEnrollPassphraseCommitment(passphrase: string): string {
+  return createHash('sha256').update(`wa-passphrase-enroll:${passphrase}`, 'utf8').digest('hex');
+}
+
+function formatSanitizedServerDisplay(text: string, maxLen = CLI_MAX_PARAMS_DISPLAY_LENGTH): string {
+  const cleaned = text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(CLI_UNSAFE_DISPLAY_CHARS, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) {
+    return cleaned;
+  }
+  const cut = Math.max(1, maxLen - CLI_DISPLAY_TRUNCATED_MARKER.length);
+  return `${cleaned.slice(0, cut).trimEnd()}${CLI_DISPLAY_TRUNCATED_MARKER}`;
 }
 
 function formatSanitizedChallengeParams(params: unknown): string | null {
@@ -912,10 +929,55 @@ function formatSanitizedChallengeParams(params: unknown): string | null {
     return null;
   }
   try {
-    return formatSanitizedServerDisplay(JSON.stringify(params), 512);
+    return formatSanitizedServerDisplay(JSON.stringify(params), CLI_MAX_PARAMS_DISPLAY_LENGTH);
   } catch {
     return null;
   }
+}
+
+function shellQuoteArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:@=+-]+$/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+function buildElevationGrantRerunCommand(
+  argv: readonly string[],
+  challengeId: string,
+  expiresAt: string,
+): string {
+  const flagsWithValueToStrip = new Set([
+    '--ttl',
+    '--expires-at',
+    '--expires',
+    '--stepup-challenge-id',
+    '--stepup-challenge',
+  ]);
+  const boolFlagsToStrip = new Set(['--stepup-passkey', '--wait-passkey']);
+  const kept: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i] ?? '';
+    if (boolFlagsToStrip.has(token)) {
+      continue;
+    }
+    if (flagsWithValueToStrip.has(token)) {
+      i += 1;
+      continue;
+    }
+    const eqIndex = token.indexOf('=');
+    if (eqIndex > 0) {
+      const flagName = token.slice(0, eqIndex);
+      if (flagsWithValueToStrip.has(flagName) || boolFlagsToStrip.has(flagName)) {
+        continue;
+      }
+    }
+    kept.push(token);
+  }
+
+  kept.push('--expires-at', expiresAt, '--stepup-challenge-id', challengeId);
+  return `wa-owner ${kept.map(shellQuoteArg).join(' ')}`;
 }
 
 async function waitForPasskeyVerification(
@@ -1061,7 +1123,7 @@ async function resolveStepUpCredential(
       } catch {
         // Fall back to createStepUpChallenge response fields if GET is unavailable.
       }
-      const safeSummary = formatSanitizedServerDisplay(serverSummary, 1024);
+      const safeSummary = formatSanitizedServerDisplay(serverSummary, CLI_MAX_PARAMS_DISPLAY_LENGTH);
       const safeParamsText = formatSanitizedChallengeParams(serverParams);
 
       if (waitPasskey) {
@@ -1154,14 +1216,7 @@ function hasAsciiControlChar(value: string): boolean {
 }
 
 function stripAsciiControls(input: string): string {
-  let out = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      out += input[i] ?? '';
-    }
-  }
-  return out;
+  return input.replace(CLI_UNSAFE_DISPLAY_CHARS, '');
 }
 
 function sanitizeChatDisplayName(displayName: string, fallbackJid: string): string {
@@ -1399,7 +1454,11 @@ export async function runOwnerCli(
 
   const emitStepUpPending = (
     stepUpRes: Extract<StepUpResolution, { readonly kind: 'oob_sent' | 'passkey_pending' }>,
-    extra?: { readonly extraRerunFlags?: readonly string[]; readonly boundExpiresAt?: string },
+    extra?: {
+      readonly extraRerunFlags?: readonly string[];
+      readonly boundExpiresAt?: string;
+      readonly rerunCommand?: string;
+    },
   ): OwnerCliResult => {
     if (stepUpRes.kind === 'passkey_pending') {
       const summary = stepUpRes.serverSummary;
@@ -1408,6 +1467,10 @@ export async function runOwnerCli(
         extra?.extraRerunFlags !== undefined && extra.extraRerunFlags.length > 0
           ? ` ${extra.extraRerunFlags.join(' ')}`
           : '';
+      const rerunHint =
+        extra?.rerunCommand !== undefined
+          ? `Re-run with: ${extra.rerunCommand}`
+          : `Re-run with: --stepup-challenge-id ${stepUpRes.challenge.challengeId}${rerunSuffix}`;
       const payload = {
         status: 'passkey_approval_required',
         challengeId: stepUpRes.challenge.challengeId,
@@ -1416,6 +1479,7 @@ export async function runOwnerCli(
         approvalUrl: stepUpRes.approvalUrl,
         expiresAt: stepUpRes.challenge.expiresAt,
         ...(extra?.boundExpiresAt !== undefined ? { boundExpiresAt: extra.boundExpiresAt } : {}),
+        ...(extra?.rerunCommand !== undefined ? { rerunCommand: extra.rerunCommand } : {}),
         challenge: stepUpRes.challenge,
       };
       const human =
@@ -1426,7 +1490,7 @@ export async function runOwnerCli(
           ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${payload.approvalUrl}`,
           `  Expires: ${payload.expiresAt}`,
-          `Re-run with: --stepup-challenge-id ${payload.challengeId}${rerunSuffix}`,
+          rerunHint,
         ].join('\n') + '\n';
       return emitSuccess(payload, human);
     }
@@ -1749,7 +1813,15 @@ export async function runOwnerCli(
           }
         }
 
-        const canonicalParams = { factorType, label, deactivateExisting };
+        const canonicalParams =
+          factor.factorType === 'passphrase'
+            ? {
+                factorType: factor.factorType,
+                label,
+                deactivateExisting,
+                passphraseSha256: hashEnrollPassphraseCommitment(factor.passphrase),
+              }
+            : { factorType, label, deactivateExisting };
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,
@@ -2751,15 +2823,14 @@ export async function runOwnerCli(
           });
         }
         let expiresAt: string;
-        if (expiresRaw !== undefined) {
-          expiresAt = expiresRaw.trim();
-        } else if (challengeIdFlag !== undefined) {
+        if (challengeIdFlag !== undefined) {
           if (ttlRaw !== undefined) {
             // Still validate --ttl syntax if provided on phase-2 replay.
             parseElevationTtlSeconds(ttlRaw);
           }
-          // #15: In manual phase 2, fetch GET /owner/stepup/challenges/:id and reuse the
-          // challenge's bound params.expiresAt so re-running with --ttl always matches opHash.
+          // #15 / R2-4: In manual phase 2, fetch GET /owner/stepup/challenges/:id so we reuse
+          // the challenge's bound params.expiresAt (noting on stderr when --ttl was passed)
+          // and reject any conflicting explicit --expires-at value.
           let boundExpiresAt: string | undefined;
           try {
             const challengeDetails = await client.getStepUpChallenge(challengeIdFlag);
@@ -2775,9 +2846,24 @@ export async function runOwnerCli(
               }
             }
           } catch {
-            // Fall through to TTL computation or validation error if challenge lookup fails.
+            // Fall through to explicit --expires-at / TTL computation if challenge lookup fails.
           }
-          if (boundExpiresAt !== undefined) {
+          if (expiresRaw !== undefined) {
+            const trimmedExpires = expiresRaw.trim();
+            if (boundExpiresAt !== undefined && trimmedExpires !== boundExpiresAt) {
+              throw new GatewayError(
+                'ERR_VALIDATION',
+                `Explicit --expires-at '${trimmedExpires}' does not match bound challenge expiresAt '${boundExpiresAt}'`,
+                { field: 'expires-at', boundExpiresAt },
+              );
+            }
+            expiresAt = trimmedExpires;
+          } else if (boundExpiresAt !== undefined) {
+            if (ttlRaw !== undefined) {
+              stderr(
+                `Note: Using bound expiresAt '${boundExpiresAt}' from step-up challenge '${challengeIdFlag}' (ignoring --ttl ${ttlRaw}).\n`,
+              );
+            }
             expiresAt = boundExpiresAt;
           } else if (ttlRaw !== undefined) {
             expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
@@ -2788,6 +2874,8 @@ export async function runOwnerCli(
               { field: 'ttl' },
             );
           }
+        } else if (expiresRaw !== undefined) {
+          expiresAt = expiresRaw.trim();
         } else if (ttlRaw !== undefined) {
           expiresAt = new Date(Date.now() + parseElevationTtlSeconds(ttlRaw) * 1000).toISOString();
         } else {
@@ -2877,7 +2965,14 @@ export async function runOwnerCli(
           return emitStepUpPending(
             stepUpRes,
             stepUpRes.kind === 'passkey_pending'
-              ? { extraRerunFlags: ['--expires-at', expiresAt], boundExpiresAt: expiresAt }
+              ? {
+                  boundExpiresAt: expiresAt,
+                  rerunCommand: buildElevationGrantRerunCommand(
+                    argv,
+                    stepUpRes.challenge.challengeId,
+                    expiresAt,
+                  ),
+                }
               : undefined,
           );
         }
@@ -3339,7 +3434,14 @@ export async function runOwnerCli(
         }
 
         const sha256 = createHash('sha256').update(bytes).digest('hex');
-        const canonicalParams = { accountId, mimeType, fileName, sha256 };
+        const canonicalParams = {
+          accountId,
+          tokenId: tokenId ?? 'owner',
+          mimeType,
+          fileName,
+          sha256,
+          sizeBytes: bytes.byteLength,
+        };
         const stepUpRes = await resolveStepUpCredential(
           client,
           parsed,

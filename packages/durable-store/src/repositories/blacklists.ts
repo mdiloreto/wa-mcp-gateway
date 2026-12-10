@@ -645,6 +645,21 @@ export class BlacklistsRepository {
     return excluded;
   }
 
+  public hasAnyActiveAccountReadBlacklist(accountId: string): boolean {
+    const row = this.database.db
+      .prepare(
+        `SELECT 1 AS matched
+         FROM chat_blacklists
+         WHERE account_id = ?
+           AND token_id IS NULL
+           AND revoked_at IS NULL
+           AND scope IN ('read', 'both')
+         LIMIT 1`,
+      )
+      .get(accountId) as { matched: number } | undefined;
+    return row !== undefined;
+  }
+
   public countCreatedSince(accountId: string, sinceIso: string): number {
     const row = this.database.db
       .prepare(

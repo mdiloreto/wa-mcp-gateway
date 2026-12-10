@@ -962,6 +962,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       dispatchPollIntervalMs: 0,
       gcIntervalMs: 0,
       runStartupRecovery: false,
+      factorChallengeRateLimitMax: 100,
       logLevel: 'silent',
     });
     await broker.start();
@@ -3419,6 +3420,9 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(phase1Text).toContain('Summary:');
     expect(phase1Text).toContain('Params:');
     expect(phase1Text).toContain('--expires-at ');
+    // R2-4: Rerun hint prints ready-to-run command with --expires-at and WITHOUT --ttl!
+    expect(phase1Text).toContain('Re-run with: wa-owner ');
+    expect(phase1Text).not.toContain('--ttl');
     const phase1Data = elevPhase1Res.data as {
       challengeId: string;
       boundExpiresAt: string;
@@ -3434,7 +3438,35 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       passkey.signAssertion(phase1Data.challenge.webAuthnChallenge, 2),
     );
 
-    // Phase 2: Re-run with `--ttl 5m --stepup-challenge-id <id>` (CLI fetches bound expiresAt automatically!)
+    // R2-4: Supplying a conflicting explicit --expires-at in phase 2 MUST fail with ERR_VALIDATION!
+    const conflictingExpires = await execCli(socketPath, [
+      'elevation',
+      'grant',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--actions',
+      'send:text',
+      '--expires-at',
+      new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      '--budget',
+      '3',
+      '--reason',
+      'manual two-phase ttl test',
+      '--aliases',
+      aliasId,
+      '--stepup-challenge-id',
+      phase1Data.challengeId,
+      '--json',
+    ]);
+    expect(conflictingExpires.result.exitCode).toBe(1);
+    expect((conflictingExpires.json as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    // Phase 2: Re-run with `--ttl 5m --stepup-challenge-id <id>` (CLI fetches bound expiresAt automatically,
+    // notes it on stderr, and SUCCEEDS!)
     const elevPhase2 = await execCli(socketPath, [
       'elevation',
       'grant',
@@ -3457,6 +3489,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       '--json',
     ]);
     expect(elevPhase2.result.exitCode).toBe(0);
+    expect(elevPhase2.stderr).toContain('Using bound expiresAt');
     expect((elevPhase2.json as { elevation: { expiresAt: string } }).elevation.expiresAt).toBe(
       phase1Data.boundExpiresAt,
     );

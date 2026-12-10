@@ -830,6 +830,7 @@ export interface ValidateElevationGrantCreateInput {
   readonly expiresAt: string;
   readonly allowMultiAliasPersonal?: boolean;
   readonly allowUnthrottledPersonal?: boolean;
+  readonly ttlReferenceNow?: Date | string;
   readonly now?: Date | string;
 }
 
@@ -1093,8 +1094,17 @@ export function validateElevationGrantCreateInput(
       field: 'expiresAt',
     });
   }
-  const ttlMs = expiresMs - nowMs;
-  if (ttlMs < MIN_ELEVATION_TTL_MS - MIN_ELEVATION_TTL_SKEW_MS || ttlMs > MAX_ELEVATION_TTL_MS) {
+  const refMs =
+    input.ttlReferenceNow !== undefined
+      ? Math.min(nowMs, resolveNowMs(input.ttlReferenceNow))
+      : nowMs;
+  const remainingMs = expiresMs - nowMs;
+  const ttlFromRefMs = expiresMs - refMs;
+  if (
+    remainingMs <= 0 ||
+    ttlFromRefMs < MIN_ELEVATION_TTL_MS - MIN_ELEVATION_TTL_SKEW_MS ||
+    remainingMs > MAX_ELEVATION_TTL_MS
+  ) {
     throw new GatewayError(
       'ERR_VALIDATION',
       `Elevation grant TTL must be between ${MIN_ELEVATION_TTL_SECONDS} and ${MAX_ELEVATION_TTL_SECONDS} seconds`,

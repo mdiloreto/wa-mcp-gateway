@@ -74,7 +74,11 @@ function mapRowToGrant(row: ElevationGrantRow): ElevationGrantRecord {
   };
 }
 
-function assertValidElevationExpiry(expiresAt: string, nowIso: string): void {
+function assertValidElevationExpiry(
+  expiresAt: string,
+  nowIso: string,
+  ttlReferenceNowIso?: string,
+): void {
   const expiresMs = Date.parse(expiresAt);
   const nowMs = Date.parse(nowIso);
   if (!Number.isFinite(expiresMs) || !Number.isFinite(nowMs)) {
@@ -84,10 +88,18 @@ function assertValidElevationExpiry(expiresAt: string, nowIso: string): void {
       { field: 'expiresAt' },
     );
   }
-  const ttlMs = expiresMs - nowMs;
+  let refMs = nowMs;
+  if (ttlReferenceNowIso !== undefined) {
+    const parsedRef = Date.parse(ttlReferenceNowIso);
+    if (Number.isFinite(parsedRef)) {
+      refMs = Math.min(nowMs, parsedRef);
+    }
+  }
+  const remainingMs = expiresMs - nowMs;
+  const ttlFromRefMs = expiresMs - refMs;
   const minMs = (MIN_ELEVATION_TTL_SECONDS - MIN_ELEVATION_TTL_SKEW_SECONDS) * 1000;
   const maxMs = MAX_ELEVATION_TTL_SECONDS * 1000;
-  if (ttlMs < minMs || ttlMs > maxMs) {
+  if (remainingMs <= 0 || ttlFromRefMs < minMs || remainingMs > maxMs) {
     throw new GatewayError(
       'ERR_VALIDATION',
       `Elevation grant TTL must be between ${MIN_ELEVATION_TTL_SECONDS}s and ${MAX_ELEVATION_TTL_SECONDS}s`,
@@ -180,7 +192,7 @@ export class ElevationsRepository {
       );
     }
 
-    assertValidElevationExpiry(input.expiresAt, now);
+    assertValidElevationExpiry(input.expiresAt, now, input.ttlReferenceNow);
 
     return this.database.transaction(() => {
       const account = this.database.db
