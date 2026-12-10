@@ -137,12 +137,23 @@ export class AgentHttpServer {
         return;
       }
 
-      // GET /v1/aliases?accountId=...
+      // GET /v1/aliases?accountId=...&limit=...&cursor=...
       if (method === 'GET' && pathname === AGENT_API_V1_PATHS.aliasesList) {
+        const limit = parsePositiveIntQuery(url.searchParams.get('limit'), 'limit');
+        const cursor = url.searchParams.get('cursor') ?? undefined;
         const parsed = WaAliasesListInputSchema.parse({
           accountId: url.searchParams.get('accountId') ?? '',
+          ...(limit !== undefined ? { limit } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
         });
-        sendJson(res, 200, this.core.agentListAliases(token, parsed.accountId));
+        sendJson(
+          res,
+          200,
+          this.core.agentListAliases(token, parsed.accountId, {
+            ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+            ...(parsed.cursor !== undefined ? { cursor: parsed.cursor } : {}),
+          }),
+        );
         return;
       }
 

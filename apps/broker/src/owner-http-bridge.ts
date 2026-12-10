@@ -18,9 +18,35 @@ const MAX_PAIR_BODY_BYTES = 4 * 1024;
 const MAX_ACTIVE_SESSIONS = 16;
 const BEARER_HEADER_REGEX = /^Bearer\s+(\S+)$/i;
 const ALLOWED_LOOPBACK_HOST_HEADER_REGEX = /^(127\.0\.0\.1|localhost):(\d{1,5})$/i;
+const TAILSCALE_DNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const AGENT_TOKEN_PREFIX = 'wag_';
 const PAIRING_SECRET_PREFIX = 'obp_';
 const SESSION_SECRET_PREFIX = 'obs_';
+
+/**
+ * Internal non-forgeable marker for requests arriving through `OwnerHttpBridge` (R10).
+ * Never derived from HTTP headers so clients cannot spoof Unix socket vs HTTP bridge origin.
+ */
+const ownerBridgeRequests = new WeakSet<IncomingMessage>();
+
+export function isOwnerHttpBridgeRequest(req: IncomingMessage): boolean {
+  return ownerBridgeRequests.has(req);
+}
+
+function isValidTailscaleServeHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253 || hostname.includes('*')) {
+    return false;
+  }
+  const labels = hostname.split('.');
+  // Concrete Tailscale MagicDNS hostnames have the form `<machine>.<tailnet>.ts.net` (>= 4 labels).
+  if (labels.length < 4) {
+    return false;
+  }
+  if (labels[labels.length - 1] !== 'net' || labels[labels.length - 2] !== 'ts') {
+    return false;
+  }
+  return labels.every((label) => TAILSCALE_DNS_LABEL_REGEX.test(label));
+}
 
 const PairBodySchema = z.strictObject({
   pairingSecret: z.string().min(1).optional(),
@@ -150,22 +176,54 @@ function validateAllowedHosts(hosts: readonly string[]): readonly string[] {
   const seen = new Set<string>();
   for (const entry of hosts) {
     const trimmed = entry.trim().toLowerCase();
-    const match = ALLOWED_LOOPBACK_HOST_HEADER_REGEX.exec(trimmed);
-    if (match?.[2] === undefined) {
+    if (trimmed.length === 0 || /\s/.test(trimmed) || trimmed.includes('*')) {
       throw new GatewayError(
         'ERR_VALIDATION',
-        `Owner HTTP Bridge allowedHost '${entry}' must be loopback-only (127.0.0.1:<port> or localhost:<port>)`,
+        `Owner HTTP Bridge allowedHost '${entry}' must be loopback-only (127.0.0.1:<port> or localhost:<port>) or an exact Tailscale Serve hostname (<machine>.<tailnet>.ts.net[:port])`,
         { field: 'allowedHosts' },
       );
     }
-    const portNum = Number(match[2]);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      throw new GatewayError(
-        'ERR_VALIDATION',
-        `Owner HTTP Bridge allowedHost '${entry}' has invalid port`,
-        { field: 'allowedHosts' },
-      );
+
+    const loopbackMatch = ALLOWED_LOOPBACK_HOST_HEADER_REGEX.exec(trimmed);
+    if (loopbackMatch?.[2] !== undefined) {
+      const portNum = Number(loopbackMatch[2]);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Owner HTTP Bridge allowedHost '${entry}' has invalid port`,
+          { field: 'allowedHosts' },
+        );
+      }
+    } else {
+      const colonIdx = trimmed.indexOf(':');
+      const hostPart = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx);
+      const portPart = colonIdx === -1 ? undefined : trimmed.slice(colonIdx + 1);
+      if (!isValidTailscaleServeHostname(hostPart)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          `Owner HTTP Bridge allowedHost '${entry}' must be loopback-only (127.0.0.1:<port> or localhost:<port>) or an exact Tailscale Serve hostname (<machine>.<tailnet>.ts.net[:port])`,
+          { field: 'allowedHosts' },
+        );
+      }
+      if (portPart !== undefined) {
+        if (!/^\d{1,5}$/.test(portPart)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Owner HTTP Bridge allowedHost '${entry}' has invalid port`,
+            { field: 'allowedHosts' },
+          );
+        }
+        const portNum = Number(portPart);
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Owner HTTP Bridge allowedHost '${entry}' has invalid port`,
+            { field: 'allowedHosts' },
+          );
+        }
+      }
     }
+
     if (!seen.has(trimmed)) {
       seen.add(trimmed);
       normalized.push(trimmed);
@@ -174,18 +232,15 @@ function validateAllowedHosts(hosts: readonly string[]): readonly string[] {
   return Object.freeze(normalized);
 }
 
-function normalizeLoopbackOrigin(rawOrigin: string): string | null {
+function normalizeAllowedBridgeOrigin(rawOrigin: string): string | null {
   const trimmed = rawOrigin.trim();
-  if (trimmed.length === 0 || /\s/.test(trimmed)) {
+  if (trimmed.length === 0 || /\s/.test(trimmed) || trimmed.includes('*')) {
     return null;
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:') {
     return null;
   }
   if (parsed.username !== '' || parsed.password !== '') {
@@ -195,21 +250,30 @@ function normalizeLoopbackOrigin(rawOrigin: string): string | null {
     return null;
   }
   const hostname = parsed.hostname.toLowerCase();
-  if (hostname !== '127.0.0.1' && hostname !== 'localhost') {
-    return null;
+  if (hostname === '127.0.0.1' || hostname === 'localhost') {
+    if (parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
   }
-  return parsed.origin.toLowerCase();
+  if (isValidTailscaleServeHostname(hostname)) {
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  }
+  return null;
 }
 
 function validateAllowedOrigins(origins: readonly string[]): readonly string[] {
   const normalized: string[] = [];
   const seen = new Set<string>();
   for (const entry of origins) {
-    const norm = normalizeLoopbackOrigin(entry);
+    const norm = normalizeAllowedBridgeOrigin(entry);
     if (norm === null) {
       throw new GatewayError(
         'ERR_VALIDATION',
-        `Owner HTTP Bridge allowedOrigin '${entry}' must be a loopback http://127.0.0.1[:port] or http://localhost[:port] origin`,
+        `Owner HTTP Bridge allowedOrigin '${entry}' must be a loopback http://127.0.0.1[:port] or http://localhost[:port] origin or an exact https://<machine>.<tailnet>.ts.net[:port] origin`,
         { field: 'allowedOrigins' },
       );
     }
@@ -635,7 +699,7 @@ export class OwnerHttpBridge {
         };
       }
       const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-      const normalizedOrigin = normalizeLoopbackOrigin(rawOrigin);
+      const normalizedOrigin = normalizeAllowedBridgeOrigin(rawOrigin);
       if (normalizedOrigin === null || !this.allowedOrigins.includes(normalizedOrigin)) {
         return {
           ok: false,
@@ -649,6 +713,11 @@ export class OwnerHttpBridge {
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // R5: Enforce strict XSS & content-type hardening headers on ALL OwnerHttpBridge responses.
+    res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'");
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+
     try {
       // 1. Pre-handler Host and Origin validation (HTTP 403 before auth or routing).
       const hostOrigin = this.validateHostAndOrigin(req);
@@ -747,6 +816,7 @@ export class OwnerHttpBridge {
       }
 
       // 5. Full Owner Plane parity: dispatch directly into OwnerSocketServer's exact handler.
+      ownerBridgeRequests.add(req);
       await this.ownerHandler(req, res);
     } catch (err) {
       sendErrorResponse(res, err);

@@ -574,10 +574,16 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(unknownLidRes.status).toBe(409);
     expect((unknownLidRes.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
 
-    // Now set account self-LID
+    // Now set account self-LID (step-up gated via account:identity in V1.3)
+    const setIdParams = {
+      accountId: 'acct-1',
+      lidJid: '11112222333@lid',
+      status: 'connected',
+    };
     const setIdRes = await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct-1/identity', {
       lidJid: '11112222333@lid',
       status: 'connected',
+      stepUp: await createStepUpCred(h.socketPath, 'account:identity', setIdParams),
     });
     expect(setIdRes.status).toBe(200);
 
@@ -1367,11 +1373,18 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((unlinkedRes.body as { code: string }).code).toBe('ERR_ACCOUNT_NOT_LINKED');
     expect(slot1.createdGroups).toHaveLength(0);
 
-    // Link account with self PN & LID
+    // Link account with self PN & LID (step-up gated via account:identity in V1.3)
+    const linkIdParams = {
+      accountId: 'acct_bot',
+      pnJid: '15550001111@s.whatsapp.net',
+      lidJid: '99998888777@lid',
+      status: 'connected',
+    };
     await ownerUnixRequest(h.socketPath, 'PATCH', '/owner/accounts/acct_bot/identity', {
       pnJid: '15550001111@s.whatsapp.net',
       lidJid: '99998888777@lid',
       status: 'connected',
+      stepUp: await createStepUpCred(h.socketPath, 'account:identity', linkIdParams),
     });
 
     // 3. Self-chat PN participant -> 403 ERR_FORBIDDEN_SELF_CHAT before RPC

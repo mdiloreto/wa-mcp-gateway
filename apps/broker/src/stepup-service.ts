@@ -1,7 +1,21 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { GatewayError, type Account } from '@wa-mcp-gateway/core-contracts';
 import {
+  GatewayError,
+  SHA256_HEX_REGEX,
+  canonicalJson,
+  canonicalSha256Hex,
+  type Account,
+  type StepUpAcr,
+  type StepUpFactorType,
+  type WebAuthnAssertion,
+  type WebAuthnCoseAlgorithm,
+  type WebAuthnPopAssertion,
+} from '@wa-mcp-gateway/core-contracts';
+import {
+  DEFAULT_POP_CHALLENGE_TTL_MS,
+  DEFAULT_STEPUP_VERIFIED_TTL_MS,
   generateBaileysMessageId,
   type DurableStore,
   type StepUpChallengeRecord,
@@ -13,38 +27,83 @@ import {
   DEFAULT_TOTP_WINDOW,
   STEP_UP_CHALLENGE_TTL_MS,
   STEP_UP_MAX_ATTEMPTS,
+  assertStepUpAssuranceSatisfied,
   assertStepUpGatedOp,
   buildTotpUri,
+  computePasskeyEnrollCanonicalParams,
   computeStepUpOpHash,
+  computeWebAuthnPopChallenge,
+  computeWebAuthnStepUpChallenge,
   derivePassphraseKey,
+  deriveStepUpAcr,
   generateBootstrapSecret,
   generateOobStepUpCode,
   generateTotpSecret,
   hashBootstrapSecret,
+  parseAndValidatePasskeySpki,
+  validatePasskeyRpId,
   verifyOobStepUpCode,
   verifyPassphrase,
   verifyTotpCode,
+  verifyWebAuthnAssertion,
   type PassphraseKeyMaterial,
   type StepUpChallengeMode,
   type StepUpFactorEnrollmentInput,
   type StepUpGatedOp,
+  type StepUpVerificationMethod,
 } from '@wa-mcp-gateway/policy-guard';
 import type { Logger } from 'pino';
 import type { SlotRpcServer } from './slot-rpc-server.js';
+
+export const DEFAULT_PASSKEY_ALLOWED_ORIGINS: readonly string[] = Object.freeze([
+  'http://localhost:8790',
+  'http://localhost:8795',
+]);
+
+export const DEFAULT_PASSKEY_ALLOWED_RP_IDS: readonly string[] = Object.freeze(['localhost']);
+
+const OOB_CHALLENGE_RATE_LIMIT_MAX = 5;
+const OOB_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_SUMMARY_LENGTH = 160;
 
 export interface StepUpCredentialInput {
   readonly challengeId: string;
   readonly code?: string;
   readonly passphrase?: string;
+  readonly webAuthnAssertion?: WebAuthnAssertion;
 }
+
+export interface BrokerPasskeyEnrollmentInput {
+  readonly factorType: 'passkey';
+  readonly label: string;
+  readonly credentialId: string;
+  readonly rpId: string;
+  readonly coseAlgorithm: WebAuthnCoseAlgorithm;
+  readonly publicKeySpkiBase64: string;
+  readonly transports?: readonly string[];
+  readonly popAssertion: WebAuthnPopAssertion;
+  readonly allowedOrigins?: readonly string[];
+}
+
+export type BrokerFactorEnrollmentInput =
+  | StepUpFactorEnrollmentInput
+  | BrokerPasskeyEnrollmentInput;
 
 export interface StepUpFactorPublicView {
   readonly id: string;
-  readonly factorType: 'totp' | 'passphrase';
+  readonly factorType: StepUpFactorType;
   readonly label: string;
   readonly active: boolean;
   readonly createdAt: string;
   readonly revokedAt: string | null;
+  readonly credentialId?: string;
+  readonly rpId?: string;
+  readonly coseAlgorithm?: WebAuthnCoseAlgorithm;
+  readonly publicKeySpkiSha256?: string;
+  readonly signCount?: number;
+  readonly backupEligible?: boolean;
+  readonly backupState?: boolean;
+  readonly transports?: readonly string[];
 }
 
 export interface StepUpEnrollResponse {
@@ -55,16 +114,65 @@ export interface StepUpEnrollResponse {
   };
 }
 
+export interface PasskeyPopChallengeResponse {
+  readonly popChallengeId: string;
+  readonly popChallenge: string;
+  readonly rpId: string;
+  readonly expiresAt: string;
+}
+
 export interface StepUpChallengeResponse {
   readonly challengeId: string;
   readonly factorId: string;
-  readonly factorType: 'totp' | 'passphrase';
+  readonly factorType: StepUpFactorType;
   readonly mode: StepUpChallengeMode;
   readonly operation: StepUpGatedOp;
   readonly opHash: string;
   readonly expiresAt: string;
   readonly maxAttempts: number;
   readonly deliveredViaSelfChat?: boolean;
+  readonly webAuthnChallenge?: string;
+  readonly rpId?: string;
+  readonly credentialId?: string;
+  readonly params?: unknown;
+  readonly summary?: string;
+  readonly verifiedAt?: string | null;
+  readonly verifiedAcr?: StepUpAcr | null;
+}
+
+export interface StepUpChallengeDetailsView {
+  readonly challengeId: string;
+  readonly factorId: string;
+  readonly factorType: StepUpFactorType;
+  readonly operation: StepUpGatedOp;
+  readonly opHash: string;
+  readonly params: unknown;
+  readonly summary: string;
+  readonly expiresAt: string;
+  readonly verifiedAt: string | null;
+  readonly verifiedAcr: StepUpAcr | null;
+  readonly consumedAt: string | null;
+  readonly invalidatedAt: string | null;
+  readonly webAuthnChallenge?: string;
+  readonly rpId?: string;
+  readonly credentialId?: string;
+}
+
+export interface StepUpAssertResponse {
+  readonly challengeId: string;
+  readonly operation: StepUpGatedOp;
+  readonly opHash: string;
+  readonly verifiedAt: string;
+  readonly verifiedAcr: StepUpAcr;
+  readonly verifiedExpiresAt: string;
+}
+
+export interface VerifiedStepUpResult {
+  readonly challenge: StepUpChallengeRecord;
+  readonly achievedAcr: StepUpAcr;
+  readonly factorId: string;
+  readonly factorType: StepUpFactorType;
+  readonly method: StepUpVerificationMethod;
 }
 
 export interface BrokerStepUpServiceOptions {
@@ -74,6 +182,10 @@ export interface BrokerStepUpServiceOptions {
   readonly bootstrapSecretFilePath: string;
   readonly maxAttempts?: number;
   readonly challengeTtlMs?: number;
+  readonly allowAcrFallback?: boolean;
+  readonly requireDeviceBoundPasskey?: boolean;
+  readonly passkeyAllowedOrigins?: readonly string[];
+  readonly passkeyAllowedRpIds?: readonly string[];
 }
 
 interface TotpStoredMetadata {
@@ -84,7 +196,145 @@ interface TotpStoredMetadata {
   readonly lastAcceptedStep: number | null;
 }
 
+interface PasskeyStoredMetadata {
+  readonly credentialId: string;
+  readonly rpId: string;
+  readonly coseAlgorithm: WebAuthnCoseAlgorithm;
+  readonly publicKeySpkiBase64: string;
+  readonly publicKeySpkiSha256: string;
+  readonly signCount: number;
+  readonly backupEligible: boolean;
+  readonly backupState: boolean;
+  readonly transports: readonly string[];
+  readonly allowedOrigins: readonly string[];
+}
+
+function sanitizeSummaryText(raw: string, maxLen: number = MAX_SUMMARY_LENGTH): string {
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      cleaned += raw[i] ?? '';
+    } else if (code === 0x0a || code === 0x0d || code === 0x09) {
+      cleaned += ' ';
+    }
+  }
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, maxLen - 3)}...`;
+}
+
+function buildChallengeSummary(operation: StepUpGatedOp, params: unknown): string {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+    return sanitizeSummaryText(operation);
+  }
+  const rec = params as Record<string, unknown>;
+  const parts: string[] = [operation];
+  const pickKeys = [
+    'accountId',
+    'aliasId',
+    'alias',
+    'outboxId',
+    'tokenId',
+    'name',
+    'permissionTier',
+    'action',
+    'status',
+    'readMode',
+    'role',
+    'factorType',
+    'label',
+    'factorId',
+    'blacklistId',
+    'batchId',
+    'filename',
+  ];
+  for (const key of pickKeys) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.length > 0) {
+      parts.push(`${key}=${val}`);
+    } else if (typeof val === 'number' || typeof val === 'boolean') {
+      parts.push(`${key}=${String(val)}`);
+    }
+  }
+  if (Array.isArray(rec.operations)) {
+    parts.push(`ops=${rec.operations.length}`);
+  }
+  if (typeof rec.payloadSha256 === 'string' && rec.payloadSha256.length >= 12) {
+    parts.push(`sha256=${rec.payloadSha256.slice(0, 12)}`);
+  }
+  return sanitizeSummaryText(parts.join(' '));
+}
+
+function parsePasskeyMetadata(metadata: Record<string, unknown>): PasskeyStoredMetadata {
+  const credentialId = typeof metadata.credentialId === 'string' ? metadata.credentialId : '';
+  const rpId = typeof metadata.rpId === 'string' ? metadata.rpId : '';
+  const rawAlg = metadata.coseAlgorithm;
+  const coseAlgorithm: WebAuthnCoseAlgorithm | null =
+    rawAlg === -7 || rawAlg === -8 || rawAlg === -257 ? rawAlg : null;
+  const publicKeySpkiBase64 =
+    typeof metadata.publicKeySpkiBase64 === 'string' ? metadata.publicKeySpkiBase64 : '';
+  const publicKeySpkiSha256 =
+    typeof metadata.publicKeySpkiSha256 === 'string' ? metadata.publicKeySpkiSha256 : '';
+  const signCount =
+    typeof metadata.signCount === 'number' && Number.isInteger(metadata.signCount)
+      ? metadata.signCount
+      : 0;
+  const backupEligible = metadata.backupEligible === true;
+  const backupState = metadata.backupState === true;
+  const transports = Array.isArray(metadata.transports)
+    ? metadata.transports.filter((v): v is string => typeof v === 'string')
+    : [];
+  const allowedOrigins = Array.isArray(metadata.allowedOrigins)
+    ? metadata.allowedOrigins.filter((v): v is string => typeof v === 'string' && v.length > 0)
+    : [];
+
+  if (
+    credentialId.length === 0 ||
+    rpId.length === 0 ||
+    coseAlgorithm === null ||
+    publicKeySpkiBase64.length === 0 ||
+    !SHA256_HEX_REGEX.test(publicKeySpkiSha256.toLowerCase())
+  ) {
+    throw new GatewayError('ERR_STEP_UP_INVALID', 'Corrupted passkey factor metadata');
+  }
+
+  return {
+    credentialId,
+    rpId,
+    coseAlgorithm,
+    publicKeySpkiBase64,
+    publicKeySpkiSha256: publicKeySpkiSha256.toLowerCase(),
+    signCount,
+    backupEligible,
+    backupState,
+    transports,
+    allowedOrigins,
+  };
+}
+
 function toPublicFactorView(record: StepUpFactorRecord): StepUpFactorPublicView {
+  if (record.factorType === 'passkey') {
+    const meta = parsePasskeyMetadata(record.metadata);
+    return {
+      id: record.id,
+      factorType: record.factorType,
+      label: record.label,
+      active: record.active,
+      createdAt: record.createdAt,
+      revokedAt: record.revokedAt,
+      credentialId: meta.credentialId,
+      rpId: meta.rpId,
+      coseAlgorithm: meta.coseAlgorithm,
+      publicKeySpkiSha256: meta.publicKeySpkiSha256,
+      signCount: meta.signCount,
+      backupEligible: meta.backupEligible,
+      backupState: meta.backupState,
+      transports: [...meta.transports],
+    };
+  }
   return {
     id: record.id,
     factorType: record.factorType,
@@ -137,7 +387,7 @@ function parsePassphraseMetadata(metadata: Record<string, unknown>): PassphraseK
   };
 }
 
-function prepareFactorEnrollment(input: StepUpFactorEnrollmentInput): {
+function prepareNonPasskeyEnrollment(input: StepUpFactorEnrollmentInput): {
   readonly metadata: Record<string, unknown>;
   readonly totpProvisioning?: { readonly secretBase32: string; readonly otpauthUri: string };
 } {
@@ -193,9 +443,39 @@ function prepareFactorEnrollment(input: StepUpFactorEnrollmentInput): {
   };
 }
 
+function normalizeExactOriginList(origins: readonly string[]): readonly string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of origins) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  return Object.freeze(deduped);
+}
+
+function normalizeRpIdList(rpIds: readonly string[]): readonly string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rpIds) {
+    const validated = validatePasskeyRpId(raw);
+    if (!seen.has(validated)) {
+      seen.add(validated);
+      deduped.push(validated);
+    }
+  }
+  return Object.freeze(deduped);
+}
+
 /**
- * Coordinates durable step-up bootstrap, factor enrollment/rotation,
- * operation-bound TOTP/passphrase verification, and WhatsApp self-chat OOB delivery.
+ * Coordinates durable step-up bootstrap, factor enrollment/rotation/revocation,
+ * pure `node:crypto` WebAuthn passkey PoP + two-phase/inline verification (`ACR-3`),
+ * uniform ACR-3 enforcement, TOTP/passphrase verification, and WhatsApp self-chat OOB delivery.
  */
 export class BrokerStepUpService {
   private readonly store: DurableStore;
@@ -204,7 +484,13 @@ export class BrokerStepUpService {
   private readonly bootstrapSecretFilePath: string;
   private readonly maxAttempts: number;
   private readonly challengeTtlMs: number;
+  public readonly allowAcrFallback: boolean;
+  public readonly requireDeviceBoundPasskey: boolean;
+  public readonly passkeyAllowedOrigins: readonly string[];
+  public readonly passkeyAllowedRpIds: readonly string[];
   private readonly totpLastAcceptedStep = new Map<string, number>();
+  private readonly oobChallengeTimestamps: number[] = [];
+  private startupFallbackAudited = false;
 
   public constructor(options: BrokerStepUpServiceOptions) {
     this.store = options.store;
@@ -213,16 +499,46 @@ export class BrokerStepUpService {
     this.bootstrapSecretFilePath = path.resolve(options.bootstrapSecretFilePath);
     this.maxAttempts = options.maxAttempts ?? STEP_UP_MAX_ATTEMPTS;
     this.challengeTtlMs = options.challengeTtlMs ?? STEP_UP_CHALLENGE_TTL_MS;
+    this.allowAcrFallback = options.allowAcrFallback ?? false;
+    this.requireDeviceBoundPasskey = options.requireDeviceBoundPasskey ?? false;
+    this.passkeyAllowedOrigins =
+      options.passkeyAllowedOrigins !== undefined
+        ? normalizeExactOriginList(options.passkeyAllowedOrigins)
+        : DEFAULT_PASSKEY_ALLOWED_ORIGINS;
+    this.passkeyAllowedRpIds =
+      options.passkeyAllowedRpIds !== undefined
+        ? normalizeRpIdList(options.passkeyAllowedRpIds)
+        : DEFAULT_PASSKEY_ALLOWED_RP_IDS;
   }
 
   /**
    * Initializes a one-time owner-readable bootstrap secret file on first run
-   * if step-up has not been bootstrapped or enrolled yet.
+   * if step-up has not been bootstrapped or enrolled yet, and audits startup-only
+   * `WA_ALLOW_ACR_FALLBACK=1` if enabled.
    */
   public ensureBootstrapInitialized(): { readonly initializedNewSecret: boolean } {
+    if (this.allowAcrFallback && !this.startupFallbackAudited) {
+      this.startupFallbackAudited = true;
+      this.store.audit.append({
+        severity: 'critical',
+        eventType: 'stepup_acr_fallback_enabled',
+        actorType: 'broker',
+        actorId: 'broker',
+        metadata: {
+          allowAcrFallback: true,
+        },
+      });
+      this.logger.warn(
+        { event: 'stepup_acr_fallback_enabled' },
+        'CRITICAL: WA_ALLOW_ACR_FALLBACK=1 enabled at broker startup (ACR-2 fallback permitted)',
+      );
+      void this.sendBestEffortSelfChatNotice(
+        '[wa-mcp-gateway CRITICAL] WA_ALLOW_ACR_FALLBACK=1 is enabled at broker startup. ACR-2 fallback is active.',
+      );
+    }
+
     const existing = this.store.stepUp.getBootstrapState();
     if (existing !== null || this.store.stepUp.hasEnrolledFactor()) {
-      // Load persisted lastAcceptedStep values for active TOTP factors.
       for (const factor of this.store.stepUp.listActiveFactors()) {
         if (factor.factorType === 'totp' && typeof factor.metadata.lastAcceptedStep === 'number') {
           this.totpLastAcceptedStep.set(factor.id, factor.metadata.lastAcceptedStep);
@@ -253,23 +569,125 @@ export class BrokerStepUpService {
     return this.store.stepUp.hasEnrolledFactor();
   }
 
+  public hasActivePasskey(): boolean {
+    return this.store.stepUp.hasActivePasskeyFactor();
+  }
+
   public assertEnrolled(): void {
     if (!this.isEnrolled()) {
       throw new GatewayError('ERR_STEP_UP_NOT_ENROLLED');
     }
   }
 
+  public listFactors(includeRevoked = false): StepUpFactorPublicView[] {
+    const records = includeRevoked
+      ? this.store.stepUp.listAllFactors()
+      : this.store.stepUp.listActiveFactors();
+    return records.map(toPublicFactorView);
+  }
+
   /**
-   * One-time `wa-owner init`: consumes bootstrap secret and enrolls first factor.
+   * Creates a single-use 5-minute Proof-of-Possession challenge for WebAuthn passkey enrollment (C3, R12).
+   */
+  public createPasskeyPopChallenge(input: {
+    readonly publicKeySpkiBase64?: string;
+    readonly publicKeySpkiSha256?: string;
+    readonly coseAlgorithm?: WebAuthnCoseAlgorithm;
+    readonly rpId: string;
+    readonly now?: Date;
+  }): PasskeyPopChallengeResponse {
+    const normalizedRpId = validatePasskeyRpId(input.rpId, this.passkeyAllowedRpIds);
+
+    let spkiSha256: string;
+    if (input.publicKeySpkiBase64 !== undefined) {
+      if (input.coseAlgorithm !== undefined) {
+        spkiSha256 = parseAndValidatePasskeySpki(
+          input.publicKeySpkiBase64,
+          input.coseAlgorithm,
+        ).spkiSha256Hex;
+      } else {
+        const trimmed = input.publicKeySpkiBase64.trim();
+        if (trimmed.length === 0 || trimmed.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) {
+          throw new GatewayError('ERR_VALIDATION', 'Invalid base64 encoding for publicKeySpkiBase64', {
+            field: 'publicKeySpkiBase64',
+          });
+        }
+        const der = Buffer.from(trimmed, 'base64');
+        if (der.byteLength === 0) {
+          throw new GatewayError('ERR_VALIDATION', 'publicKeySpkiBase64 must not be empty', {
+            field: 'publicKeySpkiBase64',
+          });
+        }
+        spkiSha256 = createHash('sha256').update(der).digest('hex');
+      }
+      if (
+        input.publicKeySpkiSha256 !== undefined &&
+        input.publicKeySpkiSha256.toLowerCase() !== spkiSha256
+      ) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'publicKeySpkiSha256 does not match publicKeySpkiBase64 digest',
+          { fields: ['publicKeySpkiBase64', 'publicKeySpkiSha256'] },
+        );
+      }
+    } else if (input.publicKeySpkiSha256 !== undefined) {
+      const normalized = input.publicKeySpkiSha256.toLowerCase();
+      if (!SHA256_HEX_REGEX.test(normalized)) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'publicKeySpkiSha256 must be a 64-character SHA-256 hex digest',
+          { field: 'publicKeySpkiSha256' },
+        );
+      }
+      spkiSha256 = normalized;
+    } else {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'Either publicKeySpkiBase64 or publicKeySpkiSha256 is required',
+        { fields: ['publicKeySpkiBase64', 'publicKeySpkiSha256'] },
+      );
+    }
+
+    const nonce = randomBytes(16).toString('hex');
+    const created = this.store.stepUp.createPopChallenge({
+      nonce,
+      publicKeySpkiSha256: spkiSha256,
+      rpId: normalizedRpId,
+      ttlMs: DEFAULT_POP_CHALLENGE_TTL_MS,
+      ...(input.now !== undefined ? { now: input.now } : {}),
+    });
+
+    const popChallenge = computeWebAuthnPopChallenge(
+      created.id,
+      created.nonce,
+      created.publicKeySpkiSha256,
+    );
+
+    return {
+      popChallengeId: created.id,
+      popChallenge,
+      rpId: created.rpId,
+      expiresAt: created.expiresAt,
+    };
+  }
+
+  /**
+   * One-time `wa-owner init`: consumes bootstrap secret and enrolls first factor
+   * (`totp`, `passphrase`, or PoP-verified `passkey`).
    */
   public bootstrapInit(input: {
     readonly bootstrapSecret: string;
-    readonly factor: StepUpFactorEnrollmentInput;
+    readonly factor: BrokerFactorEnrollmentInput;
   }): StepUpEnrollResponse {
     if (input.bootstrapSecret.trim().length === 0) {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Bootstrap secret is required');
     }
-    const prepared = prepareFactorEnrollment(input.factor);
+
+    const prepared =
+      input.factor.factorType === 'passkey'
+        ? this.prepareAndVerifyPasskeyEnrollment(input.factor)
+        : prepareNonPasskeyEnrollment(input.factor);
+
     const presentedSecretHash = hashBootstrapSecret(input.bootstrapSecret.trim());
 
     const factor = this.store.stepUp.consumeBootstrapAndEnrollFactor({
@@ -279,7 +697,6 @@ export class BrokerStepUpService {
       metadata: prepared.metadata,
     });
 
-    // Best-effort removal of consumed one-time bootstrap secret file on disk.
     if (existsSync(this.bootstrapSecretFilePath)) {
       try {
         unlinkSync(this.bootstrapSecretFilePath);
@@ -287,6 +704,8 @@ export class BrokerStepUpService {
         // Ignore if already removed by operator.
       }
     }
+
+    const publicView = toPublicFactorView(factor);
 
     this.store.audit.append({
       severity: 'info',
@@ -297,11 +716,14 @@ export class BrokerStepUpService {
         factorId: factor.id,
         factorType: factor.factorType,
         label: factor.label,
+        ...(publicView.publicKeySpkiSha256 !== undefined
+          ? { publicKeySpkiSha256: publicView.publicKeySpkiSha256 }
+          : {}),
       },
     });
 
     return {
-      factor: toPublicFactorView(factor),
+      factor: publicView,
       ...(prepared.totpProvisioning !== undefined
         ? { totpProvisioning: prepared.totpProvisioning }
         : {}),
@@ -317,15 +739,44 @@ export class BrokerStepUpService {
     readonly mode?: StepUpChallengeMode;
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly now?: Date;
   }): Promise<StepUpChallengeResponse> {
     this.assertEnrolled();
     assertStepUpGatedOp(input.operation);
 
-    const factor = this.resolveActiveFactor(input.factorId);
+    const hasActivePasskey = this.store.stepUp.hasActivePasskeyFactor();
     const mode: StepUpChallengeMode = input.mode ?? 'factor';
-    const opHash = computeStepUpOpHash(input.operation, input.params);
+
+    // Uniform ACR-3 enforcement BEFORE creating a challenge (H1, H2, H8).
+    if (mode === 'oob_self_chat') {
+      assertStepUpAssuranceSatisfied({
+        hasActivePasskey,
+        achievedAcr: 'mfa',
+        allowAcrFallback: this.allowAcrFallback,
+      });
+    }
+
+    const factor = this.resolveActiveFactor(input.factorId);
+    if (mode === 'factor') {
+      const expectedAcr: StepUpAcr =
+        factor.factorType === 'passkey' ? 'phishing_resistant' : 'mfa';
+      assertStepUpAssuranceSatisfied({
+        hasActivePasskey,
+        achievedAcr: expectedAcr,
+        allowAcrFallback: this.allowAcrFallback,
+      });
+    }
+
+    const resolvedParams = this.resolveCanonicalOperationParams(input.operation, input.params);
+    const paramsJson = canonicalJson(resolvedParams);
+    const opHash = computeStepUpOpHash(input.operation, resolvedParams);
+    const challengeNonce = randomBytes(16).toString('hex');
+    const summary = buildChallengeSummary(input.operation, resolvedParams);
+    const nowDate = input.now ?? new Date();
 
     if (mode === 'oob_self_chat') {
+      this.consumeOobChallengeRateLimit(nowDate.getTime());
+
       const account = this.resolveOobSelfChatAccount(input.accountId);
       const selfJid = account.pnJid ?? account.lidJid;
       if (selfJid === null || account.slotId === null) {
@@ -344,8 +795,11 @@ export class BrokerStepUpService {
         operation: input.operation,
         opHash,
         codeHash: generated.codeHash,
+        challengeNonce,
+        paramsJson,
         maxAttempts: this.maxAttempts,
         ttlMs: this.challengeTtlMs,
+        now: nowDate,
       });
 
       // Deliver plaintext confirmation code strictly over WhatsApp self-chat.
@@ -353,6 +807,7 @@ export class BrokerStepUpService {
       const oobMessageText = [
         `[wa-mcp-gateway step-up]`,
         `Operation: ${input.operation}`,
+        `Summary: ${summary}`,
         `Code: ${generated.plaintextCode}`,
         `Expires: ${challenge.expiresAt}`,
       ].join('\n');
@@ -395,6 +850,10 @@ export class BrokerStepUpService {
         expiresAt: challenge.expiresAt,
         maxAttempts: challenge.maxAttempts,
         deliveredViaSelfChat: true,
+        params: resolvedParams,
+        summary,
+        verifiedAt: challenge.verifiedAt,
+        verifiedAcr: challenge.verifiedAcr,
       };
     }
 
@@ -403,9 +862,38 @@ export class BrokerStepUpService {
       operation: input.operation,
       opHash,
       codeHash: null,
+      challengeNonce,
+      paramsJson,
       maxAttempts: this.maxAttempts,
       ttlMs: this.challengeTtlMs,
+      now: nowDate,
     });
+
+    if (factor.factorType === 'passkey') {
+      const meta = parsePasskeyMetadata(factor.metadata);
+      const webAuthnChallenge = computeWebAuthnStepUpChallenge(
+        challenge.id,
+        challengeNonce,
+        opHash,
+      );
+      return {
+        challengeId: challenge.id,
+        factorId: factor.id,
+        factorType: factor.factorType,
+        mode: 'factor',
+        operation: input.operation,
+        opHash,
+        expiresAt: challenge.expiresAt,
+        maxAttempts: challenge.maxAttempts,
+        webAuthnChallenge,
+        rpId: meta.rpId,
+        credentialId: meta.credentialId,
+        params: resolvedParams,
+        summary,
+        verifiedAt: challenge.verifiedAt,
+        verifiedAcr: challenge.verifiedAcr,
+      };
+    }
 
     return {
       challengeId: challenge.id,
@@ -416,18 +904,235 @@ export class BrokerStepUpService {
       opHash,
       expiresAt: challenge.expiresAt,
       maxAttempts: challenge.maxAttempts,
+      params: resolvedParams,
+      summary,
+      verifiedAt: challenge.verifiedAt,
+      verifiedAcr: challenge.verifiedAcr,
     };
   }
 
   /**
-   * Verifies operation-bound step-up confirmation on a sensitive Owner Plane operation.
+   * Returns authoritative server-stored challenge parameters and summary from DB `paramsJson` (H5).
+   * Never trusts agent-supplied display text.
+   */
+  public getChallengeDetails(challengeId: string): StepUpChallengeDetailsView {
+    const challenge = this.store.stepUp.getChallengeById(challengeId);
+    if (challenge === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Step-up challenge '${challengeId}' not found`);
+    }
+    const factor = this.store.stepUp.getFactorById(challenge.factorId);
+    if (factor === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Step-up factor '${challenge.factorId}' not found`);
+    }
+    assertStepUpGatedOp(challenge.operation);
+
+    let params: unknown = null;
+    if (challenge.paramsJson !== null) {
+      try {
+        params = JSON.parse(challenge.paramsJson) as unknown;
+      } catch {
+        params = null;
+      }
+    }
+    const summary = buildChallengeSummary(challenge.operation, params);
+
+    if (factor.factorType === 'passkey' && challenge.challengeNonce !== null) {
+      const meta = parsePasskeyMetadata(factor.metadata);
+      const webAuthnChallenge = computeWebAuthnStepUpChallenge(
+        challenge.id,
+        challenge.challengeNonce,
+        challenge.opHash,
+      );
+      return {
+        challengeId: challenge.id,
+        factorId: factor.id,
+        factorType: factor.factorType,
+        operation: challenge.operation,
+        opHash: challenge.opHash,
+        params,
+        summary,
+        expiresAt: challenge.expiresAt,
+        verifiedAt: challenge.verifiedAt,
+        verifiedAcr: challenge.verifiedAcr,
+        consumedAt: challenge.consumedAt,
+        invalidatedAt: challenge.invalidatedAt,
+        webAuthnChallenge,
+        rpId: meta.rpId,
+        credentialId: meta.credentialId,
+      };
+    }
+
+    return {
+      challengeId: challenge.id,
+      factorId: factor.id,
+      factorType: factor.factorType,
+      operation: challenge.operation,
+      opHash: challenge.opHash,
+      params,
+      summary,
+      expiresAt: challenge.expiresAt,
+      verifiedAt: challenge.verifiedAt,
+      verifiedAcr: challenge.verifiedAcr,
+      consumedAt: challenge.consumedAt,
+      invalidatedAt: challenge.invalidatedAt,
+    };
+  }
+
+  /**
+   * Two-phase passkey assertion (`POST /owner/stepup/challenges/:id/assert`, R2):
+   * verifies the WebAuthn assertion against stored `opHash` + `challengeNonce`,
+   * atomically commits `attempts++` and `signCount` update, and transitions the
+   * challenge to `verifiedAt` / `verifiedAcr: 'phishing_resistant'` / `verifiedExpiresAt = now + 60s`.
+   */
+  public assertChallenge(
+    challengeId: string,
+    assertion: WebAuthnAssertion,
+    now?: Date,
+  ): StepUpAssertResponse {
+    this.assertEnrolled();
+    const nowDate = now ?? new Date();
+    const challenge = this.store.stepUp.getChallengeById(challengeId);
+    if (challenge === null) {
+      throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge not found');
+    }
+    if (
+      challenge.consumedAt !== null ||
+      challenge.invalidatedAt !== null ||
+      challenge.verifiedAt !== null
+    ) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Step-up challenge already verified, consumed, or invalidated',
+      );
+    }
+    if (Date.parse(challenge.expiresAt) <= nowDate.getTime()) {
+      this.store.stepUp.markChallengeVerified({
+        challengeId: challenge.id,
+        expectedOpHash: challenge.opHash,
+        verified: false,
+        acr: 'mfa',
+        now: nowDate,
+      });
+      throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired');
+    }
+
+    const factor = this.store.stepUp.getFactorById(challenge.factorId);
+    if (!factor?.active || factor.revokedAt !== null || factor.factorType !== 'passkey') {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Step-up challenge is not bound to an active passkey factor',
+      );
+    }
+    if (challenge.challengeNonce === null || challenge.challengeNonce.length === 0) {
+      throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge is missing challengeNonce');
+    }
+
+    const meta = parsePasskeyMetadata(factor.metadata);
+    const allowedOrigins =
+      meta.allowedOrigins.length > 0 ? meta.allowedOrigins : this.passkeyAllowedOrigins;
+    const expectedChallenge = computeWebAuthnStepUpChallenge(
+      challenge.id,
+      challenge.challengeNonce,
+      challenge.opHash,
+    );
+
+    let assertionResult;
+    try {
+      assertionResult = verifyWebAuthnAssertion({
+        assertion,
+        expectedCredentialId: meta.credentialId,
+        expectedChallenge,
+        expectedRpId: meta.rpId,
+        allowedOrigins,
+        publicKeySpkiBase64: meta.publicKeySpkiBase64,
+        coseAlgorithm: meta.coseAlgorithm,
+        storedSignCount: meta.signCount,
+        requireDeviceBound: this.requireDeviceBoundPasskey,
+      });
+    } catch (err) {
+      try {
+        this.store.stepUp.markChallengeVerified({
+          challengeId: challenge.id,
+          expectedOpHash: challenge.opHash,
+          verified: false,
+          acr: 'mfa',
+          now: nowDate,
+        });
+      } catch {
+        // markChallengeVerified throws ERR_STEP_UP_INVALID after committing attempts++;
+        // rethrow original error to preserve ERR_STEP_UP_ASSURANCE_TOO_LOW when applicable.
+      }
+      throw err;
+    }
+
+    const achievedAcr = deriveStepUpAcr('webauthn', { up: true, uv: true });
+    assertStepUpAssuranceSatisfied({
+      hasActivePasskey: this.store.stepUp.hasActivePasskeyFactor(),
+      achievedAcr,
+      allowAcrFallback: this.allowAcrFallback,
+    });
+
+    const updated = this.store.database.transaction(() => {
+      const verifiedChallenge = this.store.stepUp.markChallengeVerified({
+        challengeId: challenge.id,
+        expectedOpHash: challenge.opHash,
+        verified: true,
+        acr: achievedAcr,
+        verifiedTtlMs: DEFAULT_STEPUP_VERIFIED_TTL_MS,
+        now: nowDate,
+      });
+      this.store.stepUp.updateFactorMetadata(factor.id, {
+        ...factor.metadata,
+        signCount: assertionResult.newSignCount,
+        backupEligible: assertionResult.backupEligible,
+        backupState: assertionResult.backupState,
+      });
+      return verifiedChallenge;
+    });
+
+    assertStepUpGatedOp(updated.operation);
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'stepup_challenge_asserted',
+      actorType: 'owner',
+      actorId: 'owner',
+      payloadHash: updated.opHash,
+      metadata: {
+        challengeId: updated.id,
+        operation: updated.operation,
+        factorId: factor.id,
+        factorType: factor.factorType,
+        method: 'webauthn',
+        approverAcr: achievedAcr,
+      },
+    });
+
+    return {
+      challengeId: updated.id,
+      operation: updated.operation,
+      opHash: updated.opHash,
+      verifiedAt: updated.verifiedAt ?? nowDate.toISOString(),
+      verifiedAcr: updated.verifiedAcr ?? achievedAcr,
+      verifiedExpiresAt:
+        updated.verifiedExpiresAt ??
+        new Date(nowDate.getTime() + DEFAULT_STEPUP_VERIFIED_TTL_MS).toISOString(),
+    };
+  }
+
+  /**
+   * Verifies operation-bound step-up confirmation on a sensitive Owner Plane operation (H1, H2, R2).
+   * Supports BOTH:
+   * 1. Pre-verified two-phase passkey challenge (`stepUp: { challengeId }`), and
+   * 2. Inline verification (`passkey`, `totp`, `passphrase`, `oob_self_chat`).
+   *
+   * Always commits attempt/lockout/signCount/consumption in its OWN transaction before returning.
    */
   public verifyOperationStepUp(input: {
     readonly operation: StepUpGatedOp;
     readonly params: unknown;
     readonly stepUp: StepUpCredentialInput | undefined;
     readonly now?: Date;
-  }): StepUpChallengeRecord {
+  }): VerifiedStepUpResult {
     this.assertEnrolled();
     assertStepUpGatedOp(input.operation);
 
@@ -451,13 +1156,156 @@ export class BrokerStepUpService {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up factor is no longer active');
     }
 
+    const hasActivePasskey = this.store.stepUp.hasActivePasskeyFactor();
+
+    // Path 1: Pre-verified two-phase challenge (R2)
+    const isCredentialOmitted =
+      input.stepUp.code === undefined &&
+      input.stepUp.passphrase === undefined &&
+      input.stepUp.webAuthnAssertion === undefined;
+
+    if (
+      challenge.verifiedAt !== null &&
+      challenge.consumedAt === null &&
+      challenge.invalidatedAt === null &&
+      isCredentialOmitted
+    ) {
+      const achievedAcr = challenge.verifiedAcr;
+      if (achievedAcr === null) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge is missing verifiedAcr');
+      }
+      assertStepUpAssuranceSatisfied({
+        hasActivePasskey,
+        achievedAcr,
+        allowAcrFallback: this.allowAcrFallback,
+      });
+
+      const consumed = this.store.stepUp.consumeVerifiedChallenge({
+        challengeId: challenge.id,
+        expectedOpHash,
+        now: nowDate,
+      });
+
+      const method: StepUpVerificationMethod =
+        challenge.codeHash !== null
+          ? 'oob_self_chat'
+          : factor.factorType === 'passkey'
+            ? 'webauthn'
+            : factor.factorType;
+
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'stepup_verified',
+        actorType: 'owner',
+        actorId: 'owner',
+        payloadHash: expectedOpHash,
+        metadata: {
+          challengeId: consumed.id,
+          operation: input.operation,
+          factorId: factor.id,
+          factorType: factor.factorType,
+          method,
+          approverAcr: achievedAcr,
+          twoPhase: true,
+        },
+      });
+
+      return {
+        challenge: consumed,
+        achievedAcr,
+        factorId: factor.id,
+        factorType: factor.factorType,
+        method,
+      };
+    }
+
+    // Path 2: Inline verification
+    const method: StepUpVerificationMethod =
+      challenge.codeHash !== null
+        ? 'oob_self_chat'
+        : factor.factorType === 'passkey'
+          ? 'webauthn'
+          : factor.factorType;
+
+    assertStepUpAssuranceSatisfied({
+      hasActivePasskey,
+      achievedAcr: deriveStepUpAcr(method),
+      allowAcrFallback: this.allowAcrFallback,
+    });
+
     let verified = false;
     let matchedTotpStep: number | null = null;
+    let achievedAcr: StepUpAcr;
+    let updatedPasskeyMeta: Record<string, unknown> | null = null;
 
     if (challenge.codeHash !== null) {
-      // OOB self-chat challenge
       const presentedCode = input.stepUp.code ?? '';
       verified = verifyOobStepUpCode(presentedCode, expectedOpHash, challenge.codeHash);
+      achievedAcr = deriveStepUpAcr('oob_self_chat');
+    } else if (factor.factorType === 'passkey') {
+      // Check opHash match before cryptographic verify so cross-op replay never advances signCount.
+      if (challenge.opHash.toLowerCase() !== expectedOpHash.toLowerCase()) {
+        this.store.stepUp.recordChallengeAttempt({
+          challengeId: challenge.id,
+          expectedOpHash,
+          verified: false,
+          now: nowDate,
+        });
+      }
+      if (input.stepUp.webAuthnAssertion === undefined) {
+        this.store.stepUp.recordChallengeAttempt({
+          challengeId: challenge.id,
+          expectedOpHash,
+          verified: false,
+          now: nowDate,
+        });
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Missing WebAuthn assertion for passkey factor');
+      }
+      if (challenge.challengeNonce === null || challenge.challengeNonce.length === 0) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge is missing challengeNonce');
+      }
+      const meta = parsePasskeyMetadata(factor.metadata);
+      const allowedOrigins =
+        meta.allowedOrigins.length > 0 ? meta.allowedOrigins : this.passkeyAllowedOrigins;
+      const expectedWebAuthnChallenge = computeWebAuthnStepUpChallenge(
+        challenge.id,
+        challenge.challengeNonce,
+        challenge.opHash,
+      );
+      try {
+        const res = verifyWebAuthnAssertion({
+          assertion: input.stepUp.webAuthnAssertion,
+          expectedCredentialId: meta.credentialId,
+          expectedChallenge: expectedWebAuthnChallenge,
+          expectedRpId: meta.rpId,
+          allowedOrigins,
+          publicKeySpkiBase64: meta.publicKeySpkiBase64,
+          coseAlgorithm: meta.coseAlgorithm,
+          storedSignCount: meta.signCount,
+          requireDeviceBound: this.requireDeviceBoundPasskey,
+        });
+        verified = true;
+        achievedAcr = deriveStepUpAcr('webauthn', { up: true, uv: true });
+        updatedPasskeyMeta = {
+          ...factor.metadata,
+          signCount: res.newSignCount,
+          backupEligible: res.backupEligible,
+          backupState: res.backupState,
+        };
+      } catch (err) {
+        try {
+          this.store.stepUp.recordChallengeAttempt({
+            challengeId: challenge.id,
+            expectedOpHash,
+            verified: false,
+            now: nowDate,
+          });
+        } catch {
+          // recordChallengeAttempt commits attempts++ and throws ERR_STEP_UP_INVALID;
+          // rethrow original error to preserve ERR_STEP_UP_ASSURANCE_TOO_LOW when applicable.
+        }
+        throw err;
+      }
     } else if (factor.factorType === 'totp') {
       const meta = parseTotpMetadata(factor.metadata);
       const lastAcceptedStep =
@@ -473,65 +1321,142 @@ export class BrokerStepUpService {
         verified = true;
         matchedTotpStep = totpRes.matchedStep;
       }
+      achievedAcr = deriveStepUpAcr('totp');
     } else {
       const keyMaterial = parsePassphraseMetadata(factor.metadata);
       const presented = input.stepUp.passphrase ?? input.stepUp.code ?? '';
       verified = verifyPassphrase(presented, keyMaterial);
+      achievedAcr = deriveStepUpAcr('passphrase');
     }
 
-    // Record attempt atomically (enforces expiry, maxAttempts lockout, opHash binding, and single-use).
-    const updated = this.store.stepUp.recordChallengeAttempt({
-      challengeId: challenge.id,
-      expectedOpHash,
-      verified,
-      now: nowDate,
+    // Commit attempt/consumption + signCount/TOTP step atomically in its own transaction (H6).
+    const updated = this.store.database.transaction(() => {
+      const attemptRecord = this.store.stepUp.recordChallengeAttempt({
+        challengeId: challenge.id,
+        expectedOpHash,
+        verified,
+        now: nowDate,
+      });
+
+      if (updatedPasskeyMeta !== null) {
+        this.store.stepUp.updateFactorMetadata(factor.id, updatedPasskeyMeta);
+      }
+
+      if (matchedTotpStep !== null) {
+        this.totpLastAcceptedStep.set(factor.id, matchedTotpStep);
+        const updatedMeta = {
+          ...factor.metadata,
+          lastAcceptedStep: matchedTotpStep,
+        };
+        this.store.stepUp.updateFactorMetadata(factor.id, updatedMeta);
+      }
+
+      return attemptRecord;
     });
 
-    if (matchedTotpStep !== null) {
-      this.totpLastAcceptedStep.set(factor.id, matchedTotpStep);
-      const updatedMeta = {
-        ...factor.metadata,
-        lastAcceptedStep: matchedTotpStep,
-      };
-      this.store.database.db
-        .prepare('UPDATE stepup_factors SET metadata_json = ? WHERE id = ?')
-        .run(JSON.stringify(updatedMeta), factor.id);
-    }
+    assertStepUpAssuranceSatisfied({
+      hasActivePasskey,
+      achievedAcr,
+      allowAcrFallback: this.allowAcrFallback,
+    });
 
-    return updated;
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'stepup_verified',
+      actorType: 'owner',
+      actorId: 'owner',
+      payloadHash: expectedOpHash,
+      metadata: {
+        challengeId: updated.id,
+        operation: input.operation,
+        factorId: factor.id,
+        factorType: factor.factorType,
+        method,
+        approverAcr: achievedAcr,
+        twoPhase: false,
+      },
+    });
+
+    return {
+      challenge: updated,
+      achievedAcr,
+      factorId: factor.id,
+      factorType: factor.factorType,
+      method,
+    };
   }
 
   /**
-   * Step-up-gated factor enrollment / rotation (`wa-owner stepup enroll`).
+   * Step-up-gated factor enrollment / rotation (`wa-owner stepup enroll`, C3, M9).
+   * Requires explicit `deactivateExisting: boolean`.
    */
   public enrollFactorWithStepUp(input: {
-    readonly factor: StepUpFactorEnrollmentInput;
-    readonly deactivateExisting?: boolean;
+    readonly factor: BrokerFactorEnrollmentInput;
+    readonly deactivateExisting: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): StepUpEnrollResponse {
-    const deactivateExisting = input.deactivateExisting ?? true;
-    const canonicalParams = {
-      factorType: input.factor.factorType,
-      label: input.factor.label.trim(),
-      deactivateExisting,
-    };
+    if (typeof input.deactivateExisting !== 'boolean') {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'deactivateExisting must be explicitly specified as a boolean',
+        { field: 'deactivateExisting' },
+      );
+    }
 
-    this.verifyOperationStepUp({
+    const trimmedLabel = input.factor.label.trim();
+    if (trimmedLabel.length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'Step-up factor label must not be empty', {
+        field: 'label',
+      });
+    }
+
+    let canonicalParams: Record<string, unknown>;
+    if (input.factor.factorType === 'passkey') {
+      const parsedSpki = parseAndValidatePasskeySpki(
+        input.factor.publicKeySpkiBase64,
+        input.factor.coseAlgorithm,
+      );
+      const normalizedRpId = validatePasskeyRpId(input.factor.rpId, this.passkeyAllowedRpIds);
+      canonicalParams = {
+        ...computePasskeyEnrollCanonicalParams({
+          label: trimmedLabel,
+          deactivateExisting: input.deactivateExisting,
+          credentialId: input.factor.credentialId,
+          rpId: normalizedRpId,
+          coseAlgorithm: input.factor.coseAlgorithm,
+          publicKeySpkiSha256: parsedSpki.spkiSha256Hex,
+        }),
+      };
+    } else {
+      canonicalParams = {
+        factorType: input.factor.factorType,
+        label: trimmedLabel,
+        deactivateExisting: input.deactivateExisting,
+      };
+    }
+
+    const verified = this.verifyOperationStepUp({
       operation: 'stepup:enroll',
       params: canonicalParams,
       stepUp: input.stepUp,
     });
 
-    const prepared = prepareFactorEnrollment(input.factor);
+    const prepared =
+      input.factor.factorType === 'passkey'
+        ? this.prepareAndVerifyPasskeyEnrollment(input.factor)
+        : prepareNonPasskeyEnrollment(input.factor);
+
     const enrolled = this.store.stepUp.enrollFactor({
       factorType: input.factor.factorType,
-      label: input.factor.label.trim(),
+      label: trimmedLabel,
       metadata: prepared.metadata,
-      deactivateExisting,
+      deactivateExisting: input.deactivateExisting,
     });
 
+    const publicView = toPublicFactorView(enrolled);
+
     this.store.audit.append({
-      severity: 'info',
+      severity: 'high',
       eventType: 'stepup_factor_enrolled',
       actorType: 'owner',
       actorId: 'owner',
@@ -539,16 +1464,208 @@ export class BrokerStepUpService {
         factorId: enrolled.id,
         factorType: enrolled.factorType,
         label: enrolled.label,
-        deactivateExisting,
+        deactivateExisting: input.deactivateExisting,
+        approverAcr: verified.achievedAcr,
+        verifierFactorId: verified.factorId,
+        verifierFactorType: verified.factorType,
+        verifierMethod: verified.method,
+        ...(publicView.publicKeySpkiSha256 !== undefined
+          ? { publicKeySpkiSha256: publicView.publicKeySpkiSha256 }
+          : {}),
       },
     });
 
+    const fingerprintNote =
+      publicView.publicKeySpkiSha256 !== undefined
+        ? ` fingerprint=${publicView.publicKeySpkiSha256.slice(0, 16)}`
+        : '';
+    void this.sendBestEffortSelfChatNotice(
+      `[wa-mcp-gateway security] Step-up factor enrolled: type=${enrolled.factorType} label="${sanitizeSummaryText(enrolled.label, 64)}"${fingerprintNote} deactivateExisting=${String(input.deactivateExisting)}`,
+    );
+
     return {
-      factor: toPublicFactorView(enrolled),
+      factor: publicView,
       ...(prepared.totpProvisioning !== undefined
         ? { totpProvisioning: prepared.totpProvisioning }
         : {}),
     };
+  }
+
+  /**
+   * Step-up-gated factor revocation (`POST /owner/stepup/factors/:id/revoke`, M9).
+   * Refuses revoking the last active factor with `ERR_VALIDATION`.
+   */
+  public revokeFactorWithStepUp(input: {
+    readonly factorId: string;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): { readonly factor: StepUpFactorPublicView } {
+    this.assertEnrolled();
+
+    const verified = this.verifyOperationStepUp({
+      operation: 'stepup:revoke',
+      params: { factorId: input.factorId },
+      stepUp: input.stepUp,
+    });
+
+    const revoked = this.store.stepUp.revokeFactor(input.factorId);
+    const publicView = toPublicFactorView(revoked);
+
+    this.store.audit.append({
+      severity: 'high',
+      eventType: 'stepup_factor_revoked',
+      actorType: 'owner',
+      actorId: 'owner',
+      metadata: {
+        factorId: revoked.id,
+        factorType: revoked.factorType,
+        label: revoked.label,
+        approverAcr: verified.achievedAcr,
+        verifierFactorId: verified.factorId,
+        verifierFactorType: verified.factorType,
+        verifierMethod: verified.method,
+        ...(publicView.publicKeySpkiSha256 !== undefined
+          ? { publicKeySpkiSha256: publicView.publicKeySpkiSha256 }
+          : {}),
+      },
+    });
+
+    const fingerprintNote =
+      publicView.publicKeySpkiSha256 !== undefined
+        ? ` fingerprint=${publicView.publicKeySpkiSha256.slice(0, 16)}`
+        : '';
+    void this.sendBestEffortSelfChatNotice(
+      `[wa-mcp-gateway security] Step-up factor revoked: type=${revoked.factorType} label="${sanitizeSummaryText(revoked.label, 64)}"${fingerprintNote}`,
+    );
+
+    return { factor: publicView };
+  }
+
+  private prepareAndVerifyPasskeyEnrollment(input: BrokerPasskeyEnrollmentInput): {
+    readonly metadata: Record<string, unknown>;
+    readonly totpProvisioning?: undefined;
+  } {
+    if (input.label.trim().length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'Step-up factor label must not be empty', {
+        field: 'label',
+      });
+    }
+    if (input.credentialId.trim().length === 0) {
+      throw new GatewayError('ERR_VALIDATION', 'Passkey credentialId must not be empty', {
+        field: 'credentialId',
+      });
+    }
+
+    const parsedSpki = parseAndValidatePasskeySpki(input.publicKeySpkiBase64, input.coseAlgorithm);
+    const normalizedRpId = validatePasskeyRpId(input.rpId, this.passkeyAllowedRpIds);
+
+    let effectiveAllowedOrigins: readonly string[] = this.passkeyAllowedOrigins;
+    if (input.allowedOrigins !== undefined && input.allowedOrigins.length > 0) {
+      const requested = normalizeExactOriginList(input.allowedOrigins);
+      for (const origin of requested) {
+        if (!this.passkeyAllowedOrigins.includes(origin)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Passkey allowedOrigin '${origin}' is not permitted by broker passkeyAllowedOrigins`,
+            { field: 'allowedOrigins' },
+          );
+        }
+      }
+      effectiveAllowedOrigins = requested;
+    }
+
+    // Consume single-use PoP challenge and verify assertion with submitted SPKI (C3, R12).
+    const pop = this.store.stepUp.consumePopChallenge({
+      id: input.popAssertion.popChallengeId,
+      expectedPublicKeySpkiSha256: parsedSpki.spkiSha256Hex,
+      expectedRpId: normalizedRpId,
+    });
+
+    const expectedPopChallenge = computeWebAuthnPopChallenge(
+      pop.id,
+      pop.nonce,
+      pop.publicKeySpkiSha256,
+    );
+
+    const popVerified = verifyWebAuthnAssertion({
+      assertion: {
+        rawId: input.popAssertion.rawId,
+        clientDataJSON: input.popAssertion.clientDataJSON,
+        authenticatorData: input.popAssertion.authenticatorData,
+        signature: input.popAssertion.signature,
+        ...(input.popAssertion.userHandle !== undefined
+          ? { userHandle: input.popAssertion.userHandle }
+          : {}),
+      },
+      expectedCredentialId: input.credentialId,
+      expectedChallenge: expectedPopChallenge,
+      expectedRpId: normalizedRpId,
+      allowedOrigins: effectiveAllowedOrigins,
+      publicKeySpkiBase64: input.publicKeySpkiBase64,
+      coseAlgorithm: input.coseAlgorithm,
+      storedSignCount: 0,
+      requireDeviceBound: this.requireDeviceBoundPasskey,
+    });
+
+    return {
+      metadata: {
+        credentialId: input.credentialId,
+        rpId: normalizedRpId,
+        coseAlgorithm: input.coseAlgorithm,
+        publicKeySpkiBase64: input.publicKeySpkiBase64,
+        publicKeySpkiSha256: parsedSpki.spkiSha256Hex,
+        signCount: popVerified.newSignCount,
+        backupEligible: popVerified.backupEligible,
+        backupState: popVerified.backupState,
+        transports: input.transports !== undefined ? [...input.transports] : [],
+        allowedOrigins: [...effectiveAllowedOrigins],
+      },
+    };
+  }
+
+  private resolveCanonicalOperationParams(operation: StepUpGatedOp, params: unknown): unknown {
+    if (
+      operation === 'outbox:approve' &&
+      typeof params === 'object' &&
+      params !== null &&
+      !Array.isArray(params)
+    ) {
+      const rec = params as Record<string, unknown>;
+      if (
+        typeof rec.outboxId === 'string' &&
+        rec.outboxId.length > 0 &&
+        rec.aliasId === undefined &&
+        rec.action === undefined &&
+        rec.payloadSha256 === undefined
+      ) {
+        const outbox = this.store.outbox.getById(rec.outboxId);
+        if (outbox !== null) {
+          return {
+            outboxId: outbox.id,
+            aliasId: outbox.aliasId,
+            action: outbox.action,
+            payloadSha256: canonicalSha256Hex(outbox.payload),
+          };
+        }
+      }
+    }
+    return params;
+  }
+
+  private consumeOobChallengeRateLimit(nowMs: number): void {
+    const cutoff = nowMs - OOB_CHALLENGE_RATE_LIMIT_WINDOW_MS;
+    while (
+      this.oobChallengeTimestamps.length > 0 &&
+      (this.oobChallengeTimestamps[0] ?? 0) <= cutoff
+    ) {
+      this.oobChallengeTimestamps.shift();
+    }
+    if (this.oobChallengeTimestamps.length >= OOB_CHALLENGE_RATE_LIMIT_MAX) {
+      throw new GatewayError(
+        'ERR_RATE_LIMITED',
+        `Self-chat OOB step-up challenge rate limit exceeded (max ${OOB_CHALLENGE_RATE_LIMIT_MAX} per 10 minutes)`,
+      );
+    }
+    this.oobChallengeTimestamps.push(nowMs);
   }
 
   private resolveActiveFactor(factorId?: string): StepUpFactorRecord {
@@ -560,6 +1677,10 @@ export class BrokerStepUpService {
       return factor;
     }
     const active = this.store.stepUp.listActiveFactors();
+    const passkey = active.find((f) => f.factorType === 'passkey');
+    if (passkey !== undefined) {
+      return passkey;
+    }
     const first = active[0];
     if (first === undefined) {
       throw new GatewayError('ERR_STEP_UP_NOT_ENROLLED');
@@ -590,5 +1711,35 @@ export class BrokerStepUpService {
       );
     }
     return linked;
+  }
+
+  private async sendBestEffortSelfChatNotice(text: string): Promise<void> {
+    try {
+      const accounts = this.store.accounts.list();
+      const linked = accounts.find(
+        (a) =>
+          a.slotId !== null &&
+          this.slotRpc.isSlotOnline(a.slotId) &&
+          (a.pnJid !== null || a.lidJid !== null),
+      );
+      if (!linked?.slotId) {
+        return;
+      }
+      const selfJid = linked.pnJid ?? linked.lidJid;
+      if (selfJid === null) {
+        return;
+      }
+      await this.slotRpc.sendText(linked.slotId, {
+        outboxId: `oob_notice_${randomBytes(8).toString('hex')}`,
+        messageId: generateBaileysMessageId(),
+        recipientJid: selfJid,
+        text,
+      });
+    } catch (err) {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : 'unknown' },
+        'Best-effort OOB self-chat security notice failed',
+      );
+    }
   }
 }

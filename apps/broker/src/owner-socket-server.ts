@@ -5,21 +5,31 @@ import {
   AccountRoleSchema,
   AccountStatusSchema,
   AliasTypeSchema,
+  BlacklistScopeSchema,
+  ElevationActionSchema,
+  ElevationRateLimitSchema,
+  ElevationTargetModeSchema,
   GatewayError,
   MandateApprovalModeSchema,
   OutboxStatusSchema,
   OwnerAccountUpdateBodySchema,
+  OwnerBatchStepUpBodySchema,
   OwnerGroupCreateBodySchema,
   OwnerMandateCreateBodySchema,
   OwnerMandateRenewBodySchema,
   OwnerStepUpCredentialSchema,
+  PermissionTierSchema,
   PolicyProfileSchema,
   TokenScopeSchema,
+  WebAuthnAssertionSchema,
+  WebAuthnCoseAlgorithmSchema,
+  WebAuthnPopAssertionSchema,
 } from '@wa-mcp-gateway/core-contracts';
 import { STEP_UP_GATED_OPS } from '@wa-mcp-gateway/policy-guard';
 import { z } from 'zod';
 import type { AccountLinkStreamEvent, BrokerCore } from './broker-core.js';
 import { parsePositiveIntQuery, readJsonBody, sendErrorResponse, sendJson } from './http-utils.js';
+import { isOwnerHttpBridgeRequest } from './owner-http-bridge.js';
 
 export const DEFAULT_OWNER_SOCKET_PATH = '/run/wa-gateway/owner.sock';
 
@@ -41,6 +51,17 @@ const FactorEnrollSchema = z.discriminatedUnion('factorType', [
     label: z.string().min(1).max(128),
     passphrase: z.string().min(1),
   }),
+  z.strictObject({
+    factorType: z.literal('passkey'),
+    label: z.string().min(1).max(128),
+    credentialId: z.string().min(1),
+    rpId: z.string().min(1).max(255),
+    coseAlgorithm: WebAuthnCoseAlgorithmSchema,
+    publicKeySpkiBase64: z.string().min(1),
+    transports: z.array(z.string().min(1).max(64)).max(16).optional(),
+    popAssertion: WebAuthnPopAssertionSchema,
+    allowedOrigins: z.array(z.string().min(1)).max(16).optional(),
+  }),
 ]);
 
 const OwnerInitBodySchema = z.strictObject({
@@ -56,9 +77,16 @@ const OwnerChallengeBodySchema = z.strictObject({
   accountId: z.string().min(1).optional(),
 });
 
+const OwnerPasskeyPopChallengeBodySchema = z.strictObject({
+  publicKeySpkiBase64: z.string().min(1).optional(),
+  publicKeySpkiSha256: z.string().min(1).optional(),
+  coseAlgorithm: WebAuthnCoseAlgorithmSchema.optional(),
+  rpId: z.string().min(1).max(255),
+});
+
 const OwnerEnrollFactorBodySchema = z.strictObject({
   factor: FactorEnrollSchema,
-  deactivateExisting: z.boolean().optional(),
+  deactivateExisting: z.boolean(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -75,6 +103,7 @@ const OwnerAccountIdentityBodySchema = z.strictObject({
   pnJid: z.string().min(1).nullable().optional(),
   lidJid: z.string().min(1).nullable().optional(),
   status: AccountStatusSchema.optional(),
+  stepUp: StepUpCredentialSchema.optional(),
 });
 
 const OwnerAccountLinkBodySchema = z.strictObject({
@@ -134,6 +163,40 @@ const OwnerTokenIssueBodySchema = z.strictObject({
   readAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   replacesTokenId: z.string().min(1).optional(),
+  permissionTier: PermissionTierSchema.nullable().optional(),
+  revealTokens: z.boolean().optional(),
+  stepUp: StepUpCredentialSchema.optional(),
+});
+
+const OwnerTokenTierUpdateBodySchema = z.strictObject({
+  permissionTier: PermissionTierSchema,
+  stepUp: StepUpCredentialSchema.optional(),
+});
+
+const OwnerBlacklistAddBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1).nullable().optional(),
+  aliasId: z.string().min(1).nullable().optional(),
+  jids: z.array(z.string().min(1)).optional(),
+  scope: BlacklistScopeSchema,
+  reason: z.string().max(256).optional(),
+  purge: z.boolean().optional(),
+  stepUp: StepUpCredentialSchema.optional(),
+});
+
+const OwnerElevationGrantBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  tokenId: z.string().min(1),
+  actions: z.array(ElevationActionSchema).min(1),
+  targetMode: ElevationTargetModeSchema.optional(),
+  aliasIds: z.array(z.string().min(1)).optional(),
+  budgetTotal: z.number().int().min(1).max(100),
+  rateLimit: ElevationRateLimitSchema.nullable().optional(),
+  approvalMode: MandateApprovalModeSchema.optional(),
+  reason: z.string().min(1).max(256),
+  expiresAt: z.string().min(1),
+  allowMultiAliasPersonal: z.boolean().optional(),
+  allowUnthrottledPersonal: z.boolean().optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -173,9 +236,16 @@ const POLICY_ACCOUNT_REGEX = /^\/owner\/policies\/([^/]+)$/;
 const MANDATE_RENEW_REGEX = /^\/owner\/mandates\/([^/]+)\/renew$/;
 const MANDATE_REVOKE_REGEX = /^\/owner\/mandates\/([^/]+)\/revoke$/;
 const TOKEN_REVOKE_REGEX = /^\/owner\/tokens\/([^/]+)\/revoke$/;
+const TOKEN_TIER_REGEX = /^\/owner\/tokens\/([^/]+)\/tier$/;
 const OUTBOX_APPROVE_REGEX = /^\/owner\/outbox\/([^/]+)\/approve$/;
 const OUTBOX_REJECT_REGEX = /^\/owner\/outbox\/([^/]+)\/reject$/;
 const OUTBOX_RESOLVE_REGEX = /^\/owner\/outbox\/([^/]+)\/resolve$/;
+const BLACKLIST_REVOKE_REGEX = /^\/owner\/blacklists\/([^/]+)\/revoke$/;
+const ELEVATION_REVOKE_REGEX = /^\/owner\/elevations\/([^/]+)\/revoke$/;
+const BATCH_ID_REGEX = /^\/owner\/batch\/([^/]+)$/;
+const STEPUP_CHALLENGE_ID_REGEX = /^\/owner\/stepup\/challenges\/([^/]+)$/;
+const STEPUP_CHALLENGE_ASSERT_REGEX = /^\/owner\/stepup\/challenges\/([^/]+)\/assert$/;
+const STEPUP_FACTOR_REVOKE_REGEX = /^\/owner\/stepup\/factors\/([^/]+)\/revoke$/;
 
 /**
  * Owner Plane Unix domain socket server (`/run/wa-gateway/owner.sock`, mode `0600`).
@@ -261,8 +331,11 @@ export class OwnerSocketServer {
         return;
       }
 
-      // POST /owner/stepup/challenge
-      if (method === 'POST' && pathname === '/owner/stepup/challenge') {
+      // POST /owner/stepup/challenge (and V1.3 alias POST /owner/stepup/challenges)
+      if (
+        method === 'POST' &&
+        (pathname === '/owner/stepup/challenge' || pathname === '/owner/stepup/challenges')
+      ) {
         const body = OwnerChallengeBodySchema.parse(
           await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
         );
@@ -277,6 +350,55 @@ export class OwnerSocketServer {
         return;
       }
 
+      // GET /owner/stepup/challenges/:id
+      if (method === 'GET') {
+        const challengeMatch = STEPUP_CHALLENGE_ID_REGEX.exec(pathname);
+        if (challengeMatch?.[1] !== undefined) {
+          const challengeId = decodeURIComponent(challengeMatch[1]);
+          sendJson(res, 200, this.core.ownerGetStepUpChallengeDetails(challengeId));
+          return;
+        }
+      }
+
+      // POST /owner/stepup/challenges/:id/assert
+      if (method === 'POST') {
+        const assertMatch = STEPUP_CHALLENGE_ASSERT_REGEX.exec(pathname);
+        if (assertMatch?.[1] !== undefined) {
+          const challengeId = decodeURIComponent(assertMatch[1]);
+          const body = WebAuthnAssertionSchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+          );
+          sendJson(res, 200, this.core.ownerAssertStepUpChallenge(challengeId, body));
+          return;
+        }
+      }
+
+      // POST /owner/stepup/passkey/enroll-challenge
+      if (method === 'POST' && pathname === '/owner/stepup/passkey/enroll-challenge') {
+        const body = OwnerPasskeyPopChallengeBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const result = this.core.ownerCreatePasskeyPopChallenge({
+          ...(body.publicKeySpkiBase64 !== undefined
+            ? { publicKeySpkiBase64: body.publicKeySpkiBase64 }
+            : {}),
+          ...(body.publicKeySpkiSha256 !== undefined
+            ? { publicKeySpkiSha256: body.publicKeySpkiSha256 }
+            : {}),
+          ...(body.coseAlgorithm !== undefined ? { coseAlgorithm: body.coseAlgorithm } : {}),
+          rpId: body.rpId,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /owner/stepup/factors
+      if (method === 'GET' && pathname === '/owner/stepup/factors') {
+        const includeRevoked = url.searchParams.get('includeRevoked') === 'true';
+        sendJson(res, 200, { factors: this.core.ownerListStepUpFactors(includeRevoked) });
+        return;
+      }
+
       // POST /owner/stepup/enroll
       if (method === 'POST' && pathname === '/owner/stepup/enroll') {
         const body = OwnerEnrollFactorBodySchema.parse(
@@ -284,13 +406,28 @@ export class OwnerSocketServer {
         );
         const result = this.core.ownerEnrollStepUpFactor({
           factor: body.factor,
-          ...(body.deactivateExisting !== undefined
-            ? { deactivateExisting: body.deactivateExisting }
-            : {}),
+          deactivateExisting: body.deactivateExisting,
           stepUp: body.stepUp,
         });
         sendJson(res, 200, result);
         return;
+      }
+
+      // POST /owner/stepup/factors/:id/revoke
+      if (method === 'POST') {
+        const factorRevokeMatch = STEPUP_FACTOR_REVOKE_REGEX.exec(pathname);
+        if (factorRevokeMatch?.[1] !== undefined) {
+          const factorId = decodeURIComponent(factorRevokeMatch[1]);
+          const body = OwnerStepUpOnlyBodySchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES, true),
+          );
+          const result = this.core.ownerRevokeStepUpFactor({
+            factorId,
+            stepUp: body.stepUp,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
       }
 
       // POST /owner/accounts
@@ -328,6 +465,13 @@ export class OwnerSocketServer {
             accountId,
             ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
             ...(body.role !== undefined ? { role: body.role } : {}),
+            ...(body.readMode !== undefined ? { readMode: body.readMode } : {}),
+            ...(body.allowUnresolvedLidAutoAlias !== undefined
+              ? { allowUnresolvedLidAutoAlias: body.allowUnresolvedLidAutoAlias }
+              : {}),
+            ...(body.purgeAutoAliases !== undefined
+              ? { purgeAutoAliases: body.purgeAutoAliases }
+              : {}),
             stepUp: body.stepUp,
           });
           sendJson(res, 200, { account });
@@ -376,6 +520,7 @@ export class OwnerSocketServer {
             ...(body.pnJid !== undefined ? { pnJid: body.pnJid } : {}),
             ...(body.lidJid !== undefined ? { lidJid: body.lidJid } : {}),
             ...(body.status !== undefined ? { status: body.status } : {}),
+            stepUp: body.stepUp,
           });
           sendJson(res, 200, { account });
           return;
@@ -630,6 +775,11 @@ export class OwnerSocketServer {
           ...(body.replacesTokenId !== undefined
             ? { replacesTokenId: body.replacesTokenId }
             : {}),
+          ...(body.permissionTier !== undefined
+            ? { permissionTier: body.permissionTier }
+            : {}),
+          ...(body.revealTokens !== undefined ? { revealTokens: body.revealTokens } : {}),
+          viaOwnerHttpBridge: isOwnerHttpBridgeRequest(req),
           stepUp: body.stepUp,
         });
         sendJson(res, 201, issued);
@@ -642,12 +792,164 @@ export class OwnerSocketServer {
         return;
       }
 
+      // POST /owner/tokens/:id/tier
+      if (method === 'POST') {
+        const tierMatch = TOKEN_TIER_REGEX.exec(pathname);
+        if (tierMatch?.[1] !== undefined) {
+          const tokenId = decodeURIComponent(tierMatch[1]);
+          const body = OwnerTokenTierUpdateBodySchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+          );
+          const result = this.core.ownerUpdateTokenTier({
+            tokenId,
+            permissionTier: body.permissionTier,
+            stepUp: body.stepUp,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+
       // POST /owner/tokens/:id/revoke
       if (method === 'POST') {
         const revMatch = TOKEN_REVOKE_REGEX.exec(pathname);
         if (revMatch?.[1] !== undefined) {
           const tokenId = decodeURIComponent(revMatch[1]);
           sendJson(res, 200, { token: this.core.ownerRevokeToken(tokenId) });
+          return;
+        }
+      }
+
+      // GET /owner/blacklists
+      if (method === 'GET' && pathname === '/owner/blacklists') {
+        const accountId = url.searchParams.get('accountId') ?? undefined;
+        const tokenIdRaw = url.searchParams.get('tokenId');
+        const tokenId =
+          tokenIdRaw === null ? undefined : tokenIdRaw === 'null' ? null : tokenIdRaw;
+        const scopeRaw = url.searchParams.get('scope') ?? undefined;
+        const scope = scopeRaw !== undefined ? BlacklistScopeSchema.parse(scopeRaw) : undefined;
+        const includeRevoked = url.searchParams.get('includeRevoked') === 'true';
+        const blacklists = this.core.ownerListBlacklists({
+          ...(accountId !== undefined ? { accountId } : {}),
+          ...(tokenId !== undefined ? { tokenId } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          includeRevoked,
+        });
+        sendJson(res, 200, { blacklists });
+        return;
+      }
+
+      // POST /owner/blacklists
+      if (method === 'POST' && pathname === '/owner/blacklists') {
+        const body = OwnerBlacklistAddBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const result = this.core.ownerAddBlacklist({
+          accountId: body.accountId,
+          ...(body.tokenId !== undefined ? { tokenId: body.tokenId } : {}),
+          ...(body.aliasId !== undefined ? { aliasId: body.aliasId } : {}),
+          ...(body.jids !== undefined ? { jids: body.jids } : {}),
+          scope: body.scope,
+          ...(body.reason !== undefined ? { reason: body.reason } : {}),
+          ...(body.purge !== undefined ? { purge: body.purge } : {}),
+          stepUp: body.stepUp,
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      // POST /owner/blacklists/:id/revoke
+      if (method === 'POST') {
+        const blkRevMatch = BLACKLIST_REVOKE_REGEX.exec(pathname);
+        if (blkRevMatch?.[1] !== undefined) {
+          const blacklistId = decodeURIComponent(blkRevMatch[1]);
+          const body = OwnerStepUpOnlyBodySchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES, true),
+          );
+          const blacklist = this.core.ownerRevokeBlacklist({
+            blacklistId,
+            stepUp: body.stepUp,
+          });
+          sendJson(res, 200, { blacklist });
+          return;
+        }
+      }
+
+      // GET /owner/elevations
+      if (method === 'GET' && pathname === '/owner/elevations') {
+        const accountId = url.searchParams.get('accountId') ?? undefined;
+        const tokenId = url.searchParams.get('tokenId') ?? undefined;
+        const includeInactive = url.searchParams.get('includeInactive') !== 'false';
+        const elevations = this.core.ownerListElevations({
+          ...(accountId !== undefined ? { accountId } : {}),
+          ...(tokenId !== undefined ? { tokenId } : {}),
+          includeInactive,
+        });
+        sendJson(res, 200, { elevations });
+        return;
+      }
+
+      // POST /owner/elevations
+      if (method === 'POST' && pathname === '/owner/elevations') {
+        const body = OwnerElevationGrantBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const result = this.core.ownerGrantElevation({
+          accountId: body.accountId,
+          tokenId: body.tokenId,
+          actions: body.actions,
+          ...(body.targetMode !== undefined ? { targetMode: body.targetMode } : {}),
+          ...(body.aliasIds !== undefined ? { aliasIds: body.aliasIds } : {}),
+          budgetTotal: body.budgetTotal,
+          ...(body.rateLimit !== undefined ? { rateLimit: body.rateLimit } : {}),
+          ...(body.approvalMode !== undefined ? { approvalMode: body.approvalMode } : {}),
+          reason: body.reason,
+          expiresAt: body.expiresAt,
+          ...(body.allowMultiAliasPersonal !== undefined
+            ? { allowMultiAliasPersonal: body.allowMultiAliasPersonal }
+            : {}),
+          ...(body.allowUnthrottledPersonal !== undefined
+            ? { allowUnthrottledPersonal: body.allowUnthrottledPersonal }
+            : {}),
+          stepUp: body.stepUp,
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      // POST /owner/elevations/:id/revoke (ungated kill-switch)
+      if (method === 'POST') {
+        const elvRevMatch = ELEVATION_REVOKE_REGEX.exec(pathname);
+        if (elvRevMatch?.[1] !== undefined) {
+          const grantId = decodeURIComponent(elvRevMatch[1]);
+          const elevation = this.core.ownerRevokeElevation(grantId);
+          sendJson(res, 200, { elevation });
+          return;
+        }
+      }
+
+      // POST /owner/batch
+      if (method === 'POST' && pathname === '/owner/batch') {
+        const body = OwnerBatchStepUpBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        const result = this.core.ownerExecuteBatch({
+          ...(body.batchId !== undefined ? { batchId: body.batchId } : {}),
+          operations: body.operations,
+          ...(body.revealTokens !== undefined ? { revealTokens: body.revealTokens } : {}),
+          viaOwnerHttpBridge: isOwnerHttpBridgeRequest(req),
+          stepUp: body.stepUp,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /owner/batch/:id
+      if (method === 'GET') {
+        const batchMatch = BATCH_ID_REGEX.exec(pathname);
+        if (batchMatch?.[1] !== undefined) {
+          const batchId = decodeURIComponent(batchMatch[1]);
+          sendJson(res, 200, { batch: this.core.ownerGetBatchExecution(batchId) });
           return;
         }
       }
