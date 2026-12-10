@@ -533,7 +533,7 @@ function parseOptionalQuotedMessageId(value: unknown): string | undefined {
   return value;
 }
 
-function toNumericTimestamp(value: unknown): number | undefined {
+export function toNumericTimestamp(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return value;
   }

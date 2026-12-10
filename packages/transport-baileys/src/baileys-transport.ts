@@ -15,6 +15,7 @@ import {
   TransportCreateGroupInputSchema,
   TransportCreateGroupResultSchema,
   TransportDownloadMediaInputSchema,
+  TransportFetchHistoryInputSchema,
   TransportSendMediaPayloadSchema,
   TransportSendMenuReplyInputSchema,
   TransportSendTextInputSchema,
@@ -29,6 +30,9 @@ import {
   type TransportCreateGroupResult,
   type TransportDownloadMediaInput,
   type TransportDownloadedMedia,
+  type TransportFetchHistoryInput,
+  type TransportFetchHistoryResult,
+  type TransportInboundMessageEventPayload,
   type TransportKnownChatItem,
   type TransportOutboxSeenResult,
   type TransportPushEvent,
@@ -44,10 +48,12 @@ import makeWASocket, {
   fetchLatestWaWebVersion,
   generateWAMessage,
   generateWAMessageFromContent,
+  jidNormalizedUser,
   normalizeMessageContent,
   proto,
   type AnyMessageContent,
   type BaileysEventEmitter,
+  type BaileysEventMap,
   type BinaryNode,
   type Chat,
   type ChatUpdate,
@@ -59,6 +65,7 @@ import makeWASocket, {
   type UserFacingSocketConfig,
   type WAMediaUploadFunction,
   type WAMessage,
+  type WAMessageKey,
   type WAVersion,
 } from 'baileys';
 import type { Logger } from 'pino';
@@ -73,6 +80,7 @@ import {
   mapInboundWAMessage,
   mapMessageUpdateToReceipt,
   mapUserReceiptUpdateToReceipt,
+  toNumericTimestamp,
   type KnownChatNameCache,
 } from './inbound-mapper.js';
 import {
@@ -101,6 +109,11 @@ export interface BaileysSocketLike {
   readonly ev: Pick<BaileysEventEmitter, 'on' | 'off'>;
   readonly ws?: { readonly isOpen?: boolean };
   readonly user?: { readonly id?: string; readonly lid?: string };
+  readonly signalRepository?: {
+    readonly lidMapping?: {
+      getPNsForLIDs?(lids: string[]): Promise<{ lid: string; pn: string }[] | null>;
+    };
+  };
   readonly waUploadToServer?: WAMediaUploadFunction;
   relayMessage(
     jid: string,
@@ -110,6 +123,11 @@ export interface BaileysSocketLike {
   sendNode?(frame: BinaryNode): Promise<void>;
   requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
   groupCreate?(subject: string, participants: string[]): Promise<GroupMetadata>;
+  fetchMessageHistory?(
+    count: number,
+    oldestMsgKey: WAMessageKey,
+    oldestMsgTimestamp: number,
+  ): Promise<string>;
   updateMediaMessage?(message: WAMessage): Promise<WAMessage>;
   end(error: Error | undefined): Promise<void> | void;
 }
@@ -157,6 +175,10 @@ export interface BaileysTransportConfig {
   readonly cancelReconnect?: (handle: TimerHandle) => void;
   readonly scheduleConnectTimeout?: (fn: () => void, delayMs: number) => TimerHandle;
   readonly cancelConnectTimeout?: (handle: TimerHandle) => void;
+  /** Settle window after an ON_DEMAND history batch before resolving a fetch (default 1500ms). */
+  readonly historyFetchSettleMs?: number;
+  /** Overall cap for one ON_DEMAND history fetch; resolves with what arrived (default 30000ms). */
+  readonly historyFetchTimeoutMs?: number;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
@@ -167,6 +189,8 @@ const DEFAULT_RELAY_TIMEOUT_MS = 30_000;
 const DEFAULT_WA_VERSION_FETCH_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
 const DEFAULT_MAX_KNOWN_CHAT_CACHE_SIZE = 2_000;
+const DEFAULT_HISTORY_FETCH_SETTLE_MS = 1_500;
+const DEFAULT_HISTORY_FETCH_TIMEOUT_MS = 30_000;
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -385,6 +409,205 @@ function tryNormalizeJid(raw: string | null | undefined): string | undefined {
   }
 }
 
+function addAcceptedJid(acceptedJids: Set<string>, jid: string | null | undefined): void {
+  if (typeof jid !== 'string' || jid.length === 0) {
+    return;
+  }
+  acceptedJids.add(jid);
+  const normalized = tryNormalizeJid(jid);
+  if (normalized !== undefined) {
+    acceptedJids.add(normalized);
+  }
+}
+
+function isAcceptedJid(jid: string | null | undefined, acceptedJids: ReadonlySet<string>): boolean {
+  if (typeof jid !== 'string' || jid.length === 0) {
+    return false;
+  }
+  if (acceptedJids.has(jid)) {
+    return true;
+  }
+  const normalized = tryNormalizeJid(jid);
+  return normalized !== undefined && acceptedJids.has(normalized);
+}
+
+function messageBelongsToJids(msg: WAMessage, acceptedJids: ReadonlySet<string>): boolean {
+  return (
+    isAcceptedJid(msg.key.remoteJid, acceptedJids) ||
+    isAcceptedJid(msg.key.remoteJidAlt, acceptedJids)
+  );
+}
+
+interface HistorySyncChatIdentity {
+  id?: string | null;
+  pnJid?: string | null;
+  lidJid?: string | null;
+}
+
+function readChatIdentityCandidates(chat: Chat): readonly (string | null | undefined)[] {
+  const identity = chat as unknown as HistorySyncChatIdentity;
+  return [identity.id, identity.pnJid, identity.lidJid];
+}
+
+function expandAcceptedJidsFromChats(
+  acceptedJids: Set<string>,
+  chats: BaileysEventMap['messaging-history.set']['chats'],
+): void {
+  for (const chat of chats) {
+    const candidates = readChatIdentityCandidates(chat);
+    const matches = candidates.some((candidate) => isAcceptedJid(candidate, acceptedJids));
+    if (!matches) {
+      continue;
+    }
+    for (const candidate of candidates) {
+      addAcceptedJid(acceptedJids, candidate);
+    }
+  }
+}
+
+function resolvePnJidForAcceptedMessage(
+  msg: WAMessage,
+  acceptedJids: ReadonlySet<string>,
+  chats: BaileysEventMap['messaging-history.set']['chats'],
+): string | undefined {
+  const remoteJid = msg.key.remoteJid;
+  const remoteJidAlt = msg.key.remoteJidAlt;
+  if (typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0) {
+    return undefined;
+  }
+  if (typeof remoteJid !== 'string' || remoteJid.length === 0) {
+    return undefined;
+  }
+  for (const chat of chats) {
+    const identity = chat as unknown as HistorySyncChatIdentity;
+    const candidates = [identity.id, identity.pnJid, identity.lidJid];
+    const matchesMessage = candidates.some((candidate) => candidate === remoteJid);
+    const matchesAccepted = candidates.some((candidate) => isAcceptedJid(candidate, acceptedJids));
+    if (!matchesMessage || !matchesAccepted) {
+      continue;
+    }
+    const pnJid = identity.pnJid;
+    if (typeof pnJid === 'string' && pnJid.length > 0 && pnJid !== remoteJid) {
+      return pnJid;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Sort key (epoch ms) for a history `messageTimestamp`, using the same conversion as the
+ * inbound mapper: values over 1e12 are already milliseconds, anything else is unix seconds.
+ * Messages with no usable timestamp get the mapper's current-time stamp, so they sort last.
+ */
+function historyMessageSortKeyMs(value: unknown): number {
+  const raw = toNumericTimestamp(value);
+  if (raw === undefined || raw <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  return raw > 1e12 ? raw : raw * 1000;
+}
+
+/**
+ * Whether a link-time history message can be emitted. Messages without a key/remoteJid are
+ * skipped (history payloads are best-effort), as are status broadcasts and newsletters, which
+ * can never be registered chats.
+ */
+function isEmittableLinkTimeMessage(msg: WAMessage): boolean {
+  const remoteJid = (msg as { key?: { remoteJid?: unknown } }).key?.remoteJid;
+  if (typeof remoteJid !== 'string' || remoteJid.length === 0) {
+    return false;
+  }
+  return remoteJid !== 'status@broadcast' && !remoteJid.endsWith('@newsletter');
+}
+
+/** The LID of a LID-keyed message that has no `remoteJidAlt` yet, else undefined. */
+function lidNeedingPnAlt(msg: WAMessage): string | undefined {
+  const { remoteJid, remoteJidAlt } = msg.key;
+  if (typeof remoteJid !== 'string' || !remoteJid.endsWith('@lid')) {
+    return undefined;
+  }
+  return typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0 ? undefined : remoteJid;
+}
+
+/**
+ * Builds the LID -> phone-number JID map for one link-time batch, once per batch.
+ * Priority: the socket's stored `signalRepository.lidMapping` (normalized with
+ * `jidNormalizedUser` to strip device suffixes), then `payload.lidPnMappings`, then the
+ * matching chat's `pnJid`. Baileys consolidates history chunks and can drop `lidPnMappings`
+ * from the delivered payload, so the stored mapping is the primary source.
+ */
+async function resolveLinkTimePnJidMap(
+  sock: BaileysSocketLike,
+  payload: BaileysEventMap['messaging-history.set'],
+  messages: readonly WAMessage[],
+  logger: Logger,
+): Promise<Map<string, string>> {
+  const byLid = new Map<string, string>();
+
+  // Lowest priority: chat pnJid for chats keyed by the message's LID.
+  for (const chat of payload.chats) {
+    const identity = chat as unknown as HistorySyncChatIdentity;
+    const pnJid = identity.pnJid;
+    if (typeof pnJid !== 'string' || pnJid.length === 0) {
+      continue;
+    }
+    for (const candidate of [identity.id, identity.lidJid]) {
+      if (
+        typeof candidate === 'string' &&
+        candidate.endsWith('@lid') &&
+        candidate !== pnJid &&
+        !byLid.has(candidate)
+      ) {
+        byLid.set(candidate, pnJid);
+      }
+    }
+  }
+
+  // Next: payload lidPnMappings when present.
+  for (const mapping of payload.lidPnMappings ?? []) {
+    if (
+      typeof mapping.lid === 'string' &&
+      typeof mapping.pn === 'string' &&
+      mapping.pn.length > 0 &&
+      mapping.pn !== mapping.lid
+    ) {
+      byLid.set(mapping.lid, mapping.pn);
+    }
+  }
+
+  // Highest priority: mappings Baileys stored on the socket. Skipped silently when the
+  // socket (fakes, older versions) lacks signalRepository/lidMapping.
+  const lids = new Set<string>();
+  for (const msg of messages) {
+    const lid = lidNeedingPnAlt(msg);
+    if (lid !== undefined) {
+      lids.add(lid);
+    }
+  }
+  const lidMapping = sock.signalRepository?.lidMapping;
+  if (lidMapping !== undefined && typeof lidMapping.getPNsForLIDs === 'function' && lids.size > 0) {
+    try {
+      const mappings = await lidMapping.getPNsForLIDs([...lids]);
+      for (const mapping of mappings ?? []) {
+        if (typeof mapping.lid !== 'string' || typeof mapping.pn !== 'string') {
+          continue;
+        }
+        const normalizedPn = jidNormalizedUser(mapping.pn);
+        if (normalizedPn.length > 0 && normalizedPn !== mapping.lid) {
+          byLid.set(mapping.lid, normalizedPn);
+        }
+      }
+    } catch (error) {
+      logger.warn(
+        { err: error instanceof Error ? error.message : 'unknown' },
+        'Failed to resolve LID mappings for link-time history batch',
+      );
+    }
+  }
+
+  return byLid;
+}
+
 function createChunkedAsyncIterable(
   buffer: Buffer,
   chunkSize: number = RPC_BLOB_CHUNK_BYTES,
@@ -409,6 +632,14 @@ class RelayTimeoutError extends Error {
   }
 }
 
+interface PendingHistoryFetch {
+  readonly acceptedJids: Set<string>;
+  received: number;
+  settleTimer: TimerHandle | null;
+  timeoutTimer: TimerHandle | null;
+  readonly resolve: (result: TransportFetchHistoryResult) => void;
+}
+
 export class BaileysAccountTransport implements AccountTransport {
   private readonly authStore: AtomicAuthStore;
   private readonly seenOutboxStore: SeenOutboxStore;
@@ -428,6 +659,8 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly relayTimeoutMs: number;
   private readonly maxInboundCacheSize: number;
   private readonly now: () => number;
+  private readonly historyFetchSettleMs: number;
+  private readonly historyFetchTimeoutMs: number;
   private readonly scheduleReconnect: (fn: () => void, delayMs: number) => TimerHandle;
   private readonly cancelReconnect: (handle: TimerHandle) => void;
   private readonly scheduleConnectTimeout: (fn: () => void, delayMs: number) => TimerHandle;
@@ -457,6 +690,9 @@ export class BaileysAccountTransport implements AccountTransport {
   private state: TransportConnectionState = 'idle';
   private socket: BaileysSocketLike | null = null;
   private detachSocketListeners: (() => void) | null = null;
+  private pendingHistoryFetch: PendingHistoryFetch | null = null;
+  /** Serializes link-time history batches so they reach the broker in delivery order. */
+  private linkTimeHistoryTail: Promise<void> = Promise.resolve();
   private reconnectTimer: TimerHandle | null = null;
   private connectWatchdogTimer: TimerHandle | null = null;
   private reconnectAttempt = 0;
@@ -490,6 +726,8 @@ export class BaileysAccountTransport implements AccountTransport {
     this.relayTimeoutMs = config.relayTimeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS;
     this.maxInboundCacheSize = config.maxInboundCacheSize ?? DEFAULT_MAX_INBOUND_CACHE_SIZE;
     this.now = config.now ?? (() => Date.now());
+    this.historyFetchSettleMs = config.historyFetchSettleMs ?? DEFAULT_HISTORY_FETCH_SETTLE_MS;
+    this.historyFetchTimeoutMs = config.historyFetchTimeoutMs ?? DEFAULT_HISTORY_FETCH_TIMEOUT_MS;
     this.scheduleReconnect = config.scheduleReconnect ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.cancelReconnect = config.cancelReconnect ?? ((handle) => { clearTimeout(handle); });
     this.scheduleConnectTimeout =
@@ -992,6 +1230,173 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   /**
+   * Requests on-demand history for ONE registered chat via Baileys `fetchMessageHistory`
+   * (egress stays on the existing fetchAgent). Resolves with the number of messages that were
+   * emitted through the normal `inboundMessage` path; `0` is valid when nothing older exists.
+   * Only one fetch may be in flight per transport, and only its ON_DEMAND history is processed.
+   */
+  public async fetchHistory(
+    input: TransportFetchHistoryInput,
+  ): Promise<TransportFetchHistoryResult> {
+    const parsed = TransportFetchHistoryInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid fetchHistory request', {
+        field: 'fetchHistory',
+      });
+    }
+
+    const socket = this.getReadySocketForSend();
+    if (socket === null || !this.isSessionLinked(socket)) {
+      throw new GatewayError(
+        'ERR_TRANSPORT_DISCONNECTED',
+        'Account transport must be connected and linked to fetch chat history',
+      );
+    }
+
+    if (typeof socket.fetchMessageHistory !== 'function') {
+      throw new GatewayError(
+        'ERR_UNSUPPORTED_OPERATION',
+        'Active transport socket does not support fetchMessageHistory',
+      );
+    }
+
+    if (this.pendingHistoryFetch !== null) {
+      throw new GatewayError(
+        'ERR_SLOT_UNAVAILABLE',
+        'A chat history fetch is already in progress on this transport',
+      );
+    }
+
+    const { remoteJid, count, anchor, altJids } = parsed.data;
+    const acceptedJids = new Set<string>();
+    addAcceptedJid(acceptedJids, remoteJid);
+    for (const altJid of altJids ?? []) {
+      addAcceptedJid(acceptedJids, altJid);
+    }
+
+    const resultPromise = new Promise<TransportFetchHistoryResult>((resolve) => {
+      const pending: PendingHistoryFetch = {
+        acceptedJids,
+        received: 0,
+        settleTimer: null,
+        timeoutTimer: null,
+        resolve,
+      };
+      this.pendingHistoryFetch = pending;
+      pending.timeoutTimer = setTimeout(() => {
+        this.finishPendingHistoryFetch(true);
+      }, this.historyFetchTimeoutMs);
+    });
+
+    try {
+      await socket.fetchMessageHistory(
+        count,
+        { remoteJid, id: anchor.messageId, fromMe: anchor.fromMe },
+        anchor.timestampMs,
+      );
+    } catch (error) {
+      this.finishPendingHistoryFetch(true);
+      if (isGatewayError(error)) {
+        throw error;
+      }
+      throw new GatewayError(
+        mapSendErrorCode(error, 'ERR_TRANSPORT_DISCONNECTED'),
+        error instanceof Error ? error.message : 'Failed to request chat history',
+      );
+    }
+
+    return resultPromise;
+  }
+
+  /**
+   * Resolves the in-flight history fetch (if any) with what has been received so far and
+   * clears its settle/overall timers. Called on settle, timeout, RPC error, or socket teardown.
+   */
+  private finishPendingHistoryFetch(timedOut: boolean): void {
+    const pending = this.pendingHistoryFetch;
+    if (pending === null) {
+      return;
+    }
+    if (pending.settleTimer !== null) {
+      clearTimeout(pending.settleTimer);
+    }
+    if (pending.timeoutTimer !== null) {
+      clearTimeout(pending.timeoutTimer);
+    }
+    this.pendingHistoryFetch = null;
+    pending.resolve({ received: pending.received, timedOut });
+  }
+
+  /**
+   * Maps one WAMessage through the shared inbound pipeline and emits it.
+   * Returns the mapped payload (or null when the message has no usable key/content).
+   */
+  private emitMappedInboundMessage(
+    msg: WAMessage,
+    options?: { cacheForLookup?: boolean },
+  ): TransportInboundMessageEventPayload | null {
+    if (options?.cacheForLookup !== false) {
+      this.cacheInboundMessageForLookup(msg);
+    }
+    const mapped = mapInboundWAMessage(msg, this.now());
+    if (mapped !== null) {
+      this.emitEvent({
+        event: 'inboundMessage',
+        payload: mapped,
+        timestamp: this.isoNow(),
+      });
+    }
+    return mapped;
+  }
+
+  /**
+   * Emits one link-time history batch oldest-first through the inbound pipeline. LID-keyed
+   * messages get their phone-number JID injected as `remoteJidAlt` so the broker can resolve
+   * the alias. Messages are not put in the bounded lookup cache (it serves live menu replies
+   * and media downloads; a history burst would evict those entries).
+   */
+  private async emitLinkTimeHistoryBatch(
+    sock: BaileysSocketLike,
+    payload: BaileysEventMap['messaging-history.set'],
+  ): Promise<void> {
+    const eligible = payload.messages.filter(isEmittableLinkTimeMessage);
+    const pnByLid = await resolveLinkTimePnJidMap(sock, payload, eligible, this.logger);
+    // The socket may have been torn down while LID mappings were resolving.
+    if (this.socket !== sock) {
+      this.logger.warn(
+        { skipped: eligible.length },
+        'Dropped link-time history batch for stale socket',
+      );
+      return;
+    }
+    const ordered = eligible
+      .map((msg, index) => ({ msg, index, ts: historyMessageSortKeyMs(msg.messageTimestamp) }))
+      .sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.index - b.index));
+    for (const { msg } of ordered) {
+      try {
+        const lid = lidNeedingPnAlt(msg);
+        const pnJid = lid !== undefined ? pnByLid.get(lid) : undefined;
+        const mappedMessage =
+          pnJid !== undefined
+            ? ({
+                ...msg,
+                key: {
+                  ...msg.key,
+                  remoteJidAlt: pnJid,
+                },
+              } as WAMessage)
+            : msg;
+        this.emitMappedInboundMessage(mappedMessage, { cacheForLookup: false });
+      } catch (error: unknown) {
+        this.logger.warn(
+          { err: error instanceof Error ? error.message : 'unknown' },
+          'Failed to emit link-time history message',
+        );
+      }
+    }
+  }
+
+  /**
    * Disconnects active session, wipes all auth credentials + Signal keys + `seenOutboxIds`
    * on `authDir`, fsyncs the directory, and returns `{ wiped: true }`.
    */
@@ -1456,7 +1861,21 @@ export class BaileysAccountTransport implements AccountTransport {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       emitOwnEvents: false,
-      shouldSyncHistoryMessage: () => false,
+      // Link-time history (INITIAL_BOOTSTRAP / RECENT / FULL) is kept so a fresh link seeds
+      // the chat store; ON_DEMAND is accepted only while an owner-requested fetch is pending.
+      // PUSH_NAME, NON_BLOCKING_DATA and INITIAL_STATUS_V3 stay rejected.
+      shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification): boolean => {
+        switch (msg.syncType) {
+          case proto.Message.HistorySyncType.INITIAL_BOOTSTRAP:
+          case proto.Message.HistorySyncType.RECENT:
+          case proto.Message.HistorySyncType.FULL:
+            return true;
+          case proto.Message.HistorySyncType.ON_DEMAND:
+            return this.pendingHistoryFetch !== null;
+          default:
+            return false;
+        }
+      },
     };
 
     this.lastSocketConfig = socketConfig;
@@ -1540,14 +1959,8 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       const discoveredChats: TransportKnownChatItem[] = [];
       for (const msg of payload.messages) {
-        this.cacheInboundMessageForLookup(msg);
-        const mapped = mapInboundWAMessage(msg, this.now());
+        const mapped = this.emitMappedInboundMessage(msg);
         if (mapped !== null) {
-          this.emitEvent({
-            event: 'inboundMessage',
-            payload: mapped,
-            timestamp: this.isoNow(),
-          });
           const knownChat = mapInboundMessageToKnownChat(mapped, this.knownChatNameCache);
           if (knownChat !== null) {
             discoveredChats.push(knownChat);
@@ -1556,6 +1969,81 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       if (discoveredChats.length > 0) {
         this.emitKnownChats(discoveredChats);
+      }
+    };
+
+    const onMessagingHistorySet = (
+      payload: BaileysEventMap['messaging-history.set'],
+    ): void => {
+      if (this.socket !== sock) {
+        return;
+      }
+      // Link-time history is kept and routed through the normal inbound pipeline; the broker
+      // drops unregistered chats and the account's own self-chat before storing anything.
+      if (
+        payload.syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        payload.syncType === proto.HistorySync.HistorySyncType.RECENT ||
+        payload.syncType === proto.HistorySync.HistorySyncType.FULL
+      ) {
+        this.linkTimeHistoryTail = this.linkTimeHistoryTail
+          .then(() => this.emitLinkTimeHistoryBatch(sock, payload))
+          .catch((error: unknown) => {
+            this.logger.warn(
+              { err: error instanceof Error ? error.message : 'unknown' },
+              'Failed to emit link-time history batch',
+            );
+          });
+        return;
+      }
+      const pending = this.pendingHistoryFetch;
+      if (pending === null) {
+        return;
+      }
+      // Only ON_DEMAND history requested by a pending fetch is ever processed.
+      if (payload.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
+        return;
+      }
+
+      expandAcceptedJidsFromChats(pending.acceptedJids, payload.chats);
+
+      let matchedBatch = false;
+      for (const msg of payload.messages) {
+        try {
+          if (!messageBelongsToJids(msg, pending.acceptedJids)) {
+            continue;
+          }
+          const pnJid = resolvePnJidForAcceptedMessage(msg, pending.acceptedJids, payload.chats);
+          const mappedMessage =
+            pnJid !== undefined
+              ? ({
+                  ...msg,
+                  key: {
+                    ...msg.key,
+                    remoteJidAlt: pnJid,
+                  },
+                } as WAMessage)
+              : msg;
+          if (this.emitMappedInboundMessage(mappedMessage) !== null) {
+            pending.received += 1;
+            matchedBatch = true;
+          }
+        } catch (error: unknown) {
+          this.logger.warn(
+            { err: error instanceof Error ? error.message : 'unknown' },
+            'Failed to emit on-demand history message',
+          );
+        }
+      }
+
+      // Resolve only after a batch that actually matched the requested chat; a stray batch
+      // with no match must not arm the settle timer or drop a later matching batch.
+      if (matchedBatch) {
+        if (pending.settleTimer !== null) {
+          clearTimeout(pending.settleTimer);
+        }
+        pending.settleTimer = setTimeout(() => {
+          this.finishPendingHistoryFetch(false);
+        }, this.historyFetchSettleMs);
       }
     };
 
@@ -1638,6 +2126,7 @@ export class BaileysAccountTransport implements AccountTransport {
     sock.ev.on('creds.update', onCredsUpdate);
     sock.ev.on('connection.update', onConnectionUpdate);
     sock.ev.on('messages.upsert', onMessagesUpsert);
+    sock.ev.on('messaging-history.set', onMessagingHistorySet);
     sock.ev.on('messages.update', onMessagesUpdate);
     sock.ev.on('message-receipt.update', onMessageReceiptUpdate);
     sock.ev.on('chats.upsert', onChatsUpsert);
@@ -1651,6 +2140,7 @@ export class BaileysAccountTransport implements AccountTransport {
       sock.ev.off('creds.update', onCredsUpdate);
       sock.ev.off('connection.update', onConnectionUpdate);
       sock.ev.off('messages.upsert', onMessagesUpsert);
+      sock.ev.off('messaging-history.set', onMessagingHistorySet);
       sock.ev.off('messages.update', onMessagesUpdate);
       sock.ev.off('message-receipt.update', onMessageReceiptUpdate);
       sock.ev.off('chats.upsert', onChatsUpsert);
@@ -1823,6 +2313,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private async teardownSocket(): Promise<void> {
     this.clearConnectWatchdog();
+    this.finishPendingHistoryFetch(true);
     const active = this.socket;
     this.socket = null;
     if (this.detachSocketListeners !== null) {

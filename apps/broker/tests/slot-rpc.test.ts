@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { Readable } from 'node:stream';
 import { encodeBlobChunkFrame, sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   FakeSlotRpcClient,
   createTestBroker,
   createValidPdfBytes,
   createValidPngBytes,
+  waitUntil,
   type TestBrokerHarness,
 } from './helpers.js';
 
@@ -202,5 +203,149 @@ describe('Per-slot Transport RPC HMAC-SHA256 server & blobStream transfers', () 
         maxBytes: 4 * 1024 * 1024,
       }),
     ).rejects.toMatchObject({ code: 'ERR_MEDIA_INVALID' });
+  });
+
+  it('logs and survives a throwing transport event handler without logging the payload', async () => {
+    const h = await setup();
+    const slot = await h.connectSlot('slot-1');
+    const throwing = vi.spyOn(h.broker.core, 'handleTransportEvent').mockImplementation(() => {
+      throw new Error('boom-handler');
+    });
+
+    slot.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'throw-1',
+        remoteJid: '15553334444@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'DO-NOT-LOG-PAYLOAD' }),
+        hasMedia: false,
+      },
+    });
+
+    const isFailureLog = (line: string): boolean => {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        return parsed.msg === 'Failed to handle transport event';
+      } catch {
+        return false;
+      }
+    };
+    await waitUntil(() => h.logLines.some(isFailureLog), 2_000);
+
+    const failureLine = h.logLines.find(isFailureLog);
+    expect(failureLine).toBeDefined();
+    const parsed = JSON.parse(failureLine ?? '{}') as Record<string, unknown>;
+    expect(parsed.slotId).toBe('slot-1');
+    expect(parsed.event).toBe('inboundMessage');
+    expect(parsed.err).toContain('boom-handler');
+    expect(failureLine).not.toContain('DO-NOT-LOG-PAYLOAD');
+    expect(failureLine).not.toContain('throw-1');
+
+    // Broker keeps running: slot stays online and later events reach the (restored) handler.
+    throwing.mockRestore();
+    expect(h.broker.slotRpc.isSlotOnline('slot-1')).toBe(true);
+    expect(h.broker.core.getHealth()).toBeDefined();
+    const restored = vi.spyOn(h.broker.core, 'handleTransportEvent');
+    slot.emitEvent({
+      type: 'event',
+      slotId: 'slot-1',
+      event: 'inboundMessage',
+      timestamp: new Date().toISOString(),
+      payload: {
+        messageId: 'after-throw-1',
+        remoteJid: '15553334444@s.whatsapp.net',
+        fromMe: false,
+        timestamp: new Date().toISOString(),
+        fields: sanitizeUntrustedInboundFields({ text: 'after' }),
+        hasMedia: false,
+      },
+    });
+    await waitUntil(() => restored.mock.calls.length >= 1, 2_000);
+    expect(restored.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(h.broker.slotRpc.isSlotOnline('slot-1')).toBe(true);
+  });
+  it('does not swallow a throwing handler for account-state events (disconnect, connected)', async () => {
+    const h = await setup();
+    await h.connectSlot('slot-1');
+    vi.spyOn(h.broker.core, 'handleTransportEvent').mockImplementation(() => {
+      throw new Error('boom-account-state');
+    });
+    // The slot server invokes this callback synchronously from its socket data listener,
+    // so a rethrow there is an uncaught exception, never a logged-and-ignored error.
+    const onEvent = (
+      h.broker.slotRpc as unknown as {
+        onEvent: (slotId: string, event: unknown) => void;
+      }
+    ).onEvent;
+    const timestamp = new Date().toISOString();
+    expect(() => {
+      onEvent('slot-1', {
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'disconnect',
+        timestamp,
+        payload: {
+          disconnect: {
+            code: 401,
+            rawCode: 401,
+            reason: 'logged_out',
+            action: 'halt_quarantine_unlink',
+            ownerAlert: true,
+          },
+          quarantined: true,
+        },
+      });
+    }).toThrow('boom-account-state');
+    expect(() => {
+      onEvent('slot-1', {
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'connected',
+        timestamp,
+        payload: { pnJid: '15553334444@s.whatsapp.net' },
+      });
+    }).toThrow('boom-account-state');
+    expect(h.logLines.some((l) => l.includes('Failed to handle transport event'))).toBe(false);
+  });
+
+  it('logs a throwing receipt handler without the payload and does not throw out of onEvent', async () => {
+    const h = await setup();
+    await h.connectSlot('slot-1');
+    vi.spyOn(h.broker.core, 'handleTransportEvent').mockImplementation(() => {
+      throw new Error('boom-receipt');
+    });
+    const onEvent = (
+      h.broker.slotRpc as unknown as {
+        onEvent: (slotId: string, event: unknown) => void;
+      }
+    ).onEvent;
+    expect(() => {
+      onEvent('slot-1', {
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'receipt',
+        timestamp: new Date().toISOString(),
+        payload: {
+          messageId: 'receipt-secret-id',
+          remoteJid: '15553334444@s.whatsapp.net',
+          status: 'delivered',
+          timestamp: new Date().toISOString(),
+        },
+      });
+    }).not.toThrow();
+
+    const failureLine = h.logLines.find((l) => l.includes('Failed to handle transport event'));
+    expect(failureLine).toBeDefined();
+    const parsed = JSON.parse(failureLine ?? '{}') as Record<string, unknown>;
+    expect(parsed.slotId).toBe('slot-1');
+    expect(parsed.event).toBe('receipt');
+    expect(parsed.err).toContain('boom-receipt');
+    expect(failureLine).not.toContain('receipt-secret-id');
+    expect(failureLine).not.toContain('15553334444');
   });
 });

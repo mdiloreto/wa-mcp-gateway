@@ -20,13 +20,13 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import {
   WAMessageStatus,
+  proto,
   type AnyMessageContent,
   type BaileysEventMap,
   type BinaryNode,
   type MessageGenerationOptions,
   type MessageRelayOptions,
   type WAMessage,
-  type proto,
 } from 'baileys';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BaileysSocketLike } from '@wa-mcp-gateway/transport-baileys';
@@ -39,12 +39,18 @@ import {
 interface FakeSocketCtrl {
   readonly socket: BaileysSocketLike;
   readonly groupCreateCalls: { subject: string; participants: string[] }[];
+  readonly fetchMessageHistoryCalls: {
+    count: number;
+    key: { remoteJid?: string | null; id?: string | null; fromMe?: boolean | null };
+    timestampMs: number;
+  }[];
   emit<K extends keyof BaileysEventMap>(event: K, payload: BaileysEventMap[K]): void;
 }
 
 function createFakeBaileysSocket(): FakeSocketCtrl {
   const emitter = new EventEmitter();
   const groupCreateCalls: { subject: string; participants: string[] }[] = [];
+  const fetchMessageHistoryCalls: FakeSocketCtrl['fetchMessageHistoryCalls'] = [];
   const socket: BaileysSocketLike = {
     ev: {
       on(event, listener) {
@@ -77,11 +83,24 @@ function createFakeBaileysSocket(): FakeSocketCtrl {
         participants: participants.map((id) => ({ id })),
       });
     },
+    fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestamp) => {
+      fetchMessageHistoryCalls.push({
+        count,
+        key: {
+          remoteJid: oldestMsgKey.remoteJid,
+          id: oldestMsgKey.id,
+          fromMe: oldestMsgKey.fromMe,
+        },
+        timestampMs: oldestMsgTimestamp,
+      });
+      return Promise.resolve('pdo-history-request-id');
+    },
     end: () => undefined,
   };
   return {
     socket,
     groupCreateCalls,
+    fetchMessageHistoryCalls,
     emit(event, payload) {
       emitter.emit(event, payload);
     },
@@ -418,6 +437,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
         return fake.socket;
       },
       generateMessage: fakeGenerateMessage,
+      historyFetchSettleMs: 10,
       downloadMediaStream: async (_msg, options) => {
         const res = await fetch(proxyAndUpstream.mediaUrl, options.options);
         if (!res.ok || res.body === null) {
@@ -444,6 +464,26 @@ describe('transport-worker authenticated slot RPC integration', () => {
     ).toMatchObject({
       type: 'response',
       requestId: 'req-create-group-offline',
+      ok: false,
+      error: { code: 'ERR_TRANSPORT_DISCONNECTED' },
+    });
+    expect(sockets).toHaveLength(0);
+
+    // Unbound slot rejects fetchHistory before any socket creation as well.
+    expect(
+      await broker.sendCommand({
+        type: 'command',
+        requestId: 'req-fetch-history-offline',
+        command: 'fetchHistory',
+        params: {
+          remoteJid: '15550101001@s.whatsapp.net',
+          count: 10,
+          anchor: { messageId: 'ANCHOR-OFFLINE', fromMe: false, timestampMs: 1_700_000_000_000 },
+        },
+      }),
+    ).toMatchObject({
+      type: 'response',
+      requestId: 'req-fetch-history-offline',
       ok: false,
       error: { code: 'ERR_TRANSPORT_DISCONNECTED' },
     });
@@ -696,6 +736,66 @@ describe('transport-worker authenticated slot RPC integration', () => {
         participants: ['15550101001@s.whatsapp.net', '15550101002@s.whatsapp.net'],
       },
     ]);
+
+    // 10b. fetchHistory requests on-demand history and forwards the ON_DEMAND batch as inbound events
+    const fetchHistoryPromise = broker.sendCommand({
+      type: 'command',
+      requestId: 'req-fetch-history',
+      command: 'fetchHistory',
+      params: {
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 20,
+        anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+      },
+    });
+    while ((sockets[0]?.fetchMessageHistoryCalls.length ?? 0) === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(sockets[0]?.fetchMessageHistoryCalls).toEqual([
+      {
+        count: 20,
+        key: { remoteJid: '15550101001@s.whatsapp.net', id: 'ANCHOR-1', fromMe: false },
+        timestampMs: 1_700_000_000_000,
+      },
+    ]);
+    sockets[0]?.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-RPC-1', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'older message' },
+          messageTimestamp: 1690000000,
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    expect(await fetchHistoryPromise).toEqual({
+      type: 'response',
+      requestId: 'req-fetch-history',
+      ok: true,
+      result: { received: 1, timedOut: false },
+    });
+
+    // Unsupported fetchHistory returns explicit ERR_UNSUPPORTED_OPERATION when the transport lacks it
+    delete (sockets[0]?.socket as { fetchMessageHistory?: unknown }).fetchMessageHistory;
+    expect(
+      await broker.sendCommand({
+        type: 'command',
+        requestId: 'req-fetch-history-unsup',
+        command: 'fetchHistory',
+        params: {
+          remoteJid: '15550101001@s.whatsapp.net',
+          count: 5,
+          anchor: { messageId: 'ANCHOR-2', fromMe: true, timestampMs: 0 },
+        },
+      }),
+    ).toMatchObject({
+      type: 'response',
+      requestId: 'req-fetch-history-unsup',
+      ok: false,
+      error: { code: 'ERR_UNSUPPORTED_OPERATION' },
+    });
 
     // Unsupported sendMenuReply returns explicit ERR_UNSUPPORTED_OPERATION + fallback: 'wa_send_text' over RPC
     expect(

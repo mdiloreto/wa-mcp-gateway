@@ -64,6 +64,8 @@ import {
   OutboxStatusViewSchema,
   OwnerAccountUpdateBodySchema,
   OwnerBatchStepUpBodySchema,
+  OwnerChatBackfillBodySchema,
+  OwnerChatBackfillResponseSchema,
   OwnerChatsListResponseSchema,
   OwnerCreatedGroupSchema,
   OwnerGroupCreateBodySchema,
@@ -942,6 +944,57 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       }).success,
     ).toBe(false);
 
+    const backfillBody = {
+      accountId: 'acct_bot',
+      alias: 'alias_telecom_bot',
+      count: 50,
+    };
+    expect(OwnerChatBackfillBodySchema.parse(backfillBody)).toEqual(backfillBody);
+    expect(OwnerChatBackfillBodySchema.parse({ accountId: 'acct_bot', alias: 'a' })).toEqual({
+      accountId: 'acct_bot',
+      alias: 'a',
+    });
+    expect(
+      OwnerChatBackfillBodySchema.safeParse({ ...backfillBody, count: 0 }).success,
+    ).toBe(false);
+    expect(
+      OwnerChatBackfillBodySchema.safeParse({ ...backfillBody, count: 201 }).success,
+    ).toBe(false);
+    expect(OwnerChatBackfillBodySchema.safeParse({ ...backfillBody, extra: 1 }).success).toBe(
+      false,
+    );
+
+    const backfillResp = {
+      accountId: 'acct_bot',
+      alias: 'alias_telecom_bot',
+      requested: 50,
+      received: 12,
+      anchor: 'stored',
+      timedOut: false,
+    };
+    expect(OwnerChatBackfillResponseSchema.parse(backfillResp)).toEqual(backfillResp);
+    expect(
+      OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, anchor: 'guessed' }).success,
+    ).toBe(false);
+    expect(
+      OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, received: -1 }).success,
+    ).toBe(false);
+    expect(OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, timedOut: 'no' }).success).toBe(
+      false,
+    );
+    expect(
+      OwnerChatBackfillResponseSchema.safeParse({
+        accountId: 'acct_bot',
+        alias: 'alias_telecom_bot',
+        requested: 50,
+        received: 12,
+        anchor: 'stored',
+      }).success,
+    ).toBe(false);
+    expect(
+      OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, extra: true }).success,
+    ).toBe(false);
+
     expect(OwnerAccountUpdateBodySchema.parse({ role: 'personal' })).toEqual({ role: 'personal' });
     expect(OwnerAccountUpdateBodySchema.safeParse({ role: 'admin' }).success).toBe(false);
 
@@ -1002,6 +1055,8 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       OwnerGroupCreateResponseSchema,
       OwnerKnownChatSchema,
       OwnerChatsListResponseSchema,
+      OwnerChatBackfillBodySchema,
+      OwnerChatBackfillResponseSchema,
       TransportCreateGroupInputSchema,
       TransportCreateGroupResultSchema,
       TransportKnownChatItemSchema,

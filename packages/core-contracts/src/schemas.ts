@@ -69,6 +69,8 @@ export const MANDATE_LOW_BUDGET_RATIO = 0.1;
 export const MAX_MESSAGE_FILTER_ALIAS_IDS = 64;
 export const MAX_GROUP_SUBJECT_LENGTH = 128;
 export const MAX_GROUP_PARTICIPANTS_COUNT = 256;
+export const MAX_CHAT_BACKFILL_COUNT = 200;
+export const DEFAULT_CHAT_BACKFILL_COUNT = 50;
 
 export const PERSONAL_DEFAULT_MANDATE_RATE_LIMIT = Object.freeze({
   count: 5,
@@ -1046,6 +1048,27 @@ export const OwnerChatsListResponseSchema = z.strictObject({
   chats: z.array(OwnerKnownChatSchema),
 });
 export type OwnerChatsListResponse = z.infer<typeof OwnerChatsListResponseSchema>;
+
+export const OwnerChatBackfillBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  alias: z.string().min(1).max(128),
+  count: z.number().int().min(1).max(MAX_CHAT_BACKFILL_COUNT).optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+});
+export type OwnerChatBackfillBody = z.infer<typeof OwnerChatBackfillBodySchema>;
+
+export const OwnerChatBackfillAnchorSchema = z.enum(['stored', 'synthetic']);
+export type OwnerChatBackfillAnchor = z.infer<typeof OwnerChatBackfillAnchorSchema>;
+
+export const OwnerChatBackfillResponseSchema = z.strictObject({
+  accountId: z.string().min(1),
+  alias: z.string().min(1).max(128),
+  requested: z.number().int().min(1).max(MAX_CHAT_BACKFILL_COUNT),
+  received: z.number().int().min(0),
+  anchor: OwnerChatBackfillAnchorSchema,
+  timedOut: z.boolean(),
+});
+export type OwnerChatBackfillResponse = z.infer<typeof OwnerChatBackfillResponseSchema>;
 
 // ============================================================================
 // RFC 8785 (JCS) Deterministic Canonical JSON Serialization

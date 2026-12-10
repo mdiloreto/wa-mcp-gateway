@@ -34,6 +34,8 @@ import {
   TransportCreateGroupResultSchema,
   TransportDisconnectEventPayloadSchema,
   TransportDownloadMediaInputSchema,
+  TransportFetchHistoryInputSchema,
+  TransportFetchHistoryResultSchema,
   TransportInboundMessageEventPayloadSchema,
   TransportKnownChatsEventPayloadSchema,
   TransportMediaMetadataSchema,
@@ -328,7 +330,7 @@ export function verifyHandshakeHmac(
 }
 
 // ============================================================================
-// Transport RPC Commands (12) & Server-Push Events (7)
+// Transport RPC Commands (13) & Server-Push Events (7)
 // ============================================================================
 
 export const RPC_COMMAND_NAMES = [
@@ -344,6 +346,7 @@ export const RPC_COMMAND_NAMES = [
   'tombstoneOutbox',
   'wipeAuth',
   'createGroup',
+  'fetchHistory',
 ] as const;
 
 export const RpcCommandNameSchema = z.enum(RPC_COMMAND_NAMES);
@@ -447,6 +450,12 @@ export const RpcCommandRequestSchema = z.discriminatedUnion('command', [
     command: z.literal('createGroup'),
     params: TransportCreateGroupInputSchema,
   }),
+  z.strictObject({
+    type: z.literal('command'),
+    requestId: z.string().min(1),
+    command: z.literal('fetchHistory'),
+    params: TransportFetchHistoryInputSchema,
+  }),
 ]);
 export type RpcCommandRequest = z.infer<typeof RpcCommandRequestSchema>;
 
@@ -466,6 +475,7 @@ export const RpcCommandResultPayloadSchema = z.union([
   TransportTombstoneResultSchema,
   TransportWipeAuthResultSchema,
   TransportCreateGroupResultSchema,
+  TransportFetchHistoryResultSchema,
   RpcDownloadMediaResponseResultSchema,
 ]);
 

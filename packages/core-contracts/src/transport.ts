@@ -3,6 +3,7 @@ import { type TransportSendResult } from './outbox.js';
 import {
   AliasTypeSchema,
   AllowedMediaMimeTypeSchema,
+  MAX_CHAT_BACKFILL_COUNT,
   MAX_GROUP_PARTICIPANTS_COUNT,
   MAX_GROUP_SUBJECT_LENGTH,
   SHA256_HEX_REGEX,
@@ -236,6 +237,27 @@ export const TransportCreateGroupResultSchema = z.strictObject({
 });
 export type TransportCreateGroupResult = z.infer<typeof TransportCreateGroupResultSchema>;
 
+export const TransportFetchHistoryAnchorSchema = z.strictObject({
+  messageId: z.string().min(1),
+  fromMe: z.boolean(),
+  timestampMs: z.number().int().min(0),
+});
+export type TransportFetchHistoryAnchor = z.infer<typeof TransportFetchHistoryAnchorSchema>;
+
+export const TransportFetchHistoryInputSchema = z.strictObject({
+  remoteJid: z.string().min(1),
+  count: z.number().int().min(1).max(MAX_CHAT_BACKFILL_COUNT),
+  anchor: TransportFetchHistoryAnchorSchema,
+  altJids: z.array(z.string().min(1)).max(16).optional(),
+});
+export type TransportFetchHistoryInput = z.infer<typeof TransportFetchHistoryInputSchema>;
+
+export const TransportFetchHistoryResultSchema = z.strictObject({
+  received: z.number().int().min(0),
+  timedOut: z.boolean(),
+});
+export type TransportFetchHistoryResult = z.infer<typeof TransportFetchHistoryResultSchema>;
+
 export const MAX_KNOWN_CHATS_EVENT_BATCH = 500;
 
 export const TransportKnownChatItemSchema = z.strictObject({
@@ -366,5 +388,6 @@ export interface AccountTransport {
   tombstoneOutbox(outboxId: string): Promise<TransportTombstoneResult>;
   wipeAuth(): Promise<TransportWipeAuthResult>;
   createGroup?(input: TransportCreateGroupInput): Promise<TransportCreateGroupResult>;
+  fetchHistory?(input: TransportFetchHistoryInput): Promise<TransportFetchHistoryResult>;
   onEvent(listener: (event: TransportPushEvent) => void): () => void;
 }

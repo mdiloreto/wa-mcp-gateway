@@ -1,6 +1,8 @@
+import { Writable } from 'node:stream';
 import { format } from 'node:util';
+import pino from 'pino';
 import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest';
-import { installConsoleRedaction } from '../src/redacted-logger.js';
+import { REDACTED_LOG_PATHS, installConsoleRedaction } from '../src/redacted-logger.js';
 
 type Spy = MockInstance<(...args: unknown[]) => void>;
 const METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
@@ -104,5 +106,65 @@ describe('installConsoleRedaction', () => {
     expect(snapshot()[0]).not.toBe(originals[0]);
     uninstall();
     expect(snapshot()).toEqual(originals);
+  });
+});
+
+describe('REDACTED_LOG_PATHS', () => {
+  function captureChild(): { readonly log: pino.Logger; readonly output: () => string } {
+    const lines: string[] = [];
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, cb) {
+        lines.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const logger = pino({ redact: { paths: [...REDACTED_LOG_PATHS], censor: '[REDACTED]' } }, sink);
+    return { log: logger.child({ class: 'baileys' }), output: () => lines.join('') };
+  }
+
+  it('redacts a history notification logged through a child logger', () => {
+    const { log, output } = captureChild();
+    log.info(
+      { histNotification: { mediaKey: 'SENTINEL-MEDIA-KEY', directPath: 'SENTINEL-DIRECT-PATH' } },
+      'got history notification',
+    );
+
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-MEDIA-KEY');
+    expect(output()).not.toContain('SENTINEL-DIRECT-PATH');
+  });
+
+  it('redacts a history sync notification nested in a logged protocol message', () => {
+    const { log, output } = captureChild();
+    log.info(
+      { protocolMsg: { historySyncNotification: { mediaKey: 'SENTINEL-PROTO-KEY' } } },
+      'got empty app state key share',
+    );
+
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-PROTO-KEY');
+  });
+
+  it('redacts the signed download URL of a Boom-shaped failed-download error without dropping the error', () => {
+    const { log, output } = captureChild();
+    const url = 'https://cdn.example/SENTINEL-URL?sig=abc';
+    // Shape of the Boom Baileys throws on a failed fetch; `@hapi/boom` is not a declared dependency here.
+    const error = {
+      isBoom: true,
+      data: { url },
+      output: {
+        statusCode: 404,
+        payload: {
+          statusCode: 404,
+          error: 'Not Found',
+          message: `Failed to fetch stream from ${url}`,
+        },
+      },
+    };
+    log.error({ error }, 'failed to handle history');
+
+    expect(output()).toContain('[REDACTED]');
+    expect(output()).not.toContain('SENTINEL-URL');
+    expect(output()).toContain('"statusCode":404');
   });
 });
