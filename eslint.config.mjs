@@ -39,13 +39,17 @@ export default tseslint.config(
     },
   },
   {
-    files: ['scripts/check-pii.mjs'],
+    files: ['scripts/*.mjs'],
     ...tseslint.configs.disableTypeChecked,
     languageOptions: {
       ...tseslint.configs.disableTypeChecked.languageOptions,
       globals: {
+        Buffer: 'readonly',
+        URL: 'readonly',
+        clearTimeout: 'readonly',
         console: 'readonly',
         process: 'readonly',
+        setTimeout: 'readonly',
       },
     },
   },

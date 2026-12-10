@@ -40,6 +40,7 @@ const SANDBOX_DIR = path.join(REPO_ROOT, 'deploy', 'sandbox');
 const DESKTOP_DIR = path.join(REPO_ROOT, 'deploy', 'desktop');
 const COMPOSE_FILE = path.join(SANDBOX_DIR, 'compose.yaml');
 const DESKTOP_COMPOSE_FILE = path.join(DESKTOP_DIR, 'compose.desktop.yaml');
+const DESKTOP_BUILD_COMPOSE_FILE = path.join(DESKTOP_DIR, 'compose.desktop.build.yaml');
 const SECRET_SCRIPT = path.join(SANDBOX_DIR, 'generate-slot-secrets.sh');
 const SBX_MANIFEST = path.join(SANDBOX_DIR, 'wa-gateway.sbxenv.yaml');
 const SBX_POLICY = path.join(SANDBOX_DIR, 'sbx-egress-policy.yaml');
@@ -402,8 +403,8 @@ async function main() {
     ]);
   });
 
-  // 2b. Desktop compose manifest validation & static parity checks
-  await runStep('deploy/desktop/compose.desktop.yaml config & security parity validation', () => {
+  // 2b. Standalone zero-clone Desktop compose manifest validation & static parity checks
+  await runStep('deploy/desktop/compose.desktop.yaml zero-clone standalone config & security parity validation', () => {
     assert.ok(fs.existsSync(DESKTOP_COMPOSE_FILE), 'deploy/desktop/compose.desktop.yaml must exist');
     const rawDesktopYaml = fs.readFileSync(DESKTOP_COMPOSE_FILE, 'utf8');
     const nonCommentLines = rawDesktopYaml
@@ -414,229 +415,456 @@ async function main() {
       !nonCommentLines.includes('docker.sock'),
       'deploy/desktop/compose.desktop.yaml must not reference docker.sock in any active configuration',
     );
+    assert.ok(
+      !/^\s+build:\s*$/m.test(nonCommentLines),
+      'deploy/desktop/compose.desktop.yaml must not contain inline build: blocks (zero-clone requirement)',
+    );
+    assert.ok(
+      !nonCommentLines.includes('../..') && !nonCommentLines.includes('../sandbox'),
+      'deploy/desktop/compose.desktop.yaml must not reference parent repository paths (../.. or ../sandbox)',
+    );
 
-    // Default invocation (no --profile owner-bridge) MUST NOT enable or publish owner-bridge
-    const defaultConfigOut = execCmd('docker', [
-      'compose',
-      '-f',
-      DESKTOP_COMPOSE_FILE,
-      'config',
-      '--format',
-      'json',
-    ]).stdout;
-    const defaultCfg = JSON.parse(defaultConfigOut);
-    assert.equal(
-      defaultCfg.services?.['owner-bridge'],
-      undefined,
-      'owner-bridge must be disabled by default (profile-gated) in compose.desktop.yaml',
-    );
-    assert.equal(
-      defaultCfg.services?.broker?.environment?.BROKER_OWNER_BRIDGE_ENABLED,
-      'false',
-      'broker must set BROKER_OWNER_BRIDGE_ENABLED="false" by default in compose.desktop.yaml',
-    );
-    assert.equal(
-      (defaultCfg.services?.broker?.ports ?? []).length,
-      0,
-      'broker must not publish host ports directly in compose.desktop.yaml',
-    );
-    for (const [svcName, svc] of Object.entries(defaultCfg.services ?? {})) {
-      for (const port of svc.ports ?? []) {
+    // Copy ONLY compose.desktop.yaml into an isolated empty directory to prove zero-clone resolution
+    const standaloneDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-desktop-standalone-'));
+    try {
+      const standaloneCompose = path.join(standaloneDir, 'compose.desktop.yaml');
+      fs.copyFileSync(DESKTOP_COMPOSE_FILE, standaloneCompose);
+      const realStandaloneDir = fs.realpathSync(standaloneDir);
+
+      // Default invocation (no --profile owner-bridge) MUST NOT enable or publish owner-bridge
+      const defaultConfigOut = execCmd(
+        'docker',
+        ['compose', '-f', standaloneCompose, 'config', '--format', 'json'],
+        { cwd: standaloneDir },
+      ).stdout;
+      const defaultCfg = JSON.parse(defaultConfigOut);
+      assert.equal(
+        defaultCfg.services?.['owner-bridge'],
+        undefined,
+        'owner-bridge must be disabled by default (profile-gated) in compose.desktop.yaml',
+      );
+      assert.equal(
+        defaultCfg.services?.broker?.environment?.BROKER_OWNER_BRIDGE_ENABLED,
+        'false',
+        'broker must set BROKER_OWNER_BRIDGE_ENABLED="false" by default in compose.desktop.yaml',
+      );
+      assert.equal(
+        (defaultCfg.services?.broker?.ports ?? []).length,
+        0,
+        'broker must not publish host ports directly in compose.desktop.yaml',
+      );
+      for (const [svcName, svc] of Object.entries(defaultCfg.services ?? {})) {
         assert.equal(
-          port.host_ip,
-          '127.0.0.1',
-          `Default desktop service '${svcName}' published port must bind strictly to 127.0.0.1`,
+          svc.build,
+          undefined,
+          `Standalone desktop service '${svcName}' must not resolve a build block`,
+        );
+        for (const port of svc.ports ?? []) {
+          assert.equal(
+            port.host_ip,
+            '127.0.0.1',
+            `Default desktop service '${svcName}' published port must bind strictly to 127.0.0.1`,
+          );
+        }
+      }
+
+      // Secrets default to self-contained ./secrets inside standalone directory
+      for (const slotIdx of [1, 2, 3]) {
+        const secretDef = defaultCfg.secrets?.[`slot_${slotIdx}_secret`];
+        assert.ok(secretDef?.file, `Missing slot_${slotIdx}_secret definition in compose.desktop.yaml`);
+        const expectedSecretPath = path.join(realStandaloneDir, 'secrets', `slot-${slotIdx}.secret`);
+        const actualDir = fs.existsSync(path.dirname(secretDef.file))
+          ? fs.realpathSync(path.dirname(secretDef.file))
+          : path.resolve(path.dirname(secretDef.file)).replace(/^\/var\//, '/private/var/');
+        const actualSecretPath = path.join(
+          fs.existsSync(standaloneDir) && realStandaloneDir.startsWith('/private/var/')
+            ? actualDir
+            : path.resolve(path.dirname(secretDef.file)),
+          path.basename(secretDef.file),
+        );
+        assert.equal(
+          actualSecretPath,
+          expectedSecretPath,
+          `slot_${slotIdx}_secret must default to ./secrets/slot-${slotIdx}.secret`,
         );
       }
-    }
 
-    // Full invocation with all slots + opt-in owner-bridge profile
-    const fullConfigOut = execCmd('docker', [
-      'compose',
-      '-f',
-      DESKTOP_COMPOSE_FILE,
-      '--profile',
-      'slot-1',
-      '--profile',
-      'slot-2',
-      '--profile',
-      'slot-3',
-      '--profile',
-      'owner-bridge',
-      'config',
-      '--format',
-      'json',
-    ]).stdout;
-    const fullCfg = JSON.parse(fullConfigOut);
+      // Full standalone invocation with all slots + opt-in owner-bridge profile
+      const fullConfigOut = execCmd(
+        'docker',
+        [
+          'compose',
+          '-f',
+          standaloneCompose,
+          '--profile',
+          'slot-1',
+          '--profile',
+          'slot-2',
+          '--profile',
+          'slot-3',
+          '--profile',
+          'owner-bridge',
+          'config',
+          '--format',
+          'json',
+        ],
+        { cwd: standaloneDir },
+      ).stdout;
+      const fullCfg = JSON.parse(fullConfigOut);
 
-    const expectedServices = [
-      'broker',
-      'owner-bridge',
-      'egress-proxy',
-      'mcp-server',
-      'transport-slot-1',
-      'transport-slot-2',
-      'transport-slot-3',
-    ];
-    for (const svcName of expectedServices) {
-      assert.ok(fullCfg.services?.[svcName], `Missing service '${svcName}' in compose.desktop.yaml`);
-    }
+      const expectedRoleByService = {
+        broker: 'broker',
+        'owner-bridge': 'broker',
+        'egress-proxy': 'egress-proxy',
+        'mcp-server': 'mcp-server',
+        'transport-slot-1': 'transport-worker',
+        'transport-slot-2': 'transport-worker',
+        'transport-slot-3': 'transport-worker',
+      };
+      for (const [svcName, role] of Object.entries(expectedRoleByService)) {
+        const svc = fullCfg.services?.[svcName];
+        assert.ok(svc, `Missing service '${svcName}' in compose.desktop.yaml`);
+        assert.equal(
+          svc.build,
+          undefined,
+          `Standalone desktop service '${svcName}' must not define a build block`,
+        );
+        assert.match(
+          String(svc.image ?? ''),
+          new RegExp(`^ghcr\\.io/mdiloreto/wa-mcp-gateway/${role}:[^\\s]+$`),
+          `Standalone desktop service '${svcName}' must default to GHCR image for role '${role}' (got '${svc.image}')`,
+        );
+      }
 
-    // Container hardening flags on EVERY service
-    for (const [svcName, svc] of Object.entries(fullCfg.services ?? {})) {
-      const userVal = String(svc.user ?? '').trim();
-      assert.ok(
-        userVal.length > 0 &&
-          userVal !== 'root' &&
-          userVal !== '0' &&
-          !userVal.startsWith('0:') &&
-          !userVal.endsWith(':0'),
-        `desktop ${svcName}: must run as non-root UID:GID (got '${userVal}')`,
+      // Verify WA_GATEWAY_IMAGE_TAG parameterization across all services
+      const customTag = '1.9.0-rc.1';
+      const customTagCfg = JSON.parse(
+        execCmd(
+          'docker',
+          [
+            'compose',
+            '-f',
+            standaloneCompose,
+            '--profile',
+            'slot-1',
+            '--profile',
+            'slot-2',
+            '--profile',
+            'slot-3',
+            '--profile',
+            'owner-bridge',
+            'config',
+            '--format',
+            'json',
+          ],
+          { cwd: standaloneDir, env: { WA_GATEWAY_IMAGE_TAG: customTag } },
+        ).stdout,
       );
-      assert.equal(svc.read_only, true, `desktop ${svcName}: read_only must be true`);
+      for (const [svcName, role] of Object.entries(expectedRoleByService)) {
+        assert.equal(
+          customTagCfg.services?.[svcName]?.image,
+          `ghcr.io/mdiloreto/wa-mcp-gateway/${role}:${customTag}`,
+          `WA_GATEWAY_IMAGE_TAG must parameterize desktop service '${svcName}'`,
+        );
+      }
+
+      // Verify WA_GATEWAY_IMAGE_REGISTRY and per-service immutable digest override
+      const pinnedBrokerDigest = `ghcr.io/mdiloreto/wa-mcp-gateway/broker@sha256:${'a'.repeat(64)}`;
+      const customRegCfg = JSON.parse(
+        execCmd(
+          'docker',
+          [
+            'compose',
+            '-f',
+            standaloneCompose,
+            '--profile',
+            'slot-1',
+            '--profile',
+            'owner-bridge',
+            'config',
+            '--format',
+            'json',
+          ],
+          {
+            cwd: standaloneDir,
+            env: {
+              WA_GATEWAY_IMAGE_REGISTRY: 'ghcr.io/example/wa-mcp-gateway',
+              WA_GATEWAY_BROKER_IMAGE: pinnedBrokerDigest,
+            },
+          },
+        ).stdout,
+      );
+      assert.equal(customRegCfg.services?.broker?.image, pinnedBrokerDigest);
+      assert.equal(customRegCfg.services?.['owner-bridge']?.image, pinnedBrokerDigest);
+      assert.match(
+        String(customRegCfg.services?.['egress-proxy']?.image ?? ''),
+        /^ghcr\.io\/example\/wa-mcp-gateway\/egress-proxy:/,
+      );
+
+      // Container hardening flags on EVERY service
+      for (const [svcName, svc] of Object.entries(fullCfg.services ?? {})) {
+        const userVal = String(svc.user ?? '').trim();
+        assert.ok(
+          userVal.length > 0 &&
+            userVal !== 'root' &&
+            userVal !== '0' &&
+            !userVal.startsWith('0:') &&
+            !userVal.endsWith(':0'),
+          `desktop ${svcName}: must run as non-root UID:GID (got '${userVal}')`,
+        );
+        assert.equal(svc.read_only, true, `desktop ${svcName}: read_only must be true`);
+        assert.ok(
+          Array.isArray(svc.cap_drop) && svc.cap_drop.includes('ALL'),
+          `desktop ${svcName}: cap_drop must include ALL`,
+        );
+        assert.ok(
+          Array.isArray(svc.security_opt) && svc.security_opt.includes('no-new-privileges:true'),
+          `desktop ${svcName}: security_opt must include no-new-privileges:true`,
+        );
+        assert.equal(svc.init, true, `desktop ${svcName}: init must be true`);
+        assert.ok(Number(svc.pids_limit) > 0, `desktop ${svcName}: pids_limit must be > 0`);
+        assert.ok(Number(svc.mem_limit) > 0, `desktop ${svcName}: mem_limit must be > 0`);
+
+        for (const vol of svc.volumes ?? []) {
+          assert.ok(
+            !String(vol.source ?? '').includes('docker.sock') &&
+              !String(vol.target ?? '').includes('docker.sock'),
+            `desktop ${svcName}: forbidden docker.sock volume mount detected`,
+          );
+        }
+        for (const port of svc.ports ?? []) {
+          assert.equal(
+            port.host_ip,
+            '127.0.0.1',
+            `desktop ${svcName}: every published port must bind strictly to 127.0.0.1 (got '${port.host_ip}')`,
+          );
+        }
+      }
+
+      // Transport slot /tmp tmpfs >= 192 MiB with noexec + named auth volumes
+      for (const slotIdx of [1, 2, 3]) {
+        const slotSvc = fullCfg.services[`transport-slot-${slotIdx}`];
+        const tmpEntry = (slotSvc.tmpfs ?? []).find((entry) => String(entry).startsWith('/tmp:'));
+        assert.ok(tmpEntry, `desktop transport-slot-${slotIdx} must configure /tmp tmpfs`);
+        assert.ok(
+          parseTmpfsSizeBytes(tmpEntry) >= 192 * 1024 * 1024,
+          `desktop transport-slot-${slotIdx} /tmp tmpfs must be >= 192 MiB (got '${tmpEntry}')`,
+        );
+        assert.match(tmpEntry, /noexec/, `desktop transport-slot-${slotIdx} /tmp tmpfs must be noexec`);
+
+        assert.ok(
+          Array.isArray(slotSvc.volumes) && slotSvc.volumes.length === 1,
+          `desktop transport-slot-${slotIdx} must mount exactly auth-slot-${slotIdx}`,
+        );
+        assert.equal(slotSvc.volumes[0].type, 'volume');
+        assert.equal(slotSvc.volumes[0].source, `auth-slot-${slotIdx}`);
+        assert.equal(slotSvc.volumes[0].target, '/var/lib/wa-gateway/auth');
+      }
+
+      // WAL-safe Docker named volumes on broker (ZERO host bind mounts)
+      const brokerVolumes = fullCfg.services.broker.volumes ?? [];
+      assert.ok(brokerVolumes.length === 4, 'desktop broker must declare 4 named volume mounts');
+      const brokerMountMap = new Map(brokerVolumes.map((v) => [v.target, v]));
+      for (const [target, expectedName] of [
+        ['/var/lib/wa-gateway/data', 'broker-data'],
+        ['/var/lib/wa-gateway/blobs', 'broker-blobs'],
+        ['/var/lib/wa-gateway/backups', 'backups'],
+        ['/run/wa-gateway', 'owner-runtime'],
+      ]) {
+        const mount = brokerMountMap.get(target);
+        assert.ok(mount, `desktop broker missing volume mount for ${target}`);
+        assert.equal(
+          mount.type,
+          'volume',
+          `desktop broker ${target} MUST use a Docker named volume (no host bind mounts)`,
+        );
+        assert.equal(mount.source, expectedName);
+      }
+      for (const volName of [
+        'broker-data',
+        'broker-blobs',
+        'backups',
+        'owner-runtime',
+        'auth-slot-1',
+        'auth-slot-2',
+        'auth-slot-3',
+      ]) {
+        assert.ok(
+          Object.prototype.hasOwnProperty.call(fullCfg.volumes ?? {}, volName),
+          `desktop compose must declare top-level named volume '${volName}'`,
+        );
+      }
+
+      // owner-bridge profile gate & least-privilege mounts
+      const bridgeSvc = fullCfg.services['owner-bridge'];
+      assert.ok(
+        Array.isArray(bridgeSvc.profiles) && bridgeSvc.profiles.includes('owner-bridge'),
+        'owner-bridge must require explicit Compose profile "owner-bridge"',
+      );
+      assert.equal(bridgeSvc.environment?.BROKER_OWNER_BRIDGE_ENABLED, 'true');
+      assert.equal(bridgeSvc.environment?.BROKER_OWNER_BRIDGE_HOST, '127.0.0.1');
+      assert.ok(
+        Array.isArray(bridgeSvc.ports) &&
+          bridgeSvc.ports.length === 1 &&
+          bridgeSvc.ports[0].host_ip === '127.0.0.1',
+        'owner-bridge must publish exactly one 127.0.0.1 loopback port',
+      );
+      assert.ok(
+        Array.isArray(bridgeSvc.volumes) &&
+          bridgeSvc.volumes.length === 1 &&
+          bridgeSvc.volumes[0].type === 'volume' &&
+          bridgeSvc.volumes[0].source === 'owner-runtime',
+        'owner-bridge must mount ONLY the owner-runtime named volume (never broker-data SQLite)',
+      );
+
+      // Network isolation: enable_ipv6: false on ALL networks, egress-wan sole member egress-proxy
+      const networks = fullCfg.networks ?? {};
+      for (const [netName, netDef] of Object.entries(networks)) {
+        assert.equal(
+          netDef.enable_ipv6,
+          false,
+          `desktop network '${netName}' MUST set enable_ipv6: false`,
+        );
+      }
+      for (const internalNet of [
+        'broker-mcp',
+        'rpc-slot-1',
+        'rpc-slot-2',
+        'rpc-slot-3',
+        'egress-slot-1',
+        'egress-slot-2',
+        'egress-slot-3',
+      ]) {
+        assert.equal(
+          networks[internalNet]?.internal,
+          true,
+          `desktop network '${internalNet}' MUST set internal: true`,
+        );
+      }
+      for (const ingressNet of ['mcp-ingress', 'owner-ingress']) {
+        assert.equal(
+          networks[ingressNet]?.driver_opts?.['com.docker.network.bridge.enable_ip_masquerade'],
+          'false',
+          `desktop network '${ingressNet}' MUST disable IP masquerading`,
+        );
+      }
+
+      const egressWanMembers = Object.entries(fullCfg.services ?? {})
+        .filter(([, svc]) => Object.prototype.hasOwnProperty.call(svc.networks ?? {}, 'egress-wan'))
+        .map(([name]) => name);
+      assert.deepEqual(
+        egressWanMembers,
+        ['egress-proxy'],
+        'egress-wan in compose.desktop.yaml MUST be joined SOLELY by egress-proxy',
+      );
+    } finally {
+      fs.rmSync(standaloneDir, { recursive: true, force: true });
+    }
+  });
+
+  // 2c. Combined desktop + contributor local-build override validation
+  await runStep('deploy/desktop/compose.desktop.yaml + compose.desktop.build.yaml local-build override validation', () => {
+    assert.ok(
+      fs.existsSync(DESKTOP_BUILD_COMPOSE_FILE),
+      'deploy/desktop/compose.desktop.build.yaml must exist',
+    );
+
+    // Default invocation without profiles keeps owner-bridge and transport slots disabled
+    const defaultCombinedCfg = JSON.parse(
+      execCmd('docker', [
+        'compose',
+        '-f',
+        DESKTOP_COMPOSE_FILE,
+        '-f',
+        DESKTOP_BUILD_COMPOSE_FILE,
+        'config',
+        '--format',
+        'json',
+      ]).stdout,
+    );
+    assert.equal(
+      defaultCombinedCfg.services?.['owner-bridge'],
+      undefined,
+      'owner-bridge must remain profile-gated when compose.desktop.build.yaml is overlaid',
+    );
+
+    // Full invocation resolves local Dockerfile build targets + :local images while preserving hardening
+    const combinedCfg = JSON.parse(
+      execCmd('docker', [
+        'compose',
+        '-f',
+        DESKTOP_COMPOSE_FILE,
+        '-f',
+        DESKTOP_BUILD_COMPOSE_FILE,
+        '--profile',
+        'slot-1',
+        '--profile',
+        'slot-2',
+        '--profile',
+        'slot-3',
+        '--profile',
+        'owner-bridge',
+        'config',
+        '--format',
+        'json',
+      ]).stdout,
+    );
+
+    const expectedTargets = {
+      broker: 'broker',
+      'owner-bridge': 'broker',
+      'egress-proxy': 'egress-proxy',
+      'mcp-server': 'mcp-server',
+      'transport-slot-1': 'transport-worker',
+      'transport-slot-2': 'transport-worker',
+      'transport-slot-3': 'transport-worker',
+    };
+    const realRepoRoot = fs.realpathSync(REPO_ROOT);
+
+    for (const [svcName, expectedTarget] of Object.entries(expectedTargets)) {
+      const svc = combinedCfg.services?.[svcName];
+      assert.ok(svc, `Missing service '${svcName}' in combined desktop build config`);
+      assert.equal(
+        svc.image,
+        `wa-mcp-gateway/${expectedTarget}:local`,
+        `Combined build service '${svcName}' must use local image wa-mcp-gateway/${expectedTarget}:local`,
+      );
+      assert.ok(svc.build, `Combined build service '${svcName}' must define a build block`);
+      assert.equal(
+        fs.realpathSync(svc.build.context),
+        realRepoRoot,
+        `Combined build service '${svcName}' build context must resolve to repo root`,
+      );
+      assert.equal(svc.build.dockerfile, 'Dockerfile');
+      assert.equal(svc.build.target, expectedTarget);
+      assert.equal(svc.read_only, true, `Combined build service '${svcName}' must preserve read_only: true`);
       assert.ok(
         Array.isArray(svc.cap_drop) && svc.cap_drop.includes('ALL'),
-        `desktop ${svcName}: cap_drop must include ALL`,
+        `Combined build service '${svcName}' must preserve cap_drop: [ALL]`,
       );
       assert.ok(
         Array.isArray(svc.security_opt) && svc.security_opt.includes('no-new-privileges:true'),
-        `desktop ${svcName}: security_opt must include no-new-privileges:true`,
+        `Combined build service '${svcName}' must preserve no-new-privileges:true`,
       );
-      assert.equal(svc.init, true, `desktop ${svcName}: init must be true`);
-      assert.ok(Number(svc.pids_limit) > 0, `desktop ${svcName}: pids_limit must be > 0`);
-      assert.ok(Number(svc.mem_limit) > 0, `desktop ${svcName}: mem_limit must be > 0`);
-
-      for (const vol of svc.volumes ?? []) {
-        assert.ok(
-          !String(vol.source ?? '').includes('docker.sock') &&
-            !String(vol.target ?? '').includes('docker.sock'),
-          `desktop ${svcName}: forbidden docker.sock volume mount detected`,
-        );
-      }
       for (const port of svc.ports ?? []) {
-        assert.equal(
-          port.host_ip,
-          '127.0.0.1',
-          `desktop ${svcName}: every published port must bind strictly to 127.0.0.1 (got '${port.host_ip}')`,
-        );
+        assert.equal(port.host_ip, '127.0.0.1');
       }
     }
 
-    // Transport slot /tmp tmpfs >= 192 MiB with noexec + named auth volumes
-    for (const slotIdx of [1, 2, 3]) {
-      const slotSvc = fullCfg.services[`transport-slot-${slotIdx}`];
-      const tmpEntry = (slotSvc.tmpfs ?? []).find((entry) => String(entry).startsWith('/tmp:'));
-      assert.ok(tmpEntry, `desktop transport-slot-${slotIdx} must configure /tmp tmpfs`);
-      assert.ok(
-        parseTmpfsSizeBytes(tmpEntry) >= 192 * 1024 * 1024,
-        `desktop transport-slot-${slotIdx} /tmp tmpfs must be >= 192 MiB (got '${tmpEntry}')`,
-      );
-      assert.match(tmpEntry, /noexec/, `desktop transport-slot-${slotIdx} /tmp tmpfs must be noexec`);
-
-      assert.ok(
-        Array.isArray(slotSvc.volumes) && slotSvc.volumes.length === 1,
-        `desktop transport-slot-${slotIdx} must mount exactly auth-slot-${slotIdx}`,
-      );
-      assert.equal(slotSvc.volumes[0].type, 'volume');
-      assert.equal(slotSvc.volumes[0].source, `auth-slot-${slotIdx}`);
-      assert.equal(slotSvc.volumes[0].target, '/var/lib/wa-gateway/auth');
-    }
-
-    // WAL-safe Docker named volumes on broker (ZERO host bind mounts)
-    const brokerVolumes = fullCfg.services.broker.volumes ?? [];
-    assert.ok(brokerVolumes.length === 4, 'desktop broker must declare 4 named volume mounts');
-    const brokerMountMap = new Map(brokerVolumes.map((v) => [v.target, v]));
-    for (const [target, expectedName] of [
-      ['/var/lib/wa-gateway/data', 'broker-data'],
-      ['/var/lib/wa-gateway/blobs', 'broker-blobs'],
-      ['/var/lib/wa-gateway/backups', 'backups'],
-      ['/run/wa-gateway', 'owner-runtime'],
-    ]) {
-      const mount = brokerMountMap.get(target);
-      assert.ok(mount, `desktop broker missing volume mount for ${target}`);
-      assert.equal(
-        mount.type,
-        'volume',
-        `desktop broker ${target} MUST use a Docker named volume (no host bind mounts)`,
-      );
-      assert.equal(mount.source, expectedName);
-    }
-    for (const volName of [
-      'broker-data',
-      'broker-blobs',
-      'backups',
-      'owner-runtime',
-      'auth-slot-1',
-      'auth-slot-2',
-      'auth-slot-3',
-    ]) {
-      assert.ok(
-        Object.prototype.hasOwnProperty.call(fullCfg.volumes ?? {}, volName),
-        `desktop compose must declare top-level named volume '${volName}'`,
-      );
-    }
-
-    // owner-bridge profile gate & least-privilege mounts
-    const bridgeSvc = fullCfg.services['owner-bridge'];
-    assert.ok(
-      Array.isArray(bridgeSvc.profiles) && bridgeSvc.profiles.includes('owner-bridge'),
-      'owner-bridge must require explicit Compose profile "owner-bridge"',
-    );
-    assert.equal(bridgeSvc.environment?.BROKER_OWNER_BRIDGE_ENABLED, 'true');
-    assert.equal(bridgeSvc.environment?.BROKER_OWNER_BRIDGE_HOST, '127.0.0.1');
-    assert.ok(
-      Array.isArray(bridgeSvc.ports) &&
-        bridgeSvc.ports.length === 1 &&
-        bridgeSvc.ports[0].host_ip === '127.0.0.1',
-      'owner-bridge must publish exactly one 127.0.0.1 loopback port',
-    );
-    assert.ok(
-      Array.isArray(bridgeSvc.volumes) &&
-        bridgeSvc.volumes.length === 1 &&
-        bridgeSvc.volumes[0].type === 'volume' &&
-        bridgeSvc.volumes[0].source === 'owner-runtime',
-      'owner-bridge must mount ONLY the owner-runtime named volume (never broker-data SQLite)',
-    );
-
-    // Network isolation: enable_ipv6: false on ALL networks, egress-wan sole member egress-proxy
-    const networks = fullCfg.networks ?? {};
-    for (const [netName, netDef] of Object.entries(networks)) {
+    for (const [netName, netDef] of Object.entries(combinedCfg.networks ?? {})) {
       assert.equal(
         netDef.enable_ipv6,
         false,
-        `desktop network '${netName}' MUST set enable_ipv6: false`,
+        `Combined desktop network '${netName}' must preserve enable_ipv6: false`,
       );
     }
-    for (const internalNet of [
-      'broker-mcp',
-      'rpc-slot-1',
-      'rpc-slot-2',
-      'rpc-slot-3',
-      'egress-slot-1',
-      'egress-slot-2',
-      'egress-slot-3',
-    ]) {
-      assert.equal(
-        networks[internalNet]?.internal,
-        true,
-        `desktop network '${internalNet}' MUST set internal: true`,
-      );
-    }
-    for (const ingressNet of ['mcp-ingress', 'owner-ingress']) {
-      assert.equal(
-        networks[ingressNet]?.driver_opts?.['com.docker.network.bridge.enable_ip_masquerade'],
-        'false',
-        `desktop network '${ingressNet}' MUST disable IP masquerading`,
-      );
-    }
-
-    const egressWanMembers = Object.entries(fullCfg.services ?? {})
+    const egressWanMembers = Object.entries(combinedCfg.services ?? {})
       .filter(([, svc]) => Object.prototype.hasOwnProperty.call(svc.networks ?? {}, 'egress-wan'))
       .map(([name]) => name);
     assert.deepEqual(
       egressWanMembers,
       ['egress-proxy'],
-      'egress-wan in compose.desktop.yaml MUST be joined SOLELY by egress-proxy',
+      'Combined desktop egress-wan must remain joined SOLELY by egress-proxy',
     );
   });
 
@@ -676,14 +904,14 @@ async function main() {
       'sbx manifest ports must publish exclusively 127.0.0.1:8788 -> 8788',
     );
 
-    // Validate immutable Node 26 digest pinning across all root Dockerfile stages
+    // Validate immutable Node 26 digest pinning across all root Dockerfile stages (including --platform=$BUILDPLATFORM)
     const rootDockerfileText = fs.readFileSync(ROOT_DOCKERFILE, 'utf8');
-    const rootNodeFromLines = [...rootDockerfileText.matchAll(/^\s*FROM\s+(node:26-bookworm-slim\S*)/gm)].map(
-      (m) => m[1],
-    );
+    const rootNodeFromLines = [
+      ...rootDockerfileText.matchAll(/^\s*FROM\s+(?:--platform=\S+\s+)?(node:26-bookworm-slim\S*)/gm),
+    ].map((m) => m[1]);
     assert.ok(
-      rootNodeFromLines.length >= 1,
-      'Root Dockerfile must pin node:26-bookworm-slim by sha256 digest',
+      rootNodeFromLines.length >= 2,
+      'Root Dockerfile must pin node:26-bookworm-slim by sha256 digest on both target base and $BUILDPLATFORM manifests stages',
     );
     const rootDigests = rootNodeFromLines.map((ref) => {
       const match = /^node:26-bookworm-slim@(sha256:[a-f0-9]{64})$/.exec(ref);

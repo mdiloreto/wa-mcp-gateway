@@ -5,11 +5,23 @@
 # Docker-managed Linux VM named volumes (avoiding WAL-unsafe virtiofs/grpcfuse/9p/SMB host
 # bind mounts) and offering an opt-in loopback-only Owner HTTP Bridge behind `--profile owner-bridge`.
 #
-# Usage:
-#   1. ./deploy/sandbox/generate-slot-secrets.sh --slots 3
-#   2. docker compose -f deploy/desktop/compose.desktop.yaml --profile slot-1 up -d --build
+# Zero-clone Usage (pulls prebuilt multi-arch GHCR images by default):
+#   1. wa-owner secrets init --dir ./secrets --slots 3
+#   2. docker compose -f compose.desktop.yaml --profile slot-1 up -d
 #   3. Optional local Control Center / host CLI bridge (disabled by default):
-#      docker compose -f deploy/desktop/compose.desktop.yaml --profile slot-1 --profile owner-bridge up -d --build
+#      docker compose -f compose.desktop.yaml --profile slot-1 --profile owner-bridge up -d
+#
+# Image overrides (optional):
+#   - WA_GATEWAY_IMAGE_REGISTRY (default: ghcr.io/mdiloreto/wa-mcp-gateway)
+#   - WA_GATEWAY_IMAGE_TAG      (default: 1.3.0)
+#   - Per-service immutable digest overrides:
+#     WA_GATEWAY_BROKER_IMAGE, WA_GATEWAY_TRANSPORT_IMAGE,
+#     WA_GATEWAY_EGRESS_IMAGE, WA_GATEWAY_MCP_IMAGE
+#
+# Contributor Local-Build Usage (inside a cloned repository):
+#   docker compose -f deploy/desktop/compose.desktop.yaml \
+#     -f deploy/desktop/compose.desktop.build.yaml \
+#     --profile slot-1 up -d --build
 #
 # Security invariants enforced:
 #   - Zero /var/run/docker.sock mounts in any service
@@ -33,11 +45,7 @@ x-hardened-common: &hardened-common
 
 x-transport-slot-common: &transport-slot-common
   <<: *hardened-common
-  build:
-    context: ../..
-    dockerfile: Dockerfile
-    target: transport-worker
-  image: wa-mcp-gateway/transport-worker:local
+  image: "${WA_GATEWAY_TRANSPORT_IMAGE:-${WA_GATEWAY_IMAGE_REGISTRY:-ghcr.io/mdiloreto/wa-mcp-gateway}/transport-worker:${WA_GATEWAY_IMAGE_TAG:-1.3.0}}"
   pids_limit: 256
   mem_limit: 512m
   cpus: "1.0"
@@ -52,11 +60,7 @@ x-transport-slot-common: &transport-slot-common
 services:
   broker:
     <<: *hardened-common
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: broker
-    image: wa-mcp-gateway/broker:local
+    image: "${WA_GATEWAY_BROKER_IMAGE:-${WA_GATEWAY_IMAGE_REGISTRY:-ghcr.io/mdiloreto/wa-mcp-gateway}/broker:${WA_GATEWAY_IMAGE_TAG:-1.3.0}}"
     pids_limit: 128
     mem_limit: 512m
     cpus: "1.0"
@@ -108,11 +112,7 @@ services:
     <<: *hardened-common
     profiles:
       - owner-bridge
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: broker
-    image: wa-mcp-gateway/broker:local
+    image: "${WA_GATEWAY_BROKER_IMAGE:-${WA_GATEWAY_IMAGE_REGISTRY:-ghcr.io/mdiloreto/wa-mcp-gateway}/broker:${WA_GATEWAY_IMAGE_TAG:-1.3.0}}"
     pids_limit: 64
     mem_limit: 128m
     cpus: "0.25"
@@ -160,11 +160,7 @@ services:
 
   egress-proxy:
     <<: *hardened-common
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: egress-proxy
-    image: wa-mcp-gateway/egress-proxy:local
+    image: "${WA_GATEWAY_EGRESS_IMAGE:-${WA_GATEWAY_IMAGE_REGISTRY:-ghcr.io/mdiloreto/wa-mcp-gateway}/egress-proxy:${WA_GATEWAY_IMAGE_TAG:-1.3.0}}"
     pids_limit: 128
     mem_limit: 256m
     cpus: "0.5"
@@ -196,11 +192,7 @@ services:
 
   mcp-server:
     <<: *hardened-common
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-      target: mcp-server
-    image: wa-mcp-gateway/mcp-server:local
+    image: "${WA_GATEWAY_MCP_IMAGE:-${WA_GATEWAY_IMAGE_REGISTRY:-ghcr.io/mdiloreto/wa-mcp-gateway}/mcp-server:${WA_GATEWAY_IMAGE_TAG:-1.3.0}}"
     pids_limit: 128
     mem_limit: 256m
     cpus: "0.5"
@@ -298,11 +290,11 @@ services:
 
 secrets:
   slot_1_secret:
-    file: "${WA_SECRETS_DIR:-../sandbox/secrets}/slot-1.secret"
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-1.secret"
   slot_2_secret:
-    file: "${WA_SECRETS_DIR:-../sandbox/secrets}/slot-2.secret"
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-2.secret"
   slot_3_secret:
-    file: "${WA_SECRETS_DIR:-../sandbox/secrets}/slot-3.secret"
+    file: "${WA_SECRETS_DIR:-./secrets}/slot-3.secret"
 
 volumes:
   broker-data:

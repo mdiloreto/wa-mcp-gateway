@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runOwnerCli } from './cli.js';
@@ -8,12 +9,21 @@ async function main(): Promise<void> {
   process.exitCode = result.exitCode;
 }
 
+function resolveCanonicalPath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function isDirectExecution(): boolean {
   const entryArg = process.argv[1];
   if (entryArg === undefined) {
     return false;
   }
-  return path.resolve(entryArg) === path.resolve(fileURLToPath(import.meta.url));
+  return resolveCanonicalPath(entryArg) === resolveCanonicalPath(fileURLToPath(import.meta.url));
 }
 
 if (isDirectExecution()) {

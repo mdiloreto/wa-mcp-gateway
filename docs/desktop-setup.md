@@ -1,6 +1,6 @@
 # Docker Desktop Setup Guide (macOS, Windows & Linux)
 
-This guide covers running `wa-mcp-gateway` with the cross-platform **Docker Desktop profile** (`deploy/desktop/compose.desktop.yaml`) on **macOS**, **Windows (WSL2 / Docker Desktop)**, and **Linux Docker Desktop**, enabling the opt-in loopback **Owner HTTP Bridge** for local Control Center UIs and host `wa-owner` CLI workflows, understanding **Desktop vs Hardened Linux** security tradeoffs, and using V1.2 account roles (`bot` vs `personal`), 1-click group creation, and known-chat discovery.
+This guide covers running `wa-mcp-gateway` with the **zero-clone Docker Desktop profile** (`compose.desktop.yaml`) on **macOS**, **Windows (WSL2 / Docker Desktop)**, and **Linux Docker Desktop** using prebuilt multi-architecture (`linux/amd64`, `linux/arm64`) GHCR images and standalone `wa-owner` / `wa-mcp-stdio` CLIs. It also covers enabling the opt-in loopback **Owner HTTP Bridge** for local Control Center UIs and host `wa-owner` CLI workflows, understanding **Desktop vs Hardened Linux** security tradeoffs, using account roles (`bot` vs `personal`), 1-click group creation, known-chat discovery, and building images locally as a contributor (`deploy/desktop/compose.desktop.build.yaml`).
 
 For dedicated Linux hosts with OS-user separation (`wa-agent`), host-mounted `/run/wa-gateway/owner.sock`, and `sbx` microVM packaging, use the unchanged hardened profile in [`docs/sandbox-deployment.md`](sandbox-deployment.md).
 
@@ -24,76 +24,94 @@ For dedicated Linux hosts with OS-user separation (`wa-agent`), host-mounted `/r
 
 ---
 
-## 2. Quickstart (macOS, Windows & Linux Docker Desktop)
+## 2. Zero-Clone Quickstart (macOS, Windows & Linux Docker Desktop)
+
+No `git clone`, `Dockerfile`, or local TypeScript build is required. `compose.desktop.yaml` pulls prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images from `ghcr.io/mdiloreto/wa-mcp-gateway/{broker,transport-worker,egress-proxy,mcp-server}` by default.
 
 ### Prerequisites
 
 - **Docker Desktop** (macOS, Windows with WSL2 backend, or Linux) with Docker Compose v2
-- **Node.js `26.x`** on the host (for building workspaces and running `wa-owner` / `wa-mcp-stdio`)
+- **Node.js `26.x`** on the host (for running standalone `wa-owner` and `wa-mcp-stdio`)
 
-### Step 1: Clone, Install, Build & Generate Slot Secrets
+### Step 1: Download `compose.desktop.yaml` & Install Standalone CLIs
 
-On **macOS / Linux / Windows (WSL2 / Git Bash)**:
+Create a dedicated directory and download `compose.desktop.yaml` (recommended: use the digest-pinned `compose.desktop.yaml` and `SHA256SUMS` attached to a GitHub Release):
 
 ```bash
-git clone https://github.com/mdiloreto/wa-mcp-gateway.git
-cd wa-mcp-gateway
+mkdir -p wa-mcp-gateway && cd wa-mcp-gateway
 
-npm ci --ignore-scripts
-npm run build
-
-# Generates 0400 32-byte hex per-slot secrets in deploy/sandbox/secrets/slot-1..3.secret
-./deploy/sandbox/generate-slot-secrets.sh --slots 3
+# Option A (recommended): download the digest-pinned compose.desktop.yaml from a GitHub Release
+curl -fsSLO https://github.com/mdiloreto/wa-mcp-gateway/releases/latest/download/compose.desktop.yaml
+curl -fsSLO https://github.com/mdiloreto/wa-mcp-gateway/releases/latest/download/SHA256SUMS
+grep 'compose.desktop.yaml' SHA256SUMS | sha256sum -c -
 ```
 
-On **Windows PowerShell** (without Git Bash / WSL):
+Install the standalone CLIs from npm (or run one-off commands with `npx`):
 
-```powershell
-git clone https://github.com/mdiloreto/wa-mcp-gateway.git
-cd wa-mcp-gateway
+```bash
+# Install both wa-owner (Owner Plane CLI) and wa-mcp-stdio (loopback MCP stdio bridge)
+npm install -g @wa-mcp-gateway/owner-cli @wa-mcp-gateway/mcp-stdio
 
-npm ci --ignore-scripts
-npm run build
-
-New-Item -ItemType Directory -Force -Path deploy\sandbox\secrets | Out-Null
-1..3 | ForEach-Object {
-  $target = "deploy\sandbox\secrets\slot-$_.secret"
-  if (-not (Test-Path $target)) {
-    node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))" | Set-Content -NoNewline -Encoding ascii $target
-  }
-}
+wa-owner --help
 ```
 
-### Step 2: Boot the Desktop Stack
+> **Air-gapped / tarball install:** Every GitHub Release also attaches checksummed `.tgz` tarballs for `@wa-mcp-gateway/core-contracts`, `@wa-mcp-gateway/owner-cli`, and `@wa-mcp-gateway/mcp-stdio` covered by `SHA256SUMS`. After verifying `sha256sum -c SHA256SUMS`, install them offline with:
+> ```bash
+> npm install --ignore-scripts \
+>   ./wa-mcp-gateway-core-contracts-*.tgz \
+>   ./wa-mcp-gateway-owner-cli-*.tgz \
+>   ./wa-mcp-gateway-mcp-stdio-*.tgz
+> ```
+
+### Step 2: Bootstrap Per-Slot Secrets (One Cross-Platform Command)
+
+Generate 32-byte random hex per-slot secrets in `./secrets` (`slot-1.secret`..`slot-3.secret`) using the same command on **macOS**, **Windows**, and **Linux** (no shell or PowerShell loops required):
+
+```bash
+wa-owner secrets init --dir ./secrets --slots 3
+# Or without a global install:
+# npx @wa-mcp-gateway/owner-cli secrets init --dir ./secrets --slots 3
+```
+
+- Sets `0400` permissions on POSIX (`0700` directory) and owner-restricted read-only ACLs (`icacls`) on Windows.
+- Idempotent by default: re-running preserves existing secret files and enforces restrictive permissions without printing secret bytes. Pass `--force` only when intentionally rotating slot secrets.
+- `compose.desktop.yaml` reads `./secrets/slot-{1,2,3}.secret` by default (configurable via `WA_SECRETS_DIR`).
+
+### Step 3: Boot the Desktop Stack (Prebuilt GHCR Images)
 
 Start `broker`, `egress-proxy`, `mcp-server` (`127.0.0.1:8788`), and `transport-slot-1` (**Owner HTTP Bridge remains disabled by default**):
 
 ```bash
-docker compose -f deploy/desktop/compose.desktop.yaml --profile slot-1 up -d --build
+docker compose -f compose.desktop.yaml --profile slot-1 up -d
 ```
 
 Add `--profile slot-2` and/or `--profile slot-3` to start additional isolated WhatsApp account slots.
 
-### Step 3: Opt In to the Loopback Owner HTTP Bridge (Optional)
+**Image version & digest overrides:**
+- `WA_GATEWAY_IMAGE_TAG` (default: `1.3.0`) pins the SemVer tag across all four services.
+- `WA_GATEWAY_IMAGE_REGISTRY` (default: `ghcr.io/mdiloreto/wa-mcp-gateway`) overrides the image registry prefix.
+- `WA_GATEWAY_BROKER_IMAGE`, `WA_GATEWAY_TRANSPORT_IMAGE`, `WA_GATEWAY_EGRESS_IMAGE`, and `WA_GATEWAY_MCP_IMAGE` override individual service image references (for example, immutable `@sha256:...` digests). The GitHub Release `compose.desktop.yaml` pre-pins all four defaults to immutable `@sha256:` digests automatically.
+
+### Step 4: Opt In to the Loopback Owner HTTP Bridge (Optional)
 
 If you want to run `wa-owner` directly from your macOS/Windows host (without `docker compose exec`) or connect a local Control Center UI, explicitly opt in with `--profile owner-bridge`:
 
 ```bash
 # CLI-only loopback bridge (rejects all browser Origin headers by default)
-docker compose -f deploy/desktop/compose.desktop.yaml \
+docker compose -f compose.desktop.yaml \
   --profile slot-1 \
   --profile owner-bridge \
-  up -d --build
+  up -d
 ```
 
 If a local browser-based Control Center UI runs on `http://127.0.0.1:3000`, explicitly allowlist ONLY its loopback origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (which Compose passes into the `owner-bridge` container's `BROKER_OWNER_BRIDGE_ALLOWED_ORIGINS`):
 
 ```bash
 WA_OWNER_BRIDGE_ALLOWED_ORIGINS="http://127.0.0.1:3000" \
-  docker compose -f deploy/desktop/compose.desktop.yaml \
+  docker compose -f compose.desktop.yaml \
   --profile slot-1 \
   --profile owner-bridge \
-  up -d --build
+  up -d
 ```
 
 Security guarantees on the Owner HTTP Bridge (`127.0.0.1:8790`):
@@ -110,7 +128,7 @@ Security guarantees on the Owner HTTP Bridge (`127.0.0.1:8790`):
 Read the one-time/short-lived pairing secret from the container-managed `owner-runtime` volume and exchange it at `POST /owner-bridge/pair`:
 
 ```bash
-PAIRING_SECRET="$(docker compose -f deploy/desktop/compose.desktop.yaml --profile owner-bridge exec -T owner-bridge cat /run/wa-gateway/owner-bridge-pairing-secret)"
+PAIRING_SECRET="$(docker compose -f compose.desktop.yaml --profile owner-bridge exec -T owner-bridge cat /run/wa-gateway/owner-bridge-pairing-secret)"
 
 SESSION_SECRET="$(curl -fsS -X POST http://127.0.0.1:8790/owner-bridge/pair \
   -H 'Content-Type: application/json' \
@@ -127,8 +145,6 @@ Session secrets expire after 15 minutes by default (`WA_OWNER_BRIDGE_SESSION_TTL
 ### Step 2: Run Profile-Aware Diagnostics (`wa-owner doctor --profile desktop`)
 
 ```bash
-alias wa-owner='node apps/owner-cli/dist/main.js'
-
 wa-owner doctor \
   --profile desktop \
   --bridge-url http://127.0.0.1:8790 \
@@ -145,7 +161,7 @@ On a healthy Docker Desktop stack:
 Read the broker's one-time bootstrap secret and enroll a step-up factor (TOTP or passphrase):
 
 ```bash
-BOOTSTRAP_SECRET="$(docker compose -f deploy/desktop/compose.desktop.yaml exec -T broker cat /run/wa-gateway/bootstrap-secret)"
+BOOTSTRAP_SECRET="$(docker compose -f compose.desktop.yaml exec -T broker cat /run/wa-gateway/bootstrap-secret)"
 
 wa-owner init \
   --bridge-url http://127.0.0.1:8790 \
@@ -217,4 +233,32 @@ Inbound WhatsApp Business interactive messages (`buttonsMessage`, `listMessage`,
 
 ## 5. Connecting AI Agents
 
-Connect Claude Code, Codex CLI, OpenCode, Cursor, or any MCP client to `http://127.0.0.1:8788/mcp` with an Agent Plane Bearer token (`wag_*`) issued via `wa-owner token issue`. See [`docs/mcp-clients.md`](mcp-clients.md) for copy-paste client configurations.
+Connect Claude Code, Codex CLI, OpenCode, Cursor, or any MCP client to `http://127.0.0.1:8788/mcp` with an Agent Plane Bearer token (`wag_*`) issued via `wa-owner token issue`.
+
+For subprocess-only MCP clients, use the standalone `wa-mcp-stdio` bridge installed from `@wa-mcp-gateway/mcp-stdio` (or via `npx -y @wa-mcp-gateway/mcp-stdio`), pointing `WA_MCP_URL` to `http://127.0.0.1:8788/mcp` and `WA_MCP_TOKEN_FILE` to a `0600` token file. `wa-mcp-stdio` enforces loopback-only `WA_MCP_URL` validation fail-closed. See [`docs/mcp-clients.md`](mcp-clients.md) for copy-paste client configurations.
+
+---
+
+## 6. Contributor Local-Build Workflow (`compose.desktop.build.yaml`)
+
+When developing locally inside a cloned repository, overlay the additive `deploy/desktop/compose.desktop.build.yaml` override to build all four container targets (`broker`, `transport-worker`, `egress-proxy`, `mcp-server`) from your local `Dockerfile` while preserving every network, volume, secret, profile gate, and hardening setting from `deploy/desktop/compose.desktop.yaml`:
+
+```bash
+git clone https://github.com/mdiloreto/wa-mcp-gateway.git
+cd wa-mcp-gateway
+
+npm ci --ignore-scripts
+npm run build
+
+# Generate per-slot secrets inside deploy/desktop/secrets (gitignored)
+node apps/owner-cli/dist/main.js secrets init --dir deploy/desktop/secrets --slots 3
+
+# Build and start local images
+docker compose \
+  -f deploy/desktop/compose.desktop.yaml \
+  -f deploy/desktop/compose.desktop.build.yaml \
+  --profile slot-1 \
+  up -d --build
+
+# Add `--profile owner-bridge` only when testing the opt-in loopback Owner HTTP Bridge
+```

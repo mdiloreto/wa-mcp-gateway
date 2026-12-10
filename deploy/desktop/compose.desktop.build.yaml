@@ -1,0 +1,56 @@
+# Additive contributor local-build override for deploy/desktop/compose.desktop.yaml.
+#
+# Preserves every network, named volume, secret, profile gate, and container hardening
+# setting from compose.desktop.yaml while building all four gateway targets locally from
+# the repository Dockerfile.
+#
+# Usage:
+#   docker compose \
+#     -f deploy/desktop/compose.desktop.yaml \
+#     -f deploy/desktop/compose.desktop.build.yaml \
+#     --profile slot-1 up -d --build
+
+x-transport-slot-build: &transport-slot-build
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+    target: transport-worker
+  image: wa-mcp-gateway/transport-worker:local
+
+services:
+  broker:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: broker
+    image: wa-mcp-gateway/broker:local
+
+  owner-bridge:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: broker
+    image: wa-mcp-gateway/broker:local
+
+  egress-proxy:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: egress-proxy
+    image: wa-mcp-gateway/egress-proxy:local
+
+  mcp-server:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: mcp-server
+    image: wa-mcp-gateway/mcp-server:local
+
+  transport-slot-1:
+    <<: *transport-slot-build
+
+  transport-slot-2:
+    <<: *transport-slot-build
+
+  transport-slot-3:
+    <<: *transport-slot-build

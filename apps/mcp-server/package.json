@@ -7,8 +7,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "wa-mcp-server": "./dist/main.js",
-    "wa-mcp-stdio": "./dist/stdio-bridge.js"
+    "wa-mcp-server": "./dist/main.js"
   },
   "exports": {
     ".": {
@@ -23,6 +22,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
     "@wa-mcp-gateway/core-contracts": "0.1.0",
+    "@wa-mcp-gateway/mcp-stdio": "0.1.0",
     "pino": "10.4.0",
     "zod": "4.6.7"
   }

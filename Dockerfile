@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-# Immutable pinned Node.js 26 slim base image (node:26-bookworm-slim)
+# Immutable pinned multi-arch Node.js 26 slim base image (node:26-bookworm-slim: linux/amd64, linux/arm64)
 FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS base
 
 ENV NODE_ENV=production \
@@ -14,9 +14,16 @@ RUN groupadd --gid 10001 wa-gateway \
 WORKDIR /app
 
 # ---------------------------------------------------------------------------
-# Workspace manifests stage (shared across builder and per-role prod deps)
+# Workspace manifests stage (runs on $BUILDPLATFORM; all deps/outputs are pure JS)
 # ---------------------------------------------------------------------------
-FROM base AS manifests
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS manifests
+
+ENV NODE_ENV=production \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false
+
+WORKDIR /app
 
 COPY .npmrc package.json package-lock.json tsconfig.base.json tsconfig.json ./
 COPY packages/core-contracts/package.json packages/core-contracts/tsconfig.json ./packages/core-contracts/
@@ -27,10 +34,11 @@ COPY apps/broker/package.json apps/broker/tsconfig.json ./apps/broker/
 COPY apps/transport-worker/package.json apps/transport-worker/tsconfig.json ./apps/transport-worker/
 COPY apps/egress-proxy/package.json apps/egress-proxy/tsconfig.json ./apps/egress-proxy/
 COPY apps/mcp-server/package.json apps/mcp-server/tsconfig.json ./apps/mcp-server/
+COPY apps/mcp-stdio/package.json apps/mcp-stdio/tsconfig.json ./apps/mcp-stdio/
 COPY apps/owner-cli/package.json apps/owner-cli/tsconfig.json ./apps/owner-cli/
 
 # ---------------------------------------------------------------------------
-# Full TypeScript build stage (zero postinstall scripts)
+# Full TypeScript build stage (runs on $BUILDPLATFORM, zero postinstall scripts)
 # ---------------------------------------------------------------------------
 FROM manifests AS builder
 
@@ -46,6 +54,7 @@ COPY apps/broker/src ./apps/broker/src
 COPY apps/transport-worker/src ./apps/transport-worker/src
 COPY apps/egress-proxy/src ./apps/egress-proxy/src
 COPY apps/mcp-server/src ./apps/mcp-server/src
+COPY apps/mcp-stdio/src ./apps/mcp-stdio/src
 COPY apps/owner-cli/src ./apps/owner-cli/src
 
 RUN npm run build
@@ -90,6 +99,7 @@ RUN rm -f \
       /app/node_modules/@wa-mcp-gateway/transport-worker \
       /app/node_modules/@wa-mcp-gateway/egress-proxy \
       /app/node_modules/@wa-mcp-gateway/mcp-server \
+      /app/node_modules/@wa-mcp-gateway/mcp-stdio \
       /app/node_modules/@wa-mcp-gateway/owner-cli \
     && mkdir -p /var/lib/wa-gateway/data /var/lib/wa-gateway/blobs /var/lib/wa-gateway/backups /run/wa-gateway \
     && chown -R 10001:10001 /var/lib/wa-gateway /run/wa-gateway \
@@ -120,6 +130,7 @@ RUN rm -f \
       /app/node_modules/@wa-mcp-gateway/broker \
       /app/node_modules/@wa-mcp-gateway/egress-proxy \
       /app/node_modules/@wa-mcp-gateway/mcp-server \
+      /app/node_modules/@wa-mcp-gateway/mcp-stdio \
       /app/node_modules/@wa-mcp-gateway/owner-cli \
     && mkdir -p /var/lib/wa-gateway/auth \
     && chown -R 10001:10001 /var/lib/wa-gateway \
@@ -149,6 +160,7 @@ RUN rm -f \
       /app/node_modules/@wa-mcp-gateway/broker \
       /app/node_modules/@wa-mcp-gateway/transport-worker \
       /app/node_modules/@wa-mcp-gateway/mcp-server \
+      /app/node_modules/@wa-mcp-gateway/mcp-stdio \
       /app/node_modules/@wa-mcp-gateway/owner-cli
 
 USER 10001:10001
@@ -165,6 +177,8 @@ COPY --from=deps-mcp-server /app/node_modules ./node_modules
 
 COPY --from=deps-mcp-server /app/packages/core-contracts ./packages/core-contracts
 COPY --from=builder /app/packages/core-contracts/dist ./packages/core-contracts/dist
+COPY --from=deps-mcp-server /app/apps/mcp-stdio ./apps/mcp-stdio
+COPY --from=builder /app/apps/mcp-stdio/dist ./apps/mcp-stdio/dist
 COPY --from=deps-mcp-server /app/apps/mcp-server ./apps/mcp-server
 COPY --from=builder /app/apps/mcp-server/dist ./apps/mcp-server/dist
 

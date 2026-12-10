@@ -9,6 +9,7 @@
     { "path": "apps/egress-proxy" },
     { "path": "apps/broker" },
     { "path": "apps/owner-cli" },
+    { "path": "apps/mcp-stdio" },
     { "path": "apps/mcp-server" }
   ]
 }
