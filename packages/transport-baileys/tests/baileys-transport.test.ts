@@ -2000,7 +2000,7 @@ describe('BaileysAccountTransport', () => {
       syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
     });
 
-    await expect(fetchPromise).resolves.toEqual({ received: 2 });
+    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
     const emittedIds = events.flatMap((event) =>
       event.event === 'inboundMessage' ? [event.payload.messageId] : [],
     );
@@ -2046,7 +2046,74 @@ describe('BaileysAccountTransport', () => {
         count: 5,
         anchor: { messageId: 'ANCHOR-TIMEOUT', fromMe: true, timestampMs: 0 },
       }),
-    ).resolves.toEqual({ received: 0 });
+    ).resolves.toEqual({ received: 0, timedOut: true });
+  });
+
+  it('does not arm settle on a stray non-matching batch and accepts LID/altJid-mapped history', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 200,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const fetchPromise = transport.fetchHistory({
+      remoteJid: '15550101001@s.whatsapp.net',
+      count: 10,
+      altJids: ['1001001@lid'],
+      anchor: { messageId: 'ANCHOR-LID', fromMe: false, timestampMs: 1_700_000_000_000 },
+    });
+
+    // Stray batch: no accepted JID match, must not arm settle/resolve.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: '15559999999@s.whatsapp.net', pnJid: '15559999999@s.whatsapp.net' }],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-STRAY', remoteJid: '15559999999@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'stray' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(0);
+
+    // Matching batch: message keyed by LID only; chat maps LID -> PN so broker can resolve alias.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: '1001001@lid', pnJid: '15550101001@s.whatsapp.net', lidJid: '1001001@lid' }],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-LID', remoteJid: '1001001@lid', fromMe: false },
+          message: { conversation: 'older by lid' },
+          messageTimestamp: 1_690_000_000,
+        },
+        {
+          key: { id: 'HIST-ALT', remoteJid: '1001001@lid', remoteJidAlt: '15550101001@s.whatsapp.net', fromMe: true },
+          message: { conversation: 'already mapped' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+    const inbound = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload] : [],
+    );
+    expect(inbound.map((msg) => msg.messageId)).toEqual(['HIST-LID', 'HIST-ALT']);
+    expect(inbound[0]?.remoteJidAlt).toBe('15550101001@s.whatsapp.net');
   });
 
   it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {

@@ -912,6 +912,7 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       requested: 50,
       received: 12,
       anchor: 'stored',
+      timedOut: false,
     };
     expect(OwnerChatBackfillResponseSchema.parse(backfillResp)).toEqual(backfillResp);
     expect(
@@ -919,6 +920,18 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
     ).toBe(false);
     expect(
       OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, received: -1 }).success,
+    ).toBe(false);
+    expect(OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, timedOut: 'no' }).success).toBe(
+      false,
+    );
+    expect(
+      OwnerChatBackfillResponseSchema.safeParse({
+        accountId: 'acct_bot',
+        alias: 'alias_telecom_bot',
+        requested: 50,
+        received: 12,
+        anchor: 'stored',
+      }).success,
     ).toBe(false);
     expect(
       OwnerChatBackfillResponseSchema.safeParse({ ...backfillResp, extra: true }).success,

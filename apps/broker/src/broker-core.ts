@@ -1605,8 +1605,11 @@ export class BrokerCore {
       anchorKind = 'synthetic';
     }
 
-    const { received } = await this.slotRpc.fetchHistory(account.slotId, {
+    const { received, timedOut } = await this.slotRpc.fetchHistory(account.slotId, {
       remoteJid: aliasRecord.jid,
+      ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
+        ? { altJids: aliasRecord.altJids }
+        : {}),
       count,
       anchor,
     });
@@ -1623,6 +1626,7 @@ export class BrokerCore {
         requested: count,
         received,
         anchor: anchorKind,
+        timedOut,
       },
     });
 
@@ -1632,6 +1636,7 @@ export class BrokerCore {
       requested: count,
       received,
       anchor: anchorKind,
+      timedOut,
     });
   }
 

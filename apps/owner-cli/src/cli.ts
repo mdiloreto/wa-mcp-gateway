@@ -808,7 +808,11 @@ function formatHumanChatsList(data: OwnerChatsListResponse): string {
 }
 
 function formatHumanChatBackfill(data: OwnerChatBackfillResponse): string {
-  return `Backfill for alias '${data.alias}' on account '${data.accountId}': requested ${String(data.requested)}, received ${String(data.received)} (anchor: ${data.anchor}).\n`;
+  const base = `Backfill for alias '${data.alias}' on account '${data.accountId}': requested ${String(data.requested)}, received ${String(data.received)} (anchor: ${data.anchor}).`;
+  if (data.timedOut) {
+    return `${base} Timed out waiting for the phone; nothing older arrived or the phone did not answer.\n`;
+  }
+  return `${base}\n`;
 }
 
 function formatHumanMandateMutation(data: OwnerMandateMutationResponse): string {
@@ -1379,8 +1383,8 @@ export async function runOwnerCli(
       if (action === 'backfill') {
         assertAllowedFlags(parsed, 'chats backfill');
         const accountId = requireFlag(parsed, 'account');
-        const alias = requireFlag(parsed, 'alias');
-        if (alias.length > 128 || hasAsciiControlChar(alias)) {
+        const alias = requireFlag(parsed, 'alias').trim();
+        if (alias.length === 0 || alias.length > 128 || hasAsciiControlChar(alias)) {
           throw new GatewayError(
             'ERR_VALIDATION',
             'Backfill --alias must be 1..128 characters without control characters',
@@ -1388,6 +1392,13 @@ export async function runOwnerCli(
           );
         }
         const rawCount = getFlag(parsed, 'count');
+        if (rawCount !== undefined && !/^[0-9]+$/.test(rawCount)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Backfill --count must be an integer between 1 and ${MAX_CHAT_BACKFILL_COUNT}`,
+            { field: 'count' },
+          );
+        }
         const count = rawCount !== undefined ? Number(rawCount) : DEFAULT_CHAT_BACKFILL_COUNT;
         if (!Number.isInteger(count) || count < 1 || count > MAX_CHAT_BACKFILL_COUNT) {
           throw new GatewayError(

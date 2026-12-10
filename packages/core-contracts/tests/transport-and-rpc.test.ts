@@ -284,6 +284,7 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
         remoteJid: '15550101001@s.whatsapp.net',
         count: 50,
         anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 1_766_000_000_000 },
+        altJids: ['1001001@lid'],
       },
     });
     expect(fetchHistoryCmd.command).toBe('fetchHistory');
@@ -315,14 +316,34 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
         anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0, extra: 1 },
       }).success,
     ).toBe(false);
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 10,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0 },
+        altJids: [''],
+      }).success,
+    ).toBe(false);
+    expect(
+      TransportFetchHistoryInputSchema.safeParse({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 10,
+        anchor: { messageId: '3EB0AABBCCDD', fromMe: false, timestampMs: 0 },
+        altJids: Array.from({ length: 17 }, (_, i) => `100${i}@lid`),
+      }).success,
+    ).toBe(false);
 
-    const fetchHistoryResult = { received: 3 };
+    const fetchHistoryResult = { received: 3, timedOut: false };
     expect(TransportFetchHistoryResultSchema.parse(fetchHistoryResult)).toEqual(
       fetchHistoryResult,
     );
-    expect(TransportFetchHistoryResultSchema.safeParse({ received: -1 }).success).toBe(false);
+    expect(TransportFetchHistoryResultSchema.safeParse({ received: -1, timedOut: false }).success).toBe(false);
+    expect(TransportFetchHistoryResultSchema.safeParse({ received: 1 }).success).toBe(false);
     expect(
-      TransportFetchHistoryResultSchema.safeParse({ received: 1, extra: true }).success,
+      TransportFetchHistoryResultSchema.safeParse({ received: 1, timedOut: 'no' }).success,
+    ).toBe(false);
+    expect(
+      TransportFetchHistoryResultSchema.safeParse({ received: 1, timedOut: false, extra: true }).success,
     ).toBe(false);
     expect(
       RpcCommandResponseSchema.parse({
@@ -331,13 +352,13 @@ describe('AccountTransport contract, DisconnectReason taxonomy, RPC framing, and
         ok: true,
         result: fetchHistoryResult,
       }),
-    ).toMatchObject({ ok: true, result: { received: 3 } });
+    ).toMatchObject({ ok: true, result: { received: 3, timedOut: false } });
     expect(
       RpcCommandResponseSchema.safeParse({
         type: 'response',
         requestId: 'req-history-1',
         ok: true,
-        result: { received: 'three' },
+        result: { received: 'three', timedOut: false },
       }).success,
     ).toBe(false);
 

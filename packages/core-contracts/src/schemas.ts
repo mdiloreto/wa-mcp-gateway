@@ -824,6 +824,7 @@ export const OwnerChatBackfillResponseSchema = z.strictObject({
   requested: z.number().int().min(1).max(MAX_CHAT_BACKFILL_COUNT),
   received: z.number().int().min(0),
   anchor: OwnerChatBackfillAnchorSchema,
+  timedOut: z.boolean(),
 });
 export type OwnerChatBackfillResponse = z.infer<typeof OwnerChatBackfillResponseSchema>;
 

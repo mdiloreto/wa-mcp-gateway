@@ -199,6 +199,14 @@ wa-owner chats backfill --account work --alias finance \
 
 The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stored"`). If the alias has no stored messages yet, a synthetic anchor is sent (`anchor: "synthetic"`) and whether the phone honours it depends on WhatsApp. `received: 0` is a valid answer when the phone has nothing older or is offline.
 
+#### Limitations
+
+- `received` counts messages the transport emitted for the requested chat. The broker may still drop or dedupe some (for example unregistered or duplicate messages), so it is an upper bound on what was stored.
+- Backfilled messages get new message sequence numbers. An agent that follows the message cursor (`wa_messages_wait`) sees them as new events, out of chronological order. Only backfill chats whose agents can handle old messages.
+- Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
+- Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
+- `timedOut: true` means the phone did not answer within 30 seconds, or the socket dropped.
+
 | Command | Flag | Behavior |
 | --- | --- | --- |
 | `chats backfill` | `--account <id>` | Linked account that owns the alias. |

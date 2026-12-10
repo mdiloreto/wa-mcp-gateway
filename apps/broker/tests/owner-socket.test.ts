@@ -1511,7 +1511,10 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     await h.initPassphrase();
 
     const slot1 = await h.connectSlot('slot-1', {
-      onFetchHistory: (input) => ({ received: input.count > 10 ? 7 : 2 }),
+      onFetchHistory: (input) => ({
+        received: input.count > 10 ? 7 : 2,
+        timedOut: input.count === 99,
+      }),
     });
 
     await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
@@ -1585,6 +1588,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       requested: defaultCount,
       received: 7,
       anchor: 'synthetic',
+      timedOut: false,
     });
     expect(slot1.fetchedHistories).toHaveLength(1);
     expect(slot1.fetchedHistories[0]).toMatchObject({
@@ -1593,6 +1597,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       anchor: { fromMe: true },
     });
     expect(slot1.fetchedHistories[0]?.anchor.messageId).toMatch(/^[0-9A-F]{20}$/);
+    expect(slot1.fetchedHistories[0]).not.toHaveProperty('altJids');
 
     // 5. Stored anchor = OLDEST message by WhatsApp timestamp (inbound -> fromMe false)
     h.broker.store.messages.append({
@@ -1622,6 +1627,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       requested: 5,
       received: 2,
       anchor: 'stored',
+      timedOut: false,
     });
     expect(slot1.fetchedHistories[1]).toEqual({
       remoteJid: aliasJid,
@@ -1631,6 +1637,47 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
         fromMe: false,
         timestampMs: Date.parse('2026-12-01T00:00:00.000Z'),
       },
+    });
+
+    // 6b. Alias altJids are forwarded and timedOut reaches response + audit.
+    const altAliasParams = {
+      accountId: 'acct_bot',
+      alias: 'alias_backfill_alt',
+      jid: '15559990002@s.whatsapp.net',
+      altJids: ['1001001@lid'],
+      type: 'dm',
+      displayName: 'Backfill Alt',
+      allowlisted: true,
+    };
+    const addAltAlias = await ownerUnixRequest(h.socketPath, 'POST', '/owner/aliases', {
+      ...altAliasParams,
+      stepUp: await createStepUpCred(h.socketPath, 'alias:add', {
+        accountId: 'acct_bot',
+        alias: 'alias_backfill_alt',
+        jid: '15559990002@s.whatsapp.net',
+        altJids: ['1001001@lid'],
+        type: 'dm',
+        displayName: 'Backfill Alt',
+        allowlisted: true,
+      }),
+    });
+    expect(addAltAlias.status).toBe(201);
+    const timedOutParams = { accountId: 'acct_bot', alias: 'alias_backfill_alt', count: 99 };
+    const timedOutRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill', {
+      ...timedOutParams,
+      stepUp: await createStepUpCred(h.socketPath, 'chat:backfill', timedOutParams),
+    });
+    expect(timedOutRes.status).toBe(200);
+    expect(timedOutRes.body).toMatchObject({
+      alias: 'alias_backfill_alt',
+      requested: 99,
+      received: 7,
+      timedOut: true,
+    });
+    expect(slot1.fetchedHistories[2]).toMatchObject({
+      remoteJid: '15559990002@s.whatsapp.net',
+      altJids: ['1001001@lid'],
+      count: 99,
     });
 
     // 6. Count bounds rejected by the strict owner body schema
@@ -1647,7 +1694,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       accountId: 'acct_bot',
       eventType: 'chat_history_backfill',
     });
-    expect(audits).toHaveLength(2);
+    expect(audits).toHaveLength(3);
     for (const audit of audits) {
       expect(Object.keys(audit.metadata).sort()).toEqual([
         'alias',
@@ -1655,10 +1702,13 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
         'anchor',
         'received',
         'requested',
+        'timedOut',
       ]);
       expect(JSON.stringify(audit.metadata)).not.toContain('@');
-      expect(audit.metadata.aliasId).toBe(aliasId);
     }
+    expect(audits[0]?.metadata).toMatchObject({ aliasId, timedOut: false });
+    expect(audits[1]?.metadata).toMatchObject({ aliasId, timedOut: false });
+    expect(audits[2]?.metadata).toMatchObject({ alias: 'alias_backfill_alt', timedOut: true });
 
     // 8. Offline slot fails closed with 503 ERR_SLOT_OFFLINE
     await slot1.close();

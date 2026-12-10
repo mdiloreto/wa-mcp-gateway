@@ -402,20 +402,90 @@ function tryNormalizeJid(raw: string | null | undefined): string | undefined {
   }
 }
 
+function addAcceptedJid(acceptedJids: Set<string>, jid: string | null | undefined): void {
+  if (typeof jid !== 'string' || jid.length === 0) {
+    return;
+  }
+  acceptedJids.add(jid);
+  const normalized = tryNormalizeJid(jid);
+  if (normalized !== undefined) {
+    acceptedJids.add(normalized);
+  }
+}
+
+function isAcceptedJid(jid: string | null | undefined, acceptedJids: ReadonlySet<string>): boolean {
+  if (typeof jid !== 'string' || jid.length === 0) {
+    return false;
+  }
+  if (acceptedJids.has(jid)) {
+    return true;
+  }
+  const normalized = tryNormalizeJid(jid);
+  return normalized !== undefined && acceptedJids.has(normalized);
+}
+
 function messageBelongsToJids(msg: WAMessage, acceptedJids: ReadonlySet<string>): boolean {
-  for (const candidate of [msg.key.remoteJid, msg.key.remoteJidAlt]) {
-    if (typeof candidate !== 'string' || candidate.length === 0) {
+  return (
+    isAcceptedJid(msg.key.remoteJid, acceptedJids) ||
+    isAcceptedJid(msg.key.remoteJidAlt, acceptedJids)
+  );
+}
+
+interface HistorySyncChatIdentity {
+  id?: string | null;
+  pnJid?: string | null;
+  lidJid?: string | null;
+  accountLid?: string | null;
+}
+
+function readChatIdentityCandidates(chat: Chat): readonly (string | null | undefined)[] {
+  const identity = chat as unknown as HistorySyncChatIdentity;
+  return [identity.id, identity.pnJid, identity.lidJid, identity.accountLid];
+}
+
+function expandAcceptedJidsFromChats(
+  acceptedJids: Set<string>,
+  chats: BaileysEventMap['messaging-history.set']['chats'],
+): void {
+  for (const chat of chats) {
+    const candidates = readChatIdentityCandidates(chat);
+    const matches = candidates.some((candidate) => isAcceptedJid(candidate, acceptedJids));
+    if (!matches) {
       continue;
     }
-    if (acceptedJids.has(candidate)) {
-      return true;
-    }
-    const normalized = tryNormalizeJid(candidate);
-    if (normalized !== undefined && acceptedJids.has(normalized)) {
-      return true;
+    for (const candidate of candidates) {
+      addAcceptedJid(acceptedJids, candidate);
     }
   }
-  return false;
+}
+
+function resolvePnJidForAcceptedMessage(
+  msg: WAMessage,
+  acceptedJids: ReadonlySet<string>,
+  chats: BaileysEventMap['messaging-history.set']['chats'],
+): string | undefined {
+  const remoteJid = msg.key.remoteJid;
+  const remoteJidAlt = msg.key.remoteJidAlt;
+  if (typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0) {
+    return undefined;
+  }
+  if (typeof remoteJid !== 'string' || remoteJid.length === 0) {
+    return undefined;
+  }
+  for (const chat of chats) {
+    const identity = chat as unknown as HistorySyncChatIdentity;
+    const candidates = [identity.id, identity.pnJid, identity.lidJid];
+    const matchesMessage = candidates.some((candidate) => candidate === remoteJid);
+    const matchesAccepted = candidates.some((candidate) => isAcceptedJid(candidate, acceptedJids));
+    if (!matchesMessage || !matchesAccepted) {
+      continue;
+    }
+    const pnJid = identity.pnJid;
+    if (typeof pnJid === 'string' && pnJid.length > 0 && pnJid !== remoteJid) {
+      return pnJid;
+    }
+  }
+  return undefined;
 }
 
 function createChunkedAsyncIterable(
@@ -443,7 +513,7 @@ class RelayTimeoutError extends Error {
 }
 
 interface PendingHistoryFetch {
-  readonly acceptedJids: ReadonlySet<string>;
+  readonly acceptedJids: Set<string>;
   received: number;
   settleTimer: TimerHandle | null;
   timeoutTimer: TimerHandle | null;
@@ -1075,11 +1145,11 @@ export class BaileysAccountTransport implements AccountTransport {
       );
     }
 
-    const { remoteJid, count, anchor } = parsed.data;
-    const normalizedRequested = tryNormalizeJid(remoteJid);
-    const acceptedJids = new Set<string>([remoteJid]);
-    if (normalizedRequested !== undefined) {
-      acceptedJids.add(normalizedRequested);
+    const { remoteJid, count, anchor, altJids } = parsed.data;
+    const acceptedJids = new Set<string>();
+    addAcceptedJid(acceptedJids, remoteJid);
+    for (const altJid of altJids ?? []) {
+      addAcceptedJid(acceptedJids, altJid);
     }
 
     const resultPromise = new Promise<TransportFetchHistoryResult>((resolve) => {
@@ -1092,7 +1162,7 @@ export class BaileysAccountTransport implements AccountTransport {
       };
       this.pendingHistoryFetch = pending;
       pending.timeoutTimer = setTimeout(() => {
-        this.finishPendingHistoryFetch();
+        this.finishPendingHistoryFetch(true);
       }, this.historyFetchTimeoutMs);
     });
 
@@ -1103,7 +1173,7 @@ export class BaileysAccountTransport implements AccountTransport {
         anchor.timestampMs,
       );
     } catch (error) {
-      this.finishPendingHistoryFetch();
+      this.finishPendingHistoryFetch(true);
       if (isGatewayError(error)) {
         throw error;
       }
@@ -1120,7 +1190,7 @@ export class BaileysAccountTransport implements AccountTransport {
    * Resolves the in-flight history fetch (if any) with what has been received so far and
    * clears its settle/overall timers. Called on settle, timeout, RPC error, or socket teardown.
    */
-  private finishPendingHistoryFetch(): void {
+  private finishPendingHistoryFetch(timedOut: boolean): void {
     const pending = this.pendingHistoryFetch;
     if (pending === null) {
       return;
@@ -1132,7 +1202,7 @@ export class BaileysAccountTransport implements AccountTransport {
       clearTimeout(pending.timeoutTimer);
     }
     this.pendingHistoryFetch = null;
-    pending.resolve({ received: pending.received });
+    pending.resolve({ received: pending.received, timedOut });
   }
 
   /**
@@ -1733,22 +1803,40 @@ export class BaileysAccountTransport implements AccountTransport {
         return;
       }
 
+      expandAcceptedJidsFromChats(pending.acceptedJids, payload.chats);
+
+      let matchedBatch = false;
       for (const msg of payload.messages) {
         if (!messageBelongsToJids(msg, pending.acceptedJids)) {
           continue;
         }
-        if (this.emitMappedInboundMessage(msg) !== null) {
+        const pnJid = resolvePnJidForAcceptedMessage(msg, pending.acceptedJids, payload.chats);
+        const mappedMessage =
+          pnJid !== undefined
+            ? ({
+                ...msg,
+                key: {
+                  ...msg.key,
+                  remoteJidAlt: pnJid,
+                },
+              } as WAMessage)
+            : msg;
+        if (this.emitMappedInboundMessage(mappedMessage) !== null) {
           pending.received += 1;
+          matchedBatch = true;
         }
       }
 
-      // Resolve after the first batch plus a short settle window to catch further chunks.
-      if (pending.settleTimer !== null) {
-        clearTimeout(pending.settleTimer);
+      // Resolve only after a batch that actually matched the requested chat; a stray batch
+      // with no match must not arm the settle timer or drop a later matching batch.
+      if (matchedBatch) {
+        if (pending.settleTimer !== null) {
+          clearTimeout(pending.settleTimer);
+        }
+        pending.settleTimer = setTimeout(() => {
+          this.finishPendingHistoryFetch(false);
+        }, this.historyFetchSettleMs);
       }
-      pending.settleTimer = setTimeout(() => {
-        this.finishPendingHistoryFetch();
-      }, this.historyFetchSettleMs);
     };
 
     const onChatsUpsert = (chats: Chat[]): void => {
@@ -2017,7 +2105,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private async teardownSocket(): Promise<void> {
     this.clearConnectWatchdog();
-    this.finishPendingHistoryFetch();
+    this.finishPendingHistoryFetch(true);
     const active = this.socket;
     this.socket = null;
     if (this.detachSocketListeners !== null) {

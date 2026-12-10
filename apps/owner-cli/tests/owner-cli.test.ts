@@ -177,7 +177,7 @@ async function connectFakeSlot(
           });
         } else if (cmd.command === 'fetchHistory') {
           const params = cmd.params as { readonly count: number };
-          sendOk({ received: Math.min(params.count, 3) });
+          sendOk({ received: Math.min(params.count, 3), timedOut: params.count === 99 });
         } else {
           sendOk({ ok: true });
         }
@@ -1975,13 +1975,31 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       'ERR_VALIDATION',
     );
 
-    const backfill = await execCli(socketPath, [
+    const backfillSciCount = await execCli(socketPath, [
       'chats',
       'backfill',
       '--account',
       'acct_bot',
       '--alias',
       'alias_savings_group',
+      '--count',
+      '1e2',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(backfillSciCount.result.exitCode).toBe(1);
+    expect((backfillSciCount.json as { error: { code: string } }).error.code).toBe(
+      'ERR_VALIDATION',
+    );
+
+    const backfill = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      '  alias_savings_group  ',
       '--count',
       '5',
       '--stepup-passphrase',
@@ -1995,6 +2013,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       requested: 5,
       received: 3,
       anchor: 'synthetic',
+      timedOut: false,
     });
 
     const backfillHuman = await execCli(socketPath, [
@@ -2012,6 +2031,23 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(backfillHuman.result.exitCode).toBe(0);
     expect(backfillHuman.stdout).toContain(
       "Backfill for alias 'alias_savings_group' on account 'acct_bot': requested 5, received 3 (anchor: synthetic).",
+    );
+
+    const backfillTimedOut = await execCli(socketPath, [
+      'chats',
+      'backfill',
+      '--account',
+      'acct_bot',
+      '--alias',
+      'alias_savings_group',
+      '--count',
+      '99',
+      '--stepup-passphrase',
+      PASSPHRASE,
+    ]);
+    expect(backfillTimedOut.result.exitCode).toBe(0);
+    expect(backfillTimedOut.stdout).toContain(
+      "Backfill for alias 'alias_savings_group' on account 'acct_bot': requested 99, received 3 (anchor: synthetic). Timed out waiting for the phone; nothing older arrived or the phone did not answer.",
     );
 
     // 5. Personal account mandate guardrails, overrides, and risk warnings

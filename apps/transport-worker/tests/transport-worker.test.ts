@@ -774,7 +774,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
       type: 'response',
       requestId: 'req-fetch-history',
       ok: true,
-      result: { received: 1 },
+      result: { received: 1, timedOut: false },
     });
 
     // Unsupported fetchHistory returns explicit ERR_UNSUPPORTED_OPERATION when the transport lacks it

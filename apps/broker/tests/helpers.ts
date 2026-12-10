@@ -459,7 +459,7 @@ export class FakeSlotRpcClient {
           const res: TransportFetchHistoryResult =
             this.handlers.onFetchHistory !== undefined
               ? await this.handlers.onFetchHistory(cmd.params)
-              : { received: 0 };
+              : { received: 0, timedOut: false };
           this.sendOk(cmd.requestId, res);
           return;
         }
