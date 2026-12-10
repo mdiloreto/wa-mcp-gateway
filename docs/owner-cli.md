@@ -205,7 +205,7 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 - Backfilled messages get new message sequence numbers. An agent that follows the message cursor (`wa_messages_wait`) sees them as new events, out of chronological order. Only backfill chats whose agents can handle old messages.
 - Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
 - Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
-- `timedOut: true` means the phone did not answer within 30 seconds, or the socket dropped.
+- `timedOut: true` means no message for the chat arrived within 30 seconds: the phone did not answer, answered with nothing older, or the socket dropped. A repeat backfill of the same chat before the transport reconnects can also time out, because Baileys does not resend the chat's LID mapping on that socket.
 
 | Command | Flag | Behavior |
 | --- | --- | --- |

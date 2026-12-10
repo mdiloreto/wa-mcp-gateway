@@ -435,12 +435,11 @@ interface HistorySyncChatIdentity {
   id?: string | null;
   pnJid?: string | null;
   lidJid?: string | null;
-  accountLid?: string | null;
 }
 
 function readChatIdentityCandidates(chat: Chat): readonly (string | null | undefined)[] {
   const identity = chat as unknown as HistorySyncChatIdentity;
-  return [identity.id, identity.pnJid, identity.lidJid, identity.accountLid];
+  return [identity.id, identity.pnJid, identity.lidJid];
 }
 
 function expandAcceptedJidsFromChats(

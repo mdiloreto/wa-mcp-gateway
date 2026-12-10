@@ -1608,7 +1608,7 @@ export class BrokerCore {
     const { received, timedOut } = await this.slotRpc.fetchHistory(account.slotId, {
       remoteJid: aliasRecord.jid,
       ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
-        ? { altJids: aliasRecord.altJids }
+        ? { altJids: aliasRecord.altJids.slice(0, 16) }
         : {}),
       count,
       anchor,
