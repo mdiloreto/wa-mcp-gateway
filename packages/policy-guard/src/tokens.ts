@@ -1,8 +1,12 @@
 import {
   GatewayError,
+  PermissionTierSchema,
   SHA256_HEX_REGEX,
   TOKEN_SCOPE_TOOL_MAP,
+  TOOL_REQUIRED_SCOPE_MAP,
+  resolvePermissionTierRank,
   type McpToolName,
+  type PermissionTier,
   type TokenIntrospectResponse,
   type TokenScope,
 } from '@wa-mcp-gateway/core-contracts';
@@ -42,6 +46,84 @@ export interface PolicyTokenRecord {
   readonly readAliasIds?: readonly string[] | null;
   readonly identityAliasIds?: readonly string[] | null;
   readonly principalId?: string | null;
+  readonly permissionTier?: PermissionTier | null;
+}
+
+const FULL_TOKEN_SCOPES = Object.freeze([
+  'read',
+  'mandates:read',
+  'media:download',
+  'send:text',
+  'send:media',
+  'send:menu',
+  'media:stage',
+  'outbox:cancel',
+] as const);
+
+export const TIER_ALLOWED_SCOPES: Readonly<Record<PermissionTier, readonly TokenScope[]>> =
+  Object.freeze({
+    L0: Object.freeze([] as const),
+    L1: Object.freeze(['read', 'mandates:read', 'media:download'] as const),
+    L2: FULL_TOKEN_SCOPES,
+    L3: FULL_TOKEN_SCOPES,
+    L4: FULL_TOKEN_SCOPES,
+  });
+
+/**
+ * Validates that every requested token scope is permitted under `tier` (`L0`–`L4`).
+ * Legacy unscoped tokens (`tier === null | undefined`) bypass tier ceiling checks.
+ */
+export function validateTokenScopesForTier(
+  scopes: readonly TokenScope[],
+  tier?: PermissionTier | null,
+): void {
+  if (tier === undefined || tier === null) {
+    return;
+  }
+  const parsed = PermissionTierSchema.safeParse(tier);
+  if (!parsed.success) {
+    throw new GatewayError('ERR_VALIDATION', `Invalid permission tier '${tier}'`, {
+      field: 'permissionTier',
+    });
+  }
+  const allowed = TIER_ALLOWED_SCOPES[parsed.data];
+  for (const scope of scopes) {
+    if (!allowed.includes(scope)) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Token scope '${scope}' is not permitted for permission tier '${parsed.data}'`,
+        { field: 'scopes', scope, permissionTier: parsed.data },
+      );
+    }
+  }
+}
+
+/**
+ * Determines whether transitioning from `currentTier` to `nextTier` is a privilege upgrade (R7).
+ * Legacy tokens (`currentTier === null | undefined`) rank as `L3`, so `null -> L4` is an upgrade
+ * while `null -> L0 | L1 | L2 | L3` is not.
+ */
+export function isTierUpgrade(
+  currentTier: PermissionTier | null | undefined,
+  nextTier: PermissionTier,
+): boolean {
+  const parsedNext = PermissionTierSchema.safeParse(nextTier);
+  if (!parsedNext.success) {
+    throw new GatewayError('ERR_VALIDATION', `Invalid permission tier '${nextTier}'`, {
+      field: 'permissionTier',
+    });
+  }
+  if (currentTier !== undefined && currentTier !== null) {
+    const parsedCurrent = PermissionTierSchema.safeParse(currentTier);
+    if (!parsedCurrent.success) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        `Invalid current permission tier '${currentTier}'`,
+        { field: 'permissionTier' },
+      );
+    }
+  }
+  return resolvePermissionTierRank(parsedNext.data) > resolvePermissionTierRank(currentTier);
 }
 
 export type TokenPrincipalRef =
@@ -181,13 +263,48 @@ export function isToolAuthorizedByScopes(
 }
 
 /**
- * Verifies that `token` carries the `TokenScope` required to invoke `toolName`.
- * Throws `ERR_POLICY_DENIED` otherwise.
+ * Returns true if `token` is authorized to invoke `toolName` under BOTH its
+ * `permissionTier` ceiling (`L0` denies all tools; `L1` denies all send/stage/cancel tools)
+ * and its `scopes` list (`effectiveScopes = scopes ∩ TIER_ALLOWED_SCOPES[tier]`).
+ */
+export function isToolAuthorizedByToken(
+  token: Pick<PolicyTokenRecord, 'scopes' | 'permissionTier'>,
+  toolName: McpToolName,
+): boolean {
+  const tier = token.permissionTier ?? null;
+  if (tier !== null) {
+    const requiredScope = TOOL_REQUIRED_SCOPE_MAP[toolName];
+    if (!TIER_ALLOWED_SCOPES[tier].includes(requiredScope)) {
+      return false;
+    }
+  }
+  return isToolAuthorizedByScopes(token.scopes, toolName);
+}
+
+/**
+ * Verifies that `token` satisfies both its `permissionTier` ceiling and the `TokenScope`
+ * required to invoke `toolName`. Throws `ERR_POLICY_DENIED` otherwise.
  */
 export function assertTokenScopeForTool(
-  token: Pick<PolicyTokenRecord, 'scopes'>,
+  token: Pick<PolicyTokenRecord, 'scopes' | 'permissionTier'>,
   toolName: McpToolName,
 ): void {
+  const tier = token.permissionTier ?? null;
+  if (tier === 'L0') {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Token is locked at permission tier L0 and denies all tools',
+    );
+  }
+  if (tier !== null) {
+    const requiredScope = TOOL_REQUIRED_SCOPE_MAP[toolName];
+    if (!TIER_ALLOWED_SCOPES[tier].includes(requiredScope)) {
+      throw new GatewayError(
+        'ERR_POLICY_DENIED',
+        `Token permission tier '${tier}' does not permit tool '${toolName}'`,
+      );
+    }
+  }
   if (!isToolAuthorizedByScopes(token.scopes, toolName)) {
     throw new GatewayError(
       'ERR_POLICY_DENIED',
@@ -408,5 +525,6 @@ export function introspectCapabilityToken(
     readAliasIds: grants.readAliasIds !== null ? [...grants.readAliasIds] : null,
     identityAliasIds: grants.identityAliasIds !== null ? [...grants.identityAliasIds] : null,
     principalId: resolveTokenPrincipalId(verified),
+    ...(verified.permissionTier !== undefined ? { permissionTier: verified.permissionTier } : {}),
   };
 }
