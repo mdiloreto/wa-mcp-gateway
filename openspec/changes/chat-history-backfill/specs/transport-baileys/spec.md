@@ -4,13 +4,27 @@
 
 ### Requirement: Owner-requested ON_DEMAND history only
 
-The Baileys transport MUST keep `syncFullHistory: false` and MUST reject every history sync type (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`, `PUSH_NAME`, and any other type) as before. It MUST process `ON_DEMAND` history ONLY while an owner-requested `fetchHistory` RPC is in flight on that transport instance, and MUST reject unsolicited `ON_DEMAND` notifications. Returned messages MUST be emitted through the same `inboundMessage` mapping path as live `messages.upsert` events, filtered to the requested chat, so broker alias resolution, self-chat drop, and message-id dedupe still apply. The history blob download MUST use the existing Baileys `fetchAgent` / egress proxy with no new egress path.
+The Baileys transport MUST keep `syncFullHistory: false`. It MUST process `ON_DEMAND` history ONLY while an owner-requested `fetchHistory` RPC is in flight on that transport instance, and MUST reject unsolicited `ON_DEMAND` notifications. Returned messages MUST be emitted through the same `inboundMessage` mapping path as live `messages.upsert` events, filtered to the requested chat, so broker alias resolution, self-chat drop, and message-id dedupe still apply. The history blob download MUST use the existing Baileys `fetchAgent` / egress proxy with no new egress path.
 
 #### Scenario: ON_DEMAND history is processed only during an owner-requested fetch
 
-- **WHEN** Baileys delivers a `messaging-history.set` with `syncType: ON_DEMAND` while no `fetchHistory` call is pending, or delivers `RECENT`/`FULL`/`INITIAL_BOOTSTRAP`/`PUSH_NAME` history at any time
+- **WHEN** Baileys delivers a `messaging-history.set` with `syncType: ON_DEMAND` while no `fetchHistory` call is pending
 - **THEN** `shouldSyncHistoryMessage` returns false, the history is not downloaded or emitted, and no inbound message is stored
-- **AND** while a `fetchHistory` call is pending, the same predicate returns true for `ON_DEMAND` and still false for every other history type
+- **AND** while a `fetchHistory` call is pending, the same predicate returns true for `ON_DEMAND`
+
+### Requirement: Link-time history is kept and emitted
+
+The Baileys transport MUST keep link-time history sync (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`) whether or not a fetch is pending, and MUST emit every message of such a batch through the same `inboundMessage` mapping path as live messages, without transport-side alias or JID filtering; the broker drops unregistered chats and the self-chat before storage. For a LID-keyed message without `remoteJidAlt`, the transport MUST inject the phone-number JID from `lidPnMappings` or from the matching chat's `pnJid`. `PUSH_NAME`, `NON_BLOCKING_DATA`, and `INITIAL_STATUS_V3` MUST stay rejected, and a link-time batch MUST NOT count toward or settle a pending `fetchHistory`.
+
+#### Scenario: Link-time batch is emitted
+
+- **WHEN** Baileys delivers a `messaging-history.set` with `syncType: INITIAL_BOOTSTRAP`, `RECENT`, or `FULL` containing messages from multiple chats
+- **THEN** one `inboundMessage` event is emitted per message through the normal inbound pipeline
+
+#### Scenario: Link-time batch does not affect a pending fetch
+
+- **WHEN** a link-time batch arrives while a `fetchHistory` call is pending
+- **THEN** the fetch still resolves only from its own `ON_DEMAND` batch or timeout, with `received` unchanged by the link-time messages
 
 #### Scenario: Requested chat messages are emitted, other chats dropped
 

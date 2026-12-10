@@ -1944,7 +1944,7 @@ describe('BaileysAccountTransport', () => {
     fakeSocket.emit('connection.update', { connection: 'open' });
     expect(transport.getState()).toBe('open');
 
-    // 2. Predicate rejects every other history type and unsolicited ON_DEMAND.
+    // 2. Predicate keeps link-time history and accepts ON_DEMAND only while a fetch is pending.
     const predicate = createdConfigs[0]?.shouldSyncHistoryMessage;
     expect(predicate).toBeDefined();
     if (predicate === undefined) {
@@ -1954,7 +1954,13 @@ describe('BaileysAccountTransport', () => {
       proto.Message.HistorySyncType.INITIAL_BOOTSTRAP,
       proto.Message.HistorySyncType.RECENT,
       proto.Message.HistorySyncType.FULL,
+    ]) {
+      expect(predicate({ syncType })).toBe(true);
+    }
+    for (const syncType of [
       proto.Message.HistorySyncType.PUSH_NAME,
+      proto.Message.HistorySyncType.NON_BLOCKING_DATA,
+      proto.Message.HistorySyncType.INITIAL_STATUS_V3,
     ]) {
       expect(predicate({ syncType })).toBe(false);
     }
@@ -1969,9 +1975,9 @@ describe('BaileysAccountTransport', () => {
         timestampMs: 1_700_000_000_000,
       },
     ]);
-    // Pending fetch allows ON_DEMAND only.
+    // Pending fetch allows ON_DEMAND and keeps link-time history.
     expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(true);
-    expect(predicate({ syncType: proto.Message.HistorySyncType.RECENT })).toBe(false);
+    expect(predicate({ syncType: proto.Message.HistorySyncType.RECENT })).toBe(true);
 
     // 4. A second concurrent fetch is rejected.
     await expect(transport.fetchHistory(request)).rejects.toMatchObject({
@@ -2114,6 +2120,210 @@ describe('BaileysAccountTransport', () => {
     );
     expect(inbound.map((msg) => msg.messageId)).toEqual(['HIST-LID', 'HIST-ALT']);
     expect(inbound[0]?.remoteJidAlt).toBe('15550101001@s.whatsapp.net');
+  });
+
+  it('keeps link-time history with or without a pending fetch and gates ON_DEMAND on the fetch', async () => {
+    const authDir = await makeTempDir();
+    const createdConfigs: UserFacingSocketConfig[] = [];
+    const fakeSocket = createFakeSocket();
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 10,
+      historyFetchTimeoutMs: 25,
+      socketFactory: (cfg) => {
+        createdConfigs.push(cfg);
+        return fakeSocket.socket;
+      },
+    });
+    transports.push(transport);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const predicate = createdConfigs[0]?.shouldSyncHistoryMessage;
+    if (predicate === undefined) {
+      throw new Error('Expected shouldSyncHistoryMessage in socket config');
+    }
+    const linkTimeTypes = [
+      proto.Message.HistorySyncType.INITIAL_BOOTSTRAP,
+      proto.Message.HistorySyncType.RECENT,
+      proto.Message.HistorySyncType.FULL,
+    ];
+    const rejectedTypes = [
+      proto.Message.HistorySyncType.PUSH_NAME,
+      proto.Message.HistorySyncType.NON_BLOCKING_DATA,
+      proto.Message.HistorySyncType.INITIAL_STATUS_V3,
+    ];
+
+    // Without a pending fetch: link-time history is kept, ON_DEMAND is not.
+    for (const syncType of linkTimeTypes) {
+      expect(predicate({ syncType })).toBe(true);
+    }
+    for (const syncType of rejectedTypes) {
+      expect(predicate({ syncType })).toBe(false);
+    }
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+
+    const request = {
+      remoteJid: '15550101001@s.whatsapp.net',
+      count: 5,
+      anchor: { messageId: 'ANCHOR-PREDICATE', fromMe: false, timestampMs: 0 },
+    } as const;
+
+    // With a pending fetch: link-time history stays kept and ON_DEMAND is now accepted.
+    const fetchPromise = transport.fetchHistory(request);
+    for (const syncType of linkTimeTypes) {
+      expect(predicate({ syncType })).toBe(true);
+    }
+    for (const syncType of rejectedTypes) {
+      expect(predicate({ syncType })).toBe(false);
+    }
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(true);
+
+    await expect(fetchPromise).resolves.toEqual({ received: 0, timedOut: true });
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+  });
+
+  it('emits every message of a link-time history batch from multiple chats through the inbound pipeline', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'LINK-CHAT-1A', remoteJid: '15550101001@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'first chat one' },
+        },
+        {
+          key: { id: 'LINK-CHAT-2', remoteJid: '15550202002@s.whatsapp.net', fromMe: true },
+          message: { conversation: 'second chat' },
+        },
+        {
+          key: { id: 'LINK-CHAT-1B', remoteJid: '15550101001@s.whatsapp.net', fromMe: true },
+          message: { conversation: 'first chat two' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+    });
+
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['LINK-CHAT-1A', 'LINK-CHAT-2', 'LINK-CHAT-1B']);
+  });
+
+  it('fills remoteJidAlt for LID-keyed link-time messages from lid mappings, chats, or an existing alt', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: '1001002@lid', pnJid: '15550101002@s.whatsapp.net', lidJid: '1001002@lid' }],
+      contacts: [],
+      lidPnMappings: [{ lid: '1001001@lid', pn: '15550101001@s.whatsapp.net' }],
+      messages: [
+        {
+          key: { id: 'LINK-LID-MAPPING', remoteJid: '1001001@lid', fromMe: false },
+          message: { conversation: 'mapped by lidPnMappings' },
+        },
+        {
+          key: { id: 'LINK-LID-CHAT', remoteJid: '1001002@lid', fromMe: false },
+          message: { conversation: 'mapped by chat pnJid' },
+        },
+        {
+          key: {
+            id: 'LINK-LID-EXISTING-ALT',
+            remoteJid: '1001003@lid',
+            remoteJidAlt: '15550101003@s.whatsapp.net',
+            fromMe: false,
+          },
+          message: { conversation: 'already mapped' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+    });
+
+    const inbound = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload] : [],
+    );
+    expect(inbound.map((msg) => [msg.messageId, msg.remoteJidAlt])).toEqual([
+      ['LINK-LID-MAPPING', '15550101001@s.whatsapp.net'],
+      ['LINK-LID-CHAT', '15550101002@s.whatsapp.net'],
+      ['LINK-LID-EXISTING-ALT', '15550101003@s.whatsapp.net'],
+    ]);
+  });
+
+  it('does not let a link-time history batch satisfy a pending fetch', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 10,
+      historyFetchTimeoutMs: 25,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const requestedJid = '15550101001@s.whatsapp.net';
+    const fetchPromise = transport.fetchHistory({
+      remoteJid: requestedJid,
+      count: 5,
+      anchor: { messageId: 'ANCHOR-LINK-TIME', fromMe: false, timestampMs: 1_700_000_000_000 },
+    });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'LINK-TIME-MATCH', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'link-time history' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.RECENT,
+    });
+
+    // The link-time batch is still emitted, but the pending fetch only counts its own ON_DEMAND.
+    await expect(fetchPromise).resolves.toEqual({ received: 0, timedOut: true });
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['LINK-TIME-MATCH']);
   });
 
   it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {

@@ -487,6 +487,41 @@ function resolvePnJidForAcceptedMessage(
   return undefined;
 }
 
+/**
+ * Finds the phone-number JID for a LID-keyed history message so the broker can resolve its
+ * alias. Returns undefined when the key already carries an alternative JID or is not LID-keyed.
+ */
+function resolvePnJidForLinkTimeMessage(
+  msg: WAMessage,
+  lidPnMappings: BaileysEventMap['messaging-history.set']['lidPnMappings'],
+  chats: BaileysEventMap['messaging-history.set']['chats'],
+): string | undefined {
+  const remoteJid = msg.key.remoteJid;
+  if (typeof remoteJid !== 'string' || !remoteJid.endsWith('@lid')) {
+    return undefined;
+  }
+  const remoteJidAlt = msg.key.remoteJidAlt;
+  if (typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0) {
+    return undefined;
+  }
+  for (const mapping of lidPnMappings ?? []) {
+    if (mapping.lid === remoteJid && typeof mapping.pn === 'string' && mapping.pn.length > 0) {
+      return mapping.pn;
+    }
+  }
+  for (const chat of chats) {
+    const identity = chat as unknown as HistorySyncChatIdentity;
+    if (identity.id !== remoteJid && identity.lidJid !== remoteJid) {
+      continue;
+    }
+    const pnJid = identity.pnJid;
+    if (typeof pnJid === 'string' && pnJid.length > 0 && pnJid !== remoteJid) {
+      return pnJid;
+    }
+  }
+  return undefined;
+}
+
 function createChunkedAsyncIterable(
   buffer: Buffer,
   chunkSize: number = RPC_BLOB_CHUNK_BYTES,
@@ -1686,11 +1721,21 @@ export class BaileysAccountTransport implements AccountTransport {
       syncFullHistory: false,
       markOnlineOnConnect: false,
       emitOwnEvents: false,
-      // Only owner-requested ON_DEMAND history while a fetch is in flight; everything else
-      // (INITIAL_BOOTSTRAP / RECENT / FULL / PUSH_NAME and unsolicited ON_DEMAND) stays rejected.
-      shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification): boolean =>
-        msg.syncType === proto.Message.HistorySyncType.ON_DEMAND &&
-        this.pendingHistoryFetch !== null,
+      // Link-time history (INITIAL_BOOTSTRAP / RECENT / FULL) is kept so a fresh link seeds
+      // the chat store; ON_DEMAND is accepted only while an owner-requested fetch is pending.
+      // PUSH_NAME, NON_BLOCKING_DATA and INITIAL_STATUS_V3 stay rejected.
+      shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification): boolean => {
+        switch (msg.syncType) {
+          case proto.Message.HistorySyncType.INITIAL_BOOTSTRAP:
+          case proto.Message.HistorySyncType.RECENT:
+          case proto.Message.HistorySyncType.FULL:
+            return true;
+          case proto.Message.HistorySyncType.ON_DEMAND:
+            return this.pendingHistoryFetch !== null;
+          default:
+            return false;
+        }
+      },
     };
 
     this.lastSocketConfig = socketConfig;
@@ -1791,6 +1836,30 @@ export class BaileysAccountTransport implements AccountTransport {
       payload: BaileysEventMap['messaging-history.set'],
     ): void => {
       if (this.socket !== sock) {
+        return;
+      }
+      // Link-time history is kept and routed through the normal inbound pipeline; the broker
+      // drops unregistered chats and the account's own self-chat before storing anything.
+      if (
+        payload.syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        payload.syncType === proto.HistorySync.HistorySyncType.RECENT ||
+        payload.syncType === proto.HistorySync.HistorySyncType.FULL
+      ) {
+        const lidPnMappings = payload.lidPnMappings;
+        for (const msg of payload.messages) {
+          const pnJid = resolvePnJidForLinkTimeMessage(msg, lidPnMappings, payload.chats);
+          const mappedMessage =
+            pnJid !== undefined
+              ? ({
+                  ...msg,
+                  key: {
+                    ...msg.key,
+                    remoteJidAlt: pnJid,
+                  },
+                } as WAMessage)
+              : msg;
+          this.emitMappedInboundMessage(mappedMessage);
+        }
         return;
       }
       const pending = this.pendingHistoryFetch;
