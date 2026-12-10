@@ -893,4 +893,603 @@ describe('V1.3 durable-store repositories', () => {
       store.close();
     }
   });
+
+  it('refuses nested recordChallengeAttempt inside an outer transaction (#1) and enforces outer expiresAt in consumeVerifiedChallenge (#23)', () => {
+    const store = createStore('wa-ds-v13-stepup-hardening-');
+    try {
+      const t0 = new Date('2026-12-10T10:00:00.000Z');
+      const totp = store.stepUp.enrollFactor({
+        id: 'fac_totp_1',
+        factorType: 'totp',
+        label: 'TOTP',
+        metadata: { secretBase32: 'JBSWY3DPEHPK3PXP' },
+        now: t0.toISOString(),
+      });
+      const opHash = sha256Hex('token:issue\n{"name":"a"}');
+      const ch = store.stepUp.createChallenge({
+        id: 'chg_nested_guard',
+        factorId: totp.id,
+        operation: 'token:issue',
+        opHash,
+        maxAttempts: 2,
+        now: t0,
+      });
+
+      // #1: Calling recordChallengeAttempt inside an outer transaction MUST throw immediately
+      expect(() =>
+        store.database.transaction(() =>
+          store.stepUp.recordChallengeAttempt({
+            challengeId: ch.id,
+            expectedOpHash: opHash,
+            verified: false,
+            now: t0,
+          }),
+        ),
+      ).toThrow(/must not run inside an outer transaction/i);
+      expect(store.stepUp.getChallengeById(ch.id)?.attempts).toBe(0);
+
+      // Top-level failures commit attempt increments & lockout
+      expect(() =>
+        store.stepUp.recordChallengeAttempt({
+          challengeId: ch.id,
+          expectedOpHash: opHash,
+          verified: false,
+          now: t0,
+        }),
+      ).toThrow(GatewayError);
+      expect(store.stepUp.getChallengeById(ch.id)?.attempts).toBe(1);
+      expect(store.stepUp.getChallengeById(ch.id)?.invalidatedAt).toBeNull();
+
+      expect(() =>
+        store.stepUp.recordChallengeAttempt({
+          challengeId: ch.id,
+          expectedOpHash: opHash,
+          verified: false,
+          now: t0,
+        }),
+      ).toThrow(GatewayError);
+      expect(store.stepUp.getChallengeById(ch.id)?.attempts).toBe(2);
+      expect(store.stepUp.getChallengeById(ch.id)?.invalidatedAt).toBe(t0.toISOString());
+
+      // #23: consumeVerifiedChallenge rejects when outer expiresAt has passed even if verifiedExpiresAt is still in the future
+      const passkey = store.stepUp.enrollFactor({
+        id: 'fac_pk_23',
+        factorType: 'passkey',
+        label: 'Passkey',
+        metadata: { credentialId: 'c1', rpId: 'localhost', signCount: 0 },
+        now: t0.toISOString(),
+      });
+      const ch23 = store.stepUp.createChallenge({
+        id: 'chg_outer_exp',
+        factorId: passkey.id,
+        operation: 'elevation:grant',
+        opHash,
+        ttlMs: 300_000, // expires at t0 + 300s
+        now: t0,
+      });
+      // Verify at t0 + 299s -> verifiedExpiresAt = t0 + 359s (> outer expiresAt)
+      store.stepUp.markChallengeVerified({
+        challengeId: ch23.id,
+        expectedOpHash: opHash,
+        verified: true,
+        acr: 'phishing_resistant',
+        verifiedTtlMs: 60_000,
+        now: new Date(t0.getTime() + 299_000),
+      });
+      // Attempt consume at t0 + 301s: verifiedExpiresAt is still future, but outer expiresAt passed -> MUST fail!
+      expect(() =>
+        store.stepUp.consumeVerifiedChallenge({
+          challengeId: ch23.id,
+          expectedOpHash: opHash,
+          now: new Date(t0.getTime() + 301_000),
+        }),
+      ).toThrow(GatewayError);
+      expect(store.stepUp.getChallengeById(ch23.id)?.invalidatedAt).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('purges participant-authored group rows without advancing min_retained_seq (#2, #11), hides unaliased participants via participant_jid (#8), and preserves unscoped cursor parity (#9)', async () => {
+    const store = createStore('wa-ds-v13-msg-blacklist-');
+    try {
+      const now = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({ id: 'acc_1', displayName: 'Work', now });
+      const alice = store.aliases.create({
+        id: 'als_alice',
+        accountId: 'acc_1',
+        alias: 'alice',
+        jid: '15551110001@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Alice',
+        now,
+      });
+      const bob = store.aliases.create({
+        id: 'als_bob',
+        accountId: 'acc_1',
+        alias: 'bob',
+        jid: '15551110002@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Bob',
+        now,
+      });
+      const grp = store.aliases.create({
+        id: 'als_grp',
+        accountId: 'acc_1',
+        alias: 'team',
+        jid: '120363000123456@g.us',
+        type: 'group',
+        displayName: 'Team',
+        now,
+      });
+
+      // Seed messages: Alice DM (seq 1), Bob DM (seq 2), Group msg from Bob (seq 3),
+      // Group msg from unaliased participant Eve (seq 4), Group msg from Alice (seq 5), Bob DM (seq 6)
+      const eveJid = '15559990009@s.whatsapp.net';
+      const m1 = store.messages.append({
+        accountId: 'acc_1',
+        aliasId: alice.id,
+        messageId: 'M_ALICE_1',
+        direction: 'inbound',
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'alice 1' }),
+        now,
+      }).record;
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: bob.id,
+        messageId: 'M_BOB_DM_1',
+        direction: 'inbound',
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'bob dm' }),
+        now,
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'M_GRP_BOB',
+        direction: 'inbound',
+        participantAliasId: bob.id,
+        participantJid: bob.jid,
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'bob in group' }),
+        now,
+      });
+      const eveRecord = store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'M_GRP_EVE',
+        direction: 'inbound',
+        participantAliasId: null,
+        participantJid: eveJid,
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'eve unaliased in group' }),
+        now,
+      }).record;
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'M_GRP_ALICE',
+        direction: 'inbound',
+        participantAliasId: alice.id,
+        participantJid: alice.jid,
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'alice in group' }),
+        now,
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: bob.id,
+        messageId: 'M_BOB_DM_2',
+        direction: 'inbound',
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'bob dm latest' }),
+        now,
+      });
+
+      // #8: participant_jid is NEVER exposed in StoredMessageRecord / AgentMessage DTO
+      expect('participantJid' in eveRecord).toBe(false);
+      expect(store.messages.getParticipantJidByMessageId('acc_1', 'M_GRP_EVE')).toBe(eveJid);
+
+      // #8: Blacklist unaliased Eve by JID -> resolveExcludedJids + excludedParticipantJids hides Eve's historical group message
+      store.blacklists.create({
+        accountId: 'acc_1',
+        jids: [eveJid],
+        scope: 'read',
+        reason: 'Block unaliased Eve',
+        now,
+      });
+      const excludedJids = store.blacklists.resolveExcludedJids('acc_1', 'read');
+      expect(excludedJids).toContain(eveJid);
+      const visibleAfterEveBlacklist = store.messages.list({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        excludedParticipantJids: excludedJids,
+      });
+      expect(visibleAfterEveBlacklist.messages.map((m) => m.messageId)).toEqual([
+        'M_GRP_BOB',
+        'M_GRP_ALICE',
+      ]);
+
+      // #2 & #11: Blacklist purge of Bob deletes BOTH Bob's DM rows AND Bob's participant-authored group row,
+      // records alias_prune_watermarks ONLY for Bob, and does NOT advance min_retained_seq!
+      const minRetainedBefore = store.messages.getMinRetainedSeq('acc_1');
+      const purgedCount = store.messages.purgeForBlacklist('acc_1', {
+        aliasIds: [bob.id],
+        participantJids: [bob.jid],
+      });
+      expect(purgedCount).toBe(3); // M_BOB_DM_1, M_GRP_BOB, M_BOB_DM_2
+      expect(store.messages.getByMessageId('acc_1', 'M_GRP_BOB')).toBeNull();
+      expect(store.messages.getByMessageId('acc_1', 'M_GRP_ALICE')).not.toBeNull();
+      expect(store.messages.getMinRetainedSeq('acc_1')).toBe(minRetainedBefore);
+      expect(store.messages.getAliasPruneWatermark('acc_1', bob.id)).toBe(6);
+      expect(store.messages.getAliasPruneWatermark('acc_1', grp.id)).toBe(0);
+
+      // Unscoped reader at Alice's cursor (seq 1) does NOT see cursorExpired and does NOT skip Alice's seq 5!
+      const afterPurgeUnscoped = store.messages.list({
+        accountId: 'acc_1',
+        cursor: m1.cursor,
+        excludedAliasIds: [bob.id],
+        excludedParticipantJids: excludedJids,
+      });
+      expect(afterPurgeUnscoped.cursorExpired).toBe(false);
+      expect(afterPurgeUnscoped.messages.map((m) => m.messageId)).toEqual(['M_GRP_ALICE']);
+
+      // #9 (M4 parity): For an unscoped token, querying blacklisted (and even purged!) alias Bob
+      // produces byte-identical list & wait responses to querying nonexistent alias 'als_nonexistent'
+      const listBlacklistedNoCursor = store.messages.list({
+        accountId: 'acc_1',
+        aliasId: bob.id,
+        excludedAliasIds: [bob.id],
+      });
+      const listNonexistentNoCursor = store.messages.list({
+        accountId: 'acc_1',
+        aliasId: 'als_nonexistent',
+        excludedAliasIds: [bob.id],
+      });
+      expect(JSON.stringify(listBlacklistedNoCursor)).toBe(JSON.stringify(listNonexistentNoCursor));
+      expect(listBlacklistedNoCursor.nextCursor).not.toBeNull();
+
+      const listBlacklistedWithCursor = store.messages.list({
+        accountId: 'acc_1',
+        aliasId: bob.id,
+        cursor: m1.cursor,
+        excludedAliasIds: [bob.id],
+      });
+      const listNonexistentWithCursor = store.messages.list({
+        accountId: 'acc_1',
+        aliasId: 'als_nonexistent',
+        cursor: m1.cursor,
+        excludedAliasIds: [bob.id],
+      });
+      expect(JSON.stringify(listBlacklistedWithCursor)).toBe(
+        JSON.stringify(listNonexistentWithCursor),
+      );
+      expect(listBlacklistedWithCursor.cursorExpired).toBe(false);
+
+      const waitBlacklisted = await store.waitBus.waitForMessages({
+        tokenId: 'tok_unscoped',
+        accountId: 'acc_1',
+        aliasId: bob.id,
+        excludedAliasIds: [bob.id],
+        timeoutMs: 20,
+      });
+      const waitNonexistent = await store.waitBus.waitForMessages({
+        tokenId: 'tok_unscoped',
+        accountId: 'acc_1',
+        aliasId: 'als_nonexistent',
+        excludedAliasIds: [bob.id],
+        timeoutMs: 20,
+      });
+      expect(JSON.stringify(waitBlacklisted)).toBe(JSON.stringify(waitNonexistent));
+      expect(waitBlacklisted.cursor).not.toBeNull();
+
+      // #8: MessageWaitBus filters newly arrived unaliased group messages by excludedParticipantJids
+      const waitPromise = store.waitBus.waitForMessages({
+        tokenId: 'tok_wait_eve',
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        excludedParticipantJids: [eveJid],
+        timeoutMs: 500,
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'M_GRP_EVE_LIVE',
+        direction: 'inbound',
+        participantJid: eveJid,
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'eve live should not wake' }),
+        now,
+      });
+      store.messages.append({
+        accountId: 'acc_1',
+        aliasId: grp.id,
+        messageId: 'M_GRP_ALICE_LIVE',
+        direction: 'inbound',
+        participantAliasId: alice.id,
+        participantJid: alice.jid,
+        timestamp: now,
+        fields: sanitizeUntrustedInboundFields({ text: 'alice live wakes' }),
+        now,
+      });
+      const waitResult = await waitPromise;
+      expect(waitResult.timedOut).toBe(false);
+      expect(waitResult.messages.map((m) => m.messageId)).toEqual(['M_GRP_ALICE_LIVE']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('clones active token blacklists & preserves lower permission tiers on rotation (#10, #22), supports fast-path blacklist queries (#37), and validates 295s elevation skew (#15)', () => {
+    const store = createStore('wa-ds-v13-rot-blk-');
+    try {
+      const t0 = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({ id: 'acc_1', displayName: 'Work', now: t0 });
+      const tokL1 = store.tokens.create({
+        id: 'tok_l1',
+        name: 'Reader L1',
+        tokenHash: sha256Hex('tok_l1'),
+        scopes: ['read'],
+        accountIds: ['acc_1'],
+        permissionTier: 'L1',
+        now: t0,
+      });
+
+      const activeBlk = store.blacklists.create({
+        accountId: 'acc_1',
+        tokenId: tokL1.id,
+        jids: ['15553334444@s.whatsapp.net'],
+        scope: 'both',
+        reason: 'Token-scoped deny',
+        now: t0,
+      });
+      const revokedBlk = store.blacklists.create({
+        accountId: 'acc_1',
+        tokenId: tokL1.id,
+        jids: ['15553335555@s.whatsapp.net'],
+        scope: 'read',
+        reason: 'Revoked deny',
+        now: t0,
+      });
+      store.blacklists.revoke(revokedBlk.id, t0);
+
+      // #37: Indexed fast-path queries match active entries and skip revoked entries
+      expect(
+        store.blacklists.hasActiveMatchByJids(
+          'acc_1',
+          ['15553334444@s.whatsapp.net'],
+          'read',
+          tokL1.id,
+        ),
+      ).toBe(true);
+      expect(
+        store.blacklists.findActiveIdsMatchingJids(
+          'acc_1',
+          ['15553334444@s.whatsapp.net'],
+          'write',
+          tokL1.id,
+        ),
+      ).toEqual([activeBlk.id]);
+      expect(
+        store.blacklists.hasActiveMatchByJids(
+          'acc_1',
+          ['15553335555@s.whatsapp.net'],
+          'read',
+          tokL1.id,
+        ),
+      ).toBe(false);
+
+      // #10 & #22: Rotating tokL1 without permissionTier preserves 'L1' AND clones active token blacklists
+      const rotatedL1 = store.tokens.create({
+        id: 'tok_l1_v2',
+        name: 'Reader L1 v2',
+        tokenHash: sha256Hex('tok_l1_v2'),
+        scopes: ['read'],
+        accountIds: ['acc_1'],
+        replacesTokenId: tokL1.id,
+        now: t0,
+      });
+      expect(rotatedL1.principalId).toBe(tokL1.id);
+      expect(rotatedL1.permissionTier).toBe('L1');
+
+      const clonedEntries = store.blacklists.list({ accountId: 'acc_1', tokenId: rotatedL1.id });
+      expect(clonedEntries).toHaveLength(1);
+      expect(clonedEntries[0]?.jids).toEqual(['15553334444@s.whatsapp.net']);
+      expect(clonedEntries[0]?.scope).toBe('both');
+      expect(
+        store.blacklists.hasActiveMatchByJids(
+          'acc_1',
+          ['15553334444@s.whatsapp.net'],
+          'write',
+          rotatedL1.id,
+        ),
+      ).toBe(true);
+
+      // #15: ElevationsRepository.create allows 5s clock skew (295s) and rejects 294s
+      const tokL4 = store.tokens.create({
+        id: 'tok_l4_skew',
+        name: 'Elevated L4',
+        tokenHash: sha256Hex('tok_l4_skew'),
+        scopes: ['send:text'],
+        accountIds: ['acc_1'],
+        permissionTier: 'L4',
+        now: t0,
+      });
+      const alice = store.aliases.create({
+        id: 'als_skew',
+        accountId: 'acc_1',
+        alias: 'alice_skew',
+        jid: '15557770001@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Alice Skew',
+        now: t0,
+      });
+      const t0Ms = Date.parse(t0);
+      const skewGrant = store.elevations.create({
+        accountId: 'acc_1',
+        tokenId: tokL4.id,
+        actions: ['send:text'],
+        aliasIds: [alice.id],
+        budgetTotal: 1,
+        approverAcr: 'phishing_resistant',
+        reason: '5m skew test',
+        expiresAt: new Date(t0Ms + 295 * 1000).toISOString(),
+        now: t0,
+      });
+      expect(skewGrant.budgetTotal).toBe(1);
+      expect(() =>
+        store.elevations.create({
+          accountId: 'acc_1',
+          tokenId: tokL4.id,
+          actions: ['send:text'],
+          aliasIds: [alice.id],
+          budgetTotal: 1,
+          approverAcr: 'phishing_resistant',
+          reason: 'Below 295s skew',
+          expiresAt: new Date(t0Ms + 294 * 1000).toISOString(),
+          now: t0,
+        }),
+      ).toThrow(GatewayError);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('merges per-alias policies keeping stricter constraints (#12), extends blacklists on alias update/merge (#18), and reserves auto_ case-insensitively & trimmed (#21)', () => {
+    const store = createStore('wa-ds-v13-alias-policy-');
+    try {
+      const now = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({
+        id: 'acc_1',
+        displayName: 'Work',
+        pnJid: '15550009999@s.whatsapp.net',
+        lidJid: '99990001@lid',
+        now,
+      });
+
+      // #21: Case-insensitive and trimmed 'auto_' prefix rejected for owner aliases
+      for (const badName of ['AUTO_fake', '  auto_padded', 'AuTo_mixed']) {
+        expect(() =>
+          store.aliases.create({
+            accountId: 'acc_1',
+            alias: badName,
+            jid: '15558880001@s.whatsapp.net',
+            type: 'dm',
+            displayName: 'Bad',
+            source: 'owner',
+            now,
+          }),
+        ).toThrow(GatewayError);
+      }
+
+      const target = store.aliases.create({
+        id: 'als_target',
+        accountId: 'acc_1',
+        alias: 'target_contact',
+        jid: '15558881111@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Target',
+        source: 'owner',
+        now,
+      });
+      expect(() =>
+        store.aliases.update(target.id, { alias: '  AUTO_renamed', now }),
+      ).toThrow(GatewayError);
+
+      // #18: Adding an altJid to a blacklisted alias automatically extends chat_blacklist_jids
+      const blk = store.blacklists.create({
+        accountId: 'acc_1',
+        aliasId: target.id,
+        scope: 'both',
+        reason: 'Blocked target',
+        now,
+      });
+      store.aliases.update(target.id, { altJids: ['8881111@lid'], now });
+      expect(store.blacklists.getById(blk.id)?.jids).toContain('8881111@lid');
+      expect(
+        store.blacklists.hasActiveMatchByJids('acc_1', ['8881111@lid'], 'read'),
+      ).toBe(true);
+
+      // #12 (Case 1: only source has a per-alias policy -> re-pointed to target)
+      const src1 = store.aliases.create({
+        id: 'als_src_1',
+        accountId: 'acc_1',
+        alias: 'auto_src1',
+        jid: '8882222@lid',
+        type: 'dm',
+        displayName: 'Src 1',
+        source: 'auto',
+        now,
+      });
+      store.policies.upsert({
+        accountId: 'acc_1',
+        aliasId: src1.id,
+        profiles: ['read-only'],
+        approvalDefault: 'required',
+        quotas: { maxMessagesPerMinute: 5 },
+        now,
+      });
+      store.aliases.mergeAliases('acc_1', src1.id, target.id, now);
+      // #18: Merged source JID is also added to target's active blacklist
+      expect(store.blacklists.getById(blk.id)?.jids).toContain('8882222@lid');
+      const movedPolicy = store.policies.getEffectivePolicy('acc_1', target.id);
+      expect(movedPolicy?.aliasId).toBe(target.id);
+      expect(movedPolicy?.profiles).toEqual(['read-only']);
+      expect(movedPolicy?.quotas.maxMessagesPerMinute).toBe(5);
+
+      // #12 (Case 2: both source and target have per-alias policies -> stricter wins & tighter quotas kept)
+      const target2 = store.aliases.create({
+        id: 'als_target_2',
+        accountId: 'acc_1',
+        alias: 'target_two',
+        jid: '15558883333@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Target 2',
+        source: 'owner',
+        now,
+      });
+      const src2 = store.aliases.create({
+        id: 'als_src_2',
+        accountId: 'acc_1',
+        alias: 'auto_src2',
+        jid: '8883333@lid',
+        type: 'dm',
+        displayName: 'Src 2',
+        source: 'auto',
+        now,
+      });
+      store.policies.upsert({
+        accountId: 'acc_1',
+        aliasId: target2.id,
+        profiles: ['mandate-scoped'],
+        approvalDefault: 'auto',
+        quotas: { maxMessagesPerMinute: 20, maxMediaFilesPerToken: 10 },
+        now,
+      });
+      store.policies.upsert({
+        accountId: 'acc_1',
+        aliasId: src2.id,
+        profiles: ['read-only'],
+        approvalDefault: 'required',
+        quotas: { maxMessagesPerMinute: 3 },
+        now,
+      });
+      store.aliases.mergeAliases('acc_1', src2.id, target2.id, now);
+      const mergedStrict = store.policies.getEffectivePolicy('acc_1', target2.id);
+      expect(mergedStrict?.aliasId).toBe(target2.id);
+      expect(mergedStrict?.profiles).toEqual(['read-only']);
+      expect(mergedStrict?.approvalDefault).toBe('required');
+      expect(mergedStrict?.quotas).toEqual({
+        maxMessagesPerMinute: 3,
+        maxMediaFilesPerToken: 10,
+      });
+      // Source policy row was deleted
+      expect(
+        store.policies.listByAccount('acc_1').filter((p) => p.aliasId === src2.id),
+      ).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
 });

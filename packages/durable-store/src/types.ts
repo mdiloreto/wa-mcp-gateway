@@ -378,6 +378,7 @@ export interface AppendMessageInput {
   readonly direction: 'inbound' | 'outbound';
   readonly origin?: MessageOrigin;
   readonly participantAliasId?: string | null;
+  readonly participantJid?: string | null;
   readonly quotedMessageId?: string | null;
   readonly timestamp: string;
   readonly fields: UntrustedInboundFields;
@@ -591,6 +592,7 @@ export interface WaitForMessagesOptions {
   readonly aliasIds?: readonly string[];
   readonly allowedAliasIds?: readonly string[];
   readonly excludedAliasIds?: readonly string[];
+  readonly excludedParticipantJids?: readonly string[];
   readonly hideAutoAliases?: boolean;
   readonly cursor?: string;
   readonly timeoutMs?: number;

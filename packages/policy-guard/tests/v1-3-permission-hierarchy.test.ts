@@ -686,7 +686,19 @@ describe('V1.3 H7 / M10 / R9: Elevation Grant Creation Guardrails, Precedence & 
       'ERR_VALIDATION',
     );
 
-    // TTL < 300s or > 3600s rejected
+    // #15: Lower TTL allows 5s clock/transit skew (295s accepted), while < 295s (294s) or > 3600s rejected
+    expect(
+      validateElevationGrantCreateInput({
+        account: botAccount,
+        token: l4Token,
+        actions: ['send:text'],
+        aliasIds: ['al_dm'],
+        budgetTotal: 5,
+        reason: 'Within 5s skew at 5m boundary',
+        expiresAt: new Date(NOW_MS + 295 * 1000).toISOString(),
+        now: NOW,
+      }).budgetTotal,
+    ).toBe(5);
     expectGatewayError(
       () =>
         validateElevationGrantCreateInput({
@@ -696,7 +708,7 @@ describe('V1.3 H7 / M10 / R9: Elevation Grant Creation Guardrails, Precedence & 
           aliasIds: ['al_dm'],
           budgetTotal: 5,
           reason: 'Too short',
-          expiresAt: new Date(NOW_MS + 299 * 1000).toISOString(),
+          expiresAt: new Date(NOW_MS + 294 * 1000).toISOString(),
           now: NOW,
         }),
       'ERR_VALIDATION',
@@ -1117,8 +1129,18 @@ describe('V1.3 R11: Batch Step-Up ACR Constraints', () => {
         params: { accountId: 'acc_1', profiles: ['read-only'], approvalDefault: 'auto' },
       },
       { op: 'mandate:create', params: { accountId: 'acc_1', approvalMode: 'auto' } },
-      { op: 'mandate:renew', params: { mandateId: 'mnd_1', allowMultiAliasPersonal: true } },
+      {
+        op: 'mandate:renew',
+        params: { previousMandateId: 'mnd_1', approvalMode: 'required', allowMultiAliasPersonal: true },
+      },
+      { op: 'mandate:renew', params: { previousMandateId: 'mnd_1' } },
+      { op: 'mandate:renew', params: { previousMandateId: 'mnd_1', approvalMode: 'auto' } },
+      {
+        op: 'mandate:renew',
+        params: { previousMandateId: 'mnd_1', approvalMode: 'required', clearRateLimit: true },
+      },
       { op: 'mandate:create', params: { accountId: 'acc_1', allowUnthrottledPersonal: true } },
+      { op: 'alias:add', params: { alias: 'grp_allowed', jid: '1203630001@g.us', allowlisted: true } },
       { op: 'alias:update', params: { aliasId: 'al_1', jid: '15559998888@s.whatsapp.net' } },
       { op: 'alias:update', params: { aliasId: 'al_1', altJids: ['123@lid'] } },
       { op: 'alias:update', params: { aliasId: 'al_1', allowlisted: true } },
@@ -1133,5 +1155,222 @@ describe('V1.3 R11: Batch Step-Up ACR Constraints', () => {
         assertBatchAllowedForAcr([op], 'phishing_resistant');
       }).not.toThrow();
     }
+
+    // #6: Explicit approvalMode: 'required' on mandate:renew passes MFA when non-widening,
+    // and fails MFA when resolvedMandateRenewals detects alias/token/budget widening.
+    const nonWideningRenew: BatchStepUpOperation = {
+      op: 'mandate:renew',
+      params: {
+        previousMandateId: 'mnd_1',
+        approvalMode: 'required',
+        aliasIds: ['al_1'],
+        tokenIds: ['tok_1'],
+        budgetTotal: 5,
+      },
+    };
+    const prevContext = {
+      mnd_1: {
+        previousApprovalMode: 'auto' as const,
+        previousAliasIds: ['al_1'],
+        previousTokenIds: ['tok_1'],
+        previousBudgetTotal: 10,
+        previousHadRateLimit: true,
+      },
+    };
+    expect(() => {
+      assertBatchAllowedForAcr([nonWideningRenew], 'mfa', {
+        resolvedMandateRenewals: prevContext,
+      });
+    }).not.toThrow();
+
+    expectGatewayError(() => {
+      assertBatchAllowedForAcr(
+        [
+          {
+            op: 'mandate:renew',
+            params: {
+              previousMandateId: 'mnd_1',
+              approvalMode: 'required',
+              aliasIds: ['al_1', 'al_2'],
+            },
+          },
+        ],
+        'mfa',
+        { resolvedMandateRenewals: prevContext },
+      );
+    }, 'ERR_STEP_UP_ASSURANCE_TOO_LOW');
+
+    expectGatewayError(() => {
+      assertBatchAllowedForAcr(
+        [
+          {
+            op: 'mandate:renew',
+            params: {
+              previousMandateId: 'mnd_1',
+              approvalMode: 'required',
+              tokenIds: ['tok_1', 'tok_2'],
+            },
+          },
+        ],
+        'mfa',
+        { resolvedMandateRenewals: prevContext },
+      );
+    }, 'ERR_STEP_UP_ASSURANCE_TOO_LOW');
+  });
+
+  it('enforces L3/L4 auto-approval ceiling (#7) and fail-closed pure helper defaults (#36)', () => {
+    const groupAccount = makeAccount({ policyProfiles: ['group-allowlist'] });
+    const groupAlias = makeAlias({
+      id: 'al_grp',
+      alias: 'ops_group',
+      type: 'group',
+      jid: '120363000111222@g.us',
+      allowlisted: true,
+      source: 'owner',
+    });
+    const autoGroupPolicy = {
+      profiles: ['group-allowlist'] as const,
+      approvalDefault: 'auto' as const,
+    };
+
+    // #7: L3 and L4 with group-allowlist + approvalDefault:'auto' and NO mandate/grant MUST force pending_approval
+    for (const tier of ['L3', 'L4'] as const) {
+      const untaintedTierToken = makeToken({
+        permissionTier: tier,
+        scopes: ['send:text'],
+        tainted: false,
+      });
+      const decision = evaluateSendPolicy({
+        token: untaintedTierToken,
+        accountId: groupAccount.id,
+        account: groupAccount,
+        policy: autoGroupPolicy,
+        alias: groupAlias,
+        action: 'send:text',
+        mandates: [],
+        now: NOW,
+      });
+      expect(decision.initialStatus).toBe('pending_approval');
+      expect(decision.approvalReason).toBe('group_send');
+
+      // Claim-phase re-evaluation rejects L3/L4 rows with no mandate, no elevation grant, and no ownerApprovedAt
+      const claimReeval = reevaluateOutboxAuthorization({
+        phase: 'claim',
+        outbox: {
+          id: `obx_${tier}_unapproved`,
+          accountId: groupAccount.id,
+          aliasId: groupAlias.id,
+          tokenId: untaintedTierToken.id,
+          mandateId: null,
+          elevationGrantId: null,
+          ownerApprovedAt: null,
+          action: 'send:text',
+          budgetDebited: false,
+        },
+        token: untaintedTierToken,
+        account: groupAccount,
+        policy: autoGroupPolicy,
+        alias: groupAlias,
+        now: NOW,
+      });
+      expect(claimReeval).toMatchObject({
+        allowed: false,
+        errorCode: 'ERR_POLICY_DENIED',
+      });
+
+      // With explicit ownerApprovedAt, claim-phase succeeds
+      expect(
+        reevaluateOutboxAuthorization({
+          phase: 'claim',
+          outbox: {
+            id: `obx_${tier}_approved`,
+            accountId: groupAccount.id,
+            aliasId: groupAlias.id,
+            tokenId: untaintedTierToken.id,
+            mandateId: null,
+            elevationGrantId: null,
+            ownerApprovedAt: NOW,
+            action: 'send:text',
+            budgetDebited: false,
+          },
+          token: untaintedTierToken,
+          account: groupAccount,
+          policy: autoGroupPolicy,
+          alias: groupAlias,
+          now: NOW,
+        }),
+      ).toEqual({ allowed: true });
+    }
+
+    // Legacy null-tier token still honors policy.approvalDefault: 'auto'
+    const legacyToken = makeToken({ permissionTier: null, scopes: ['send:text'], tainted: false });
+    expect(
+      evaluateSendPolicy({
+        token: legacyToken,
+        accountId: groupAccount.id,
+        account: groupAccount,
+        policy: autoGroupPolicy,
+        alias: groupAlias,
+        action: 'send:text',
+        mandates: [],
+        now: NOW,
+      }).initialStatus,
+    ).toBe('queued');
+
+    // #36: all_except_blacklist grant fails closed when alias.source is omitted (undefined)
+    const mandateAccount = makeAccount({ policyProfiles: ['mandate-scoped'] });
+    const l4Token = makeToken({ permissionTier: 'L4', scopes: ['send:text'], tainted: false });
+    const allExceptGrant = makeElevationGrant({
+      targetMode: 'all_except_blacklist',
+      aliasIds: [],
+      approvalMode: 'required',
+    });
+    const aliasWithoutSource = {
+      id: 'al_no_src',
+      accountId: mandateAccount.id,
+      type: 'dm' as const,
+      jid: '15554443333@s.whatsapp.net',
+      allowlisted: false,
+    };
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: l4Token,
+          accountId: mandateAccount.id,
+          account: mandateAccount,
+          alias: aliasWithoutSource,
+          action: 'send:text',
+          mandates: [],
+          elevationGrants: [allExceptGrant],
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+
+    // #36: Approve-phase elevation re-evaluation fails closed with ERR_ELEVATION_EXPIRED when outbox.createdAt is omitted
+    const ownerAlias = makeAlias({ source: 'owner' });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'approve',
+        outbox: {
+          id: 'obx_missing_created_at',
+          accountId: mandateAccount.id,
+          aliasId: ownerAlias.id,
+          tokenId: l4Token.id,
+          mandateId: null,
+          elevationGrantId: allExceptGrant.id,
+          action: 'send:text',
+          budgetDebited: true,
+        },
+        token: l4Token,
+        account: mandateAccount,
+        alias: ownerAlias,
+        elevationGrant: allExceptGrant,
+        now: NOW,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      errorCode: 'ERR_ELEVATION_EXPIRED',
+    });
   });
 });

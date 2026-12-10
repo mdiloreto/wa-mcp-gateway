@@ -418,7 +418,7 @@ describe('RFC 6238 TOTP & Passphrase-Derived Key', () => {
 });
 
 describe('Owner Step-Up Engine (Bootstrap, Op-Binding, Lockout, TTL, OOB)', () => {
-  it('exposes the exact full set of 22 gated owner operations including V1.3 operations', () => {
+  it('exposes the exact full set of 23 gated owner operations including V1.3 operations', () => {
     expect(STEP_UP_GATED_OPS).toEqual([
       'mandate:create',
       'mandate:renew',
@@ -437,6 +437,7 @@ describe('Owner Step-Up Engine (Bootstrap, Op-Binding, Lockout, TTL, OOB)', () =
       'group:create',
       'account:update',
       'blacklist:remove',
+      'blacklist:purge',
       'elevation:grant',
       'stepup:batch',
       'stepup:revoke',

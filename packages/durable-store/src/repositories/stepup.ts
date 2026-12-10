@@ -462,7 +462,12 @@ export class StepUpRepository {
     readonly expectedOpHash: string;
     readonly verified: boolean;
     readonly now?: Date;
+    readonly onVerified?: () => void;
   }): StepUpChallengeRecord {
+    if (this.database.db.isTransaction) {
+      throw new Error('recordChallengeAttempt must not run inside an outer transaction');
+    }
+
     const nowIso = (input.now ?? new Date()).toISOString();
     const expectedOpHash = input.expectedOpHash.toLowerCase();
 
@@ -545,6 +550,8 @@ export class StepUpRepository {
             'UPDATE stepup_challenges SET attempts = attempts + 1, consumed_at = ? WHERE id = ?',
           )
           .run(nowIso, challenge.id);
+
+        input.onVerified?.();
 
         const updated = this.getChallengeById(challenge.id);
         if (updated === null) {
@@ -727,7 +734,18 @@ export class StepUpRepository {
             ),
           };
         }
-        if (Date.parse(challenge.verifiedExpiresAt) <= nowDate.getTime()) {
+        const outerExpiresMs = Date.parse(challenge.expiresAt);
+        if (!Number.isFinite(outerExpiresMs) || outerExpiresMs <= nowDate.getTime()) {
+          this.database.db
+            .prepare('UPDATE stepup_challenges SET invalidated_at = ? WHERE id = ?')
+            .run(nowIso, challenge.id);
+          return {
+            ok: false,
+            error: new GatewayError('ERR_STEP_UP_INVALID', 'Step-up challenge expired'),
+          };
+        }
+        const verifiedExpiresMs = Date.parse(challenge.verifiedExpiresAt);
+        if (!Number.isFinite(verifiedExpiresMs) || verifiedExpiresMs <= nowDate.getTime()) {
           this.database.db
             .prepare('UPDATE stepup_challenges SET invalidated_at = ? WHERE id = ?')
             .run(nowIso, challenge.id);

@@ -42,6 +42,83 @@ function matchingScopesForQuery(scope: BlacklistScope): readonly BlacklistScope[
   return ['read', 'write', 'both'];
 }
 
+/**
+ * Clones all active token-scoped blacklist entries (and their `chat_blacklist_jids`)
+ * from `sourceTokenId` to `targetTokenId`. Must be invoked inside an active transaction
+ * (or via `BlacklistsRepository.cloneTokenBlacklists`).
+ */
+export function cloneTokenBlacklistsInTx(
+  database: DurableSqliteDatabase,
+  sourceTokenId: string,
+  targetTokenId: string,
+  now?: string,
+): number {
+  if (sourceTokenId === targetTokenId) {
+    return 0;
+  }
+  const createdAt = now ?? new Date().toISOString();
+  const sourceRows = database.db
+    .prepare(
+      `SELECT *
+       FROM chat_blacklists
+       WHERE token_id = ? AND revoked_at IS NULL
+       ORDER BY created_at ASC, id ASC`,
+    )
+    .all(sourceTokenId) as unknown as BlacklistRow[];
+
+  if (sourceRows.length === 0) {
+    return 0;
+  }
+
+  const ids = sourceRows.map((r) => r.id);
+  const placeholders = ids.map(() => '?').join(', ');
+  const jidRows = database.db
+    .prepare(
+      `SELECT blacklist_id, jid
+       FROM chat_blacklist_jids
+       WHERE blacklist_id IN (${placeholders})
+       ORDER BY jid ASC`,
+    )
+    .all(...ids) as { blacklist_id: string; jid: string }[];
+
+  const jidsByBlacklist = new Map<string, string[]>();
+  for (const jidRow of jidRows) {
+    const list = jidsByBlacklist.get(jidRow.blacklist_id);
+    if (list !== undefined) {
+      list.push(jidRow.jid);
+    } else {
+      jidsByBlacklist.set(jidRow.blacklist_id, [jidRow.jid]);
+    }
+  }
+
+  const insertBlacklist = database.db.prepare(
+    `INSERT INTO chat_blacklists (
+      id, account_id, token_id, alias_id, scope, reason, created_at, revoked_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+  );
+  const insertJid = database.db.prepare(
+    'INSERT OR IGNORE INTO chat_blacklist_jids (blacklist_id, account_id, jid) VALUES (?, ?, ?)',
+  );
+
+  for (const row of sourceRows) {
+    const clonedId = `blk_${randomUUID()}`;
+    insertBlacklist.run(
+      clonedId,
+      row.account_id,
+      targetTokenId,
+      row.alias_id,
+      row.scope,
+      row.reason,
+      createdAt,
+    );
+    for (const jid of jidsByBlacklist.get(row.id) ?? []) {
+      insertJid.run(clonedId, row.account_id, jid);
+    }
+  }
+
+  return sourceRows.length;
+}
+
 export class BlacklistsRepository {
   public constructor(
     private readonly database: DurableSqliteDatabase,
@@ -291,6 +368,101 @@ export class BlacklistsRepository {
   }
 
   /**
+   * Indexed fast-path (#37): checks whether any active blacklist entry matches `jids`
+   * (expanded through `jid_pairs`) using `idx_chat_blacklist_jids_lookup (account_id, jid)`
+   * without hydrating all blacklist entries or their full JID sets.
+   */
+  public hasActiveMatchByJids(
+    accountId: string,
+    jids: readonly (string | null | undefined)[],
+    scope: BlacklistScope,
+    tokenId?: string | null,
+  ): boolean {
+    const validatedScope = BlacklistScopeSchema.parse(scope);
+    const expandedJids = this.jidPairs.resolveRelatedJids(accountId, jids);
+    if (expandedJids.length === 0) {
+      return false;
+    }
+
+    const allowedScopes = matchingScopesForQuery(validatedScope);
+    const jidPlaceholders = expandedJids.map(() => '?').join(', ');
+    const scopePlaceholders = allowedScopes.map(() => '?').join(', ');
+
+    const hasToken = tokenId !== undefined && tokenId !== null && tokenId.length > 0;
+    const tokenClause = hasToken ? '(cb.token_id IS NULL OR cb.token_id = ?)' : 'cb.token_id IS NULL';
+
+    const row = this.database.db
+      .prepare(
+        `SELECT 1 AS matched
+         FROM chat_blacklist_jids cbj
+         JOIN chat_blacklists cb ON cb.id = cbj.blacklist_id
+         WHERE cbj.account_id = ?
+           AND cbj.jid IN (${jidPlaceholders})
+           AND cb.account_id = ?
+           AND cb.revoked_at IS NULL
+           AND cb.scope IN (${scopePlaceholders})
+           AND ${tokenClause}
+         LIMIT 1`,
+      )
+      .get(
+        accountId,
+        ...expandedJids,
+        accountId,
+        ...allowedScopes,
+        ...(hasToken ? [tokenId] : []),
+      ) as { matched: number } | undefined;
+
+    return row !== undefined;
+  }
+
+  /**
+   * Indexed fast-path (#37): returns active blacklist entry IDs matching `jids`
+   * (expanded through `jid_pairs`) via `idx_chat_blacklist_jids_lookup (account_id, jid)`.
+   */
+  public findActiveIdsMatchingJids(
+    accountId: string,
+    jids: readonly (string | null | undefined)[],
+    scope: BlacklistScope,
+    tokenId?: string | null,
+  ): string[] {
+    const validatedScope = BlacklistScopeSchema.parse(scope);
+    const expandedJids = this.jidPairs.resolveRelatedJids(accountId, jids);
+    if (expandedJids.length === 0) {
+      return [];
+    }
+
+    const allowedScopes = matchingScopesForQuery(validatedScope);
+    const jidPlaceholders = expandedJids.map(() => '?').join(', ');
+    const scopePlaceholders = allowedScopes.map(() => '?').join(', ');
+
+    const hasToken = tokenId !== undefined && tokenId !== null && tokenId.length > 0;
+    const tokenClause = hasToken ? '(cb.token_id IS NULL OR cb.token_id = ?)' : 'cb.token_id IS NULL';
+
+    const rows = this.database.db
+      .prepare(
+        `SELECT DISTINCT cb.id
+         FROM chat_blacklist_jids cbj
+         JOIN chat_blacklists cb ON cb.id = cbj.blacklist_id
+         WHERE cbj.account_id = ?
+           AND cbj.jid IN (${jidPlaceholders})
+           AND cb.account_id = ?
+           AND cb.revoked_at IS NULL
+           AND cb.scope IN (${scopePlaceholders})
+           AND ${tokenClause}
+         ORDER BY cb.created_at ASC, cb.id ASC`,
+      )
+      .all(
+        accountId,
+        ...expandedJids,
+        accountId,
+        ...allowedScopes,
+        ...(hasToken ? [tokenId] : []),
+      ) as { id: string }[];
+
+    return rows.map((r) => r.id);
+  }
+
+  /**
    * Finds active blacklist entries matching any of `jids` (expanded through `jid_pairs`)
    * for `accountId` and `scope`.
    * - When `tokenId` is omitted/null: matches account-wide (`token_id IS NULL`) entries only.
@@ -319,6 +491,7 @@ export class BlacklistsRepository {
     const params: string[] = [
       accountId,
       ...expandedJids,
+      accountId,
       ...allowedScopes,
       ...(hasToken ? [tokenId] : []),
     ];
@@ -326,11 +499,12 @@ export class BlacklistsRepository {
     const rows = this.database.db
       .prepare(
         `SELECT DISTINCT cb.*
-         FROM chat_blacklists cb
-         JOIN chat_blacklist_jids cbj ON cbj.blacklist_id = cb.id
-         WHERE cb.account_id = ?
-           AND cb.revoked_at IS NULL
+         FROM chat_blacklist_jids cbj
+         JOIN chat_blacklists cb ON cb.id = cbj.blacklist_id
+         WHERE cbj.account_id = ?
            AND cbj.jid IN (${jidPlaceholders})
+           AND cb.account_id = ?
+           AND cb.revoked_at IS NULL
            AND cb.scope IN (${scopePlaceholders})
            AND ${tokenClause}
          ORDER BY cb.created_at ASC, cb.id ASC`,
@@ -338,6 +512,75 @@ export class BlacklistsRepository {
       .all(...params) as unknown as BlacklistRow[];
 
     return this.hydrateRows(rows);
+  }
+
+  /**
+   * Resolves all normalized JIDs excluded by active blacklist entries on `accountId`
+   * for `scope` (and optional `tokenId`), expanded through `jid_pairs` (#8).
+   */
+  public resolveExcludedJids(
+    accountId: string,
+    scope: BlacklistScope,
+    tokenId?: string | null,
+  ): string[] {
+    const validatedScope = BlacklistScopeSchema.parse(scope);
+    const allowedScopes = matchingScopesForQuery(validatedScope);
+    const scopePlaceholders = allowedScopes.map(() => '?').join(', ');
+    const hasToken = tokenId !== undefined && tokenId !== null && tokenId.length > 0;
+    const tokenClause = hasToken ? '(cb.token_id IS NULL OR cb.token_id = ?)' : 'cb.token_id IS NULL';
+
+    const directRows = this.database.db
+      .prepare(
+        `SELECT DISTINCT cbj.jid
+         FROM chat_blacklists cb
+         JOIN chat_blacklist_jids cbj ON cbj.blacklist_id = cb.id
+         WHERE cb.account_id = ?
+           AND cb.revoked_at IS NULL
+           AND cb.scope IN (${scopePlaceholders})
+           AND ${tokenClause}`,
+      )
+      .all(accountId, ...allowedScopes, ...(hasToken ? [tokenId] : [])) as { jid: string }[];
+
+    const aliasJidRows = this.database.db
+      .prepare(
+        `SELECT DISTINCT aji.jid
+         FROM chat_blacklists cb
+         JOIN alias_jid_index aji
+           ON aji.account_id = cb.account_id AND aji.alias_id = cb.alias_id
+         WHERE cb.account_id = ?
+           AND cb.revoked_at IS NULL
+           AND cb.alias_id IS NOT NULL
+           AND cb.scope IN (${scopePlaceholders})
+           AND ${tokenClause}`,
+      )
+      .all(accountId, ...allowedScopes, ...(hasToken ? [tokenId] : [])) as { jid: string }[];
+
+    const rawJids: string[] = [];
+    for (const r of directRows) {
+      rawJids.push(r.jid);
+    }
+    for (const r of aliasJidRows) {
+      rawJids.push(r.jid);
+    }
+    if (rawJids.length === 0) {
+      return [];
+    }
+
+    return this.jidPairs.resolveRelatedJids(accountId, rawJids);
+  }
+
+  /**
+   * Clones all active token-scoped blacklist entries (and their `chat_blacklist_jids`)
+   * from `sourceTokenId` onto `targetTokenId` during token rotation (#10).
+   */
+  public cloneTokenBlacklists(
+    sourceTokenId: string,
+    targetTokenId: string,
+    now?: string,
+  ): number {
+    return this.database.transaction(() =>
+      cloneTokenBlacklistsInTx(this.database, sourceTokenId, targetTokenId, now),
+    );
   }
 
   /**

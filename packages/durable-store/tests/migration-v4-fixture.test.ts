@@ -159,11 +159,22 @@ describe('V1.2 (schema v3) -> V1.3 (schema v4) migration fixture (C4 FK-safe ste
       expect(store.getPragmaStatus().foreignKeys).toBe(1);
       expect(store.database.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
-      // 2. Existing stepup_factors and stepup_challenges rows are intact, and NO acr column exists.
+      // 2. Existing stepup_factors and stepup_challenges rows are intact, NO acr column exists,
+      // and messages.participant_jid + index exist (#8).
       const factorCols = store.database.db
         .prepare('PRAGMA table_info(stepup_factors)')
         .all() as { name: string }[];
       expect(factorCols.map((c) => c.name)).not.toContain('acr');
+
+      const messageCols = store.database.db
+        .prepare('PRAGMA table_info(messages)')
+        .all() as { name: string }[];
+      expect(messageCols.map((c) => c.name)).toContain('participant_jid');
+
+      const messageIndexes = store.database.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'")
+        .all() as { name: string }[];
+      expect(messageIndexes.map((i) => i.name)).toContain('idx_messages_account_participant_jid');
 
       const factors = store.stepUp.listAllFactors();
       expect(factors.map((f) => [f.id, f.factorType, f.active])).toEqual([

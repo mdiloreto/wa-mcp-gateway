@@ -208,10 +208,15 @@ export function parseAndValidatePasskeySpki(
     }
   } else {
     const modulusLength = keyObject.asymmetricKeyDetails?.modulusLength ?? 0;
-    if (keyObject.asymmetricKeyType !== 'rsa' || modulusLength < MIN_RSA_MODULUS_BITS) {
+    const publicExponent = keyObject.asymmetricKeyDetails?.publicExponent;
+    if (
+      keyObject.asymmetricKeyType !== 'rsa' ||
+      modulusLength < MIN_RSA_MODULUS_BITS ||
+      publicExponent !== 65537n
+    ) {
       throw new GatewayError(
         'ERR_VALIDATION',
-        `COSE algorithm -257 (RS256) requires an RSA SPKI public key with modulus >= ${MIN_RSA_MODULUS_BITS} bits`,
+        `COSE algorithm -257 (RS256) requires an RSA SPKI public key with modulus >= ${MIN_RSA_MODULUS_BITS} bits and public exponent 65537`,
         { field: 'publicKeySpkiBase64', coseAlgorithm },
       );
     }
@@ -454,6 +459,12 @@ export function verifyWebAuthnAssertion(
 
   const backupEligible = (flags & WEBAUTHN_FLAG_BE) !== 0;
   const backupState = (flags & WEBAUTHN_FLAG_BS) !== 0;
+  if (backupState && !backupEligible) {
+    throw new GatewayError(
+      'ERR_STEP_UP_INVALID',
+      'WebAuthn authenticatorData has invalid flag combination: BS=1 requires BE=1',
+    );
+  }
 
   const newSignCount = authDataBuf.readUInt32BE(33);
   if (

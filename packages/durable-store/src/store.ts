@@ -97,8 +97,8 @@ export class DurableStore {
         : {}),
     });
     this.waitBus = new MessageWaitBus(this.messages, options.waitBus);
-    this.messages.setCommitNotifier((record) => {
-      this.waitBus.notify(record);
+    this.messages.setCommitNotifier((record, internalMeta) => {
+      this.waitBus.notify(record, internalMeta);
     });
 
     this.mediaBlobs = new MediaBlobStore(

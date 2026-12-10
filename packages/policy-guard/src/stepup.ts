@@ -29,6 +29,7 @@ import {
   verifyTotpCode,
 } from './totp.js';
 import {
+  computeWebAuthnPopChallenge,
   computeWebAuthnStepUpChallenge,
   parseAndValidatePasskeySpki,
   validatePasskeyRpId,
@@ -69,6 +70,7 @@ export const STEP_UP_GATED_OPS = [
   'group:create',
   'account:update',
   'blacklist:remove',
+  'blacklist:purge',
   'elevation:grant',
   'stepup:batch',
   'stepup:revoke',
@@ -199,6 +201,23 @@ export function assertStepUpAssuranceSatisfied(input: AssertStepUpAssuranceInput
   }
 }
 
+export interface ResolvedMandateRenewalContext {
+  readonly previousApprovalMode: 'required' | 'auto';
+  readonly previousAliasIds: readonly string[];
+  readonly previousTokenIds: readonly string[];
+  readonly previousActions?: readonly string[];
+  readonly previousBudgetTotal?: number;
+  readonly previousHadRateLimit?: boolean;
+}
+
+export interface AssertBatchAllowedForAcrOptions {
+  /**
+   * Optional map keyed by operation index (`String(index)`) or `previousMandateId`
+   * providing the previous mandate's stored attributes so MFA batches reject effective widening.
+   */
+  readonly resolvedMandateRenewals?: Readonly<Record<string, ResolvedMandateRenewalContext>>;
+}
+
 /**
  * Validates batch size, allowed operation types, and strict TOTP-only (`achievedAcr === 'mfa'`)
  * batch safety constraints (R11).
@@ -206,6 +225,7 @@ export function assertStepUpAssuranceSatisfied(input: AssertStepUpAssuranceInput
 export function assertBatchAllowedForAcr(
   operations: readonly BatchStepUpOperation[],
   achievedAcr: StepUpAcr,
+  options?: AssertBatchAllowedForAcrOptions,
 ): void {
   if (operations.length < 1 || operations.length > MAX_BATCH_STEP_UP_OPS) {
     throw new GatewayError(
@@ -284,12 +304,11 @@ export function assertBatchAllowedForAcr(
         }
         break;
       }
-      case 'mandate:create':
-      case 'mandate:renew': {
+      case 'mandate:create': {
         if (params.approvalMode === 'auto') {
           throw new GatewayError(
             'ERR_STEP_UP_ASSURANCE_TOO_LOW',
-            `${entry.op} with approvalMode 'auto' inside stepup:batch requires phishing-resistant (ACR-3) step-up`,
+            `mandate:create with approvalMode 'auto' inside stepup:batch requires phishing-resistant (ACR-3) step-up`,
             { index: i, op: entry.op },
           );
         }
@@ -299,7 +318,101 @@ export function assertBatchAllowedForAcr(
         ) {
           throw new GatewayError(
             'ERR_STEP_UP_ASSURANCE_TOO_LOW',
-            `${entry.op} with personal guardrail overrides inside stepup:batch requires phishing-resistant (ACR-3) step-up`,
+            'mandate:create with personal guardrail overrides inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+            { index: i, op: entry.op },
+          );
+        }
+        break;
+      }
+      case 'mandate:renew': {
+        if (params.approvalMode !== 'required') {
+          throw new GatewayError(
+            'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+            "mandate:renew inside stepup:batch under MFA requires explicit approvalMode 'required'",
+            { index: i, op: entry.op },
+          );
+        }
+        if (params.clearRateLimit === true) {
+          throw new GatewayError(
+            'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+            'mandate:renew with clearRateLimit=true inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+            { index: i, op: entry.op },
+          );
+        }
+        if (
+          params.allowMultiAliasPersonal === true ||
+          params.allowUnthrottledPersonal === true
+        ) {
+          throw new GatewayError(
+            'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+            'mandate:renew with personal guardrail overrides inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+            { index: i, op: entry.op },
+          );
+        }
+        const prevId =
+          typeof params.previousMandateId === 'string' ? params.previousMandateId : undefined;
+        const prevCtx =
+          options?.resolvedMandateRenewals?.[String(i)] ??
+          (prevId !== undefined ? options?.resolvedMandateRenewals?.[prevId] : undefined);
+        if (prevCtx !== undefined) {
+          if (
+            Array.isArray(params.aliasIds) &&
+            params.aliasIds.some((id) => !prevCtx.previousAliasIds.includes(String(id)))
+          ) {
+            throw new GatewayError(
+              'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+              'mandate:renew widening aliasIds inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+              { index: i, op: entry.op },
+            );
+          }
+          if (
+            Array.isArray(params.tokenIds) &&
+            params.tokenIds.some((id) => !prevCtx.previousTokenIds.includes(String(id)))
+          ) {
+            throw new GatewayError(
+              'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+              'mandate:renew widening tokenIds inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+              { index: i, op: entry.op },
+            );
+          }
+          const prevActions = prevCtx.previousActions;
+          if (
+            prevActions !== undefined &&
+            Array.isArray(params.actions) &&
+            params.actions.some((a) => !prevActions.includes(String(a)))
+          ) {
+            throw new GatewayError(
+              'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+              'mandate:renew widening actions inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+              { index: i, op: entry.op },
+            );
+          }
+          if (
+            prevCtx.previousBudgetTotal !== undefined &&
+            typeof params.budgetTotal === 'number' &&
+            params.budgetTotal > prevCtx.previousBudgetTotal
+          ) {
+            throw new GatewayError(
+              'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+              'mandate:renew increasing budgetTotal inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+              { index: i, op: entry.op },
+            );
+          }
+          if (prevCtx.previousHadRateLimit === true && params.rateLimit === null) {
+            throw new GatewayError(
+              'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+              'mandate:renew clearing rateLimit inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+              { index: i, op: entry.op },
+            );
+          }
+        }
+        break;
+      }
+      case 'alias:add': {
+        if (params.allowlisted === true) {
+          throw new GatewayError(
+            'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+            'alias:add with allowlisted=true inside stepup:batch requires phishing-resistant (ACR-3) step-up',
             { index: i, op: entry.op },
           );
         }
@@ -528,10 +641,21 @@ export interface StepUpPasskeyEnrollmentInput {
   readonly rpId: string;
   readonly coseAlgorithm: WebAuthnCoseAlgorithm;
   readonly publicKeySpkiBase64: string;
+  readonly popChallengeId: string;
+  readonly popAssertion: WebAuthnAssertion;
+  readonly allowedOrigins?: readonly string[];
   readonly transports?: readonly string[];
-  readonly initialSignCount?: number;
-  readonly backupEligible?: boolean;
-  readonly backupState?: boolean;
+}
+
+export interface StepUpPopChallengeView {
+  readonly id: string;
+  readonly nonce: string;
+  readonly publicKeySpkiSha256: string;
+  readonly rpId: string;
+  readonly webAuthnChallenge: string;
+  readonly expiresAt: string;
+  readonly consumedAt: string | null;
+  readonly createdAt: string;
 }
 
 export type StepUpFactorEnrollmentInput =
@@ -676,6 +800,18 @@ interface InternalChallenge {
   readonly createdAt: string;
 }
 
+interface InternalPopChallenge {
+  readonly id: string;
+  readonly nonce: string;
+  readonly publicKeySpkiSha256: string;
+  readonly rpId: string;
+  readonly webAuthnChallenge: string;
+  readonly expiresAt: string;
+  readonly expiresAtMs: number;
+  consumedAt: string | null;
+  readonly createdAt: string;
+}
+
 function toFactorSummary(factor: InternalFactor): StepUpFactorSummary {
   if (factor.factorType === 'passkey') {
     return {
@@ -770,6 +906,7 @@ export class StepUpEngine {
   private readonly requireDeviceBoundPasskeys: boolean;
   private readonly factors = new Map<string, InternalFactor>();
   private readonly challenges = new Map<string, InternalChallenge>();
+  private readonly popChallenges = new Map<string, InternalPopChallenge>();
 
   public constructor(options?: StepUpEngineOptions) {
     if (options?.bootstrapSecretHash !== undefined) {
@@ -846,6 +983,51 @@ export class StepUpEngine {
   public getChallenge(challengeId: string): StepUpChallengeView | null {
     const challenge = this.challenges.get(challengeId);
     return challenge === undefined ? null : toChallengeView(challenge);
+  }
+
+  /**
+   * Issues a single-use Proof-of-Possession (PoP) challenge for passkey enrollment (C3/R12).
+   * `StepUpEngine` never accepts caller-supplied `initialSignCount`/`backupEligible`/`backupState`;
+   * those fields are derived strictly from the verified PoP assertion (#31).
+   */
+  public createPasskeyPopChallenge(input: {
+    readonly publicKeySpkiBase64: string;
+    readonly coseAlgorithm: WebAuthnCoseAlgorithm;
+    readonly rpId: string;
+    readonly now?: Date | string;
+  }): StepUpPopChallengeView {
+    const parsedSpki = parseAndValidatePasskeySpki(input.publicKeySpkiBase64, input.coseAlgorithm);
+    const normalizedRpId = validatePasskeyRpId(input.rpId, this.allowedRpIds);
+    const nowDate = resolveNowDate(input.now);
+    const id = `pop_${randomUUID()}`;
+    const nonce = randomBytes(32).toString('hex');
+    const expiresAtMs = nowDate.getTime() + this.challengeTtlMs;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const createdAt = nowDate.toISOString();
+    const webAuthnChallenge = computeWebAuthnPopChallenge(id, nonce, parsedSpki.spkiSha256Hex);
+
+    const record: InternalPopChallenge = {
+      id,
+      nonce,
+      publicKeySpkiSha256: parsedSpki.spkiSha256Hex,
+      rpId: normalizedRpId,
+      webAuthnChallenge,
+      expiresAt,
+      expiresAtMs,
+      consumedAt: null,
+      createdAt,
+    };
+    this.popChallenges.set(id, record);
+    return {
+      id: record.id,
+      nonce: record.nonce,
+      publicKeySpkiSha256: record.publicKeySpkiSha256,
+      rpId: record.rpId,
+      webAuthnChallenge: record.webAuthnChallenge,
+      expiresAt: record.expiresAt,
+      consumedAt: record.consumedAt,
+      createdAt: record.createdAt,
+    };
   }
 
   /**
@@ -1367,18 +1549,48 @@ export class StepUpEngine {
         input.publicKeySpkiBase64,
         input.coseAlgorithm,
       );
-      const initialSignCount = input.initialSignCount ?? 0;
-      if (!Number.isInteger(initialSignCount) || initialSignCount < 0 || initialSignCount > 0xffffffff) {
-        throw new GatewayError('ERR_VALIDATION', 'initialSignCount must be a uint32 integer', {
-          field: 'initialSignCount',
-        });
-      }
-      if (this.requireDeviceBoundPasskeys && input.backupEligible === true) {
+      const allowedOrigins = input.allowedOrigins ?? this.allowedOrigins;
+      if (allowedOrigins === undefined || allowedOrigins.length === 0) {
         throw new GatewayError(
-          'ERR_STEP_UP_ASSURANCE_TOO_LOW',
-          'Device-bound passkey required; synced/backup-eligible passkeys cannot be enrolled',
+          'ERR_VALIDATION',
+          'allowedOrigins must be configured to verify passkey PoP assertions',
+          { field: 'allowedOrigins' },
         );
       }
+
+      const popChallenge = this.popChallenges.get(input.popChallengeId);
+      const nowMs = Date.parse(nowIso);
+      if (popChallenge === undefined) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Passkey PoP challenge not found');
+      }
+      if (popChallenge.consumedAt !== null) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Passkey PoP challenge already consumed');
+      }
+      if (nowMs >= popChallenge.expiresAtMs) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Passkey PoP challenge expired');
+      }
+      if (!timingSafeSha256HexEqual(popChallenge.publicKeySpkiSha256, parsedSpki.spkiSha256Hex)) {
+        throw new GatewayError(
+          'ERR_STEP_UP_INVALID',
+          'Passkey PoP challenge public key digest mismatch',
+        );
+      }
+      if (popChallenge.rpId !== normalizedRpId) {
+        throw new GatewayError('ERR_STEP_UP_INVALID', 'Passkey PoP challenge rpId mismatch');
+      }
+
+      const popResult = verifyWebAuthnAssertion({
+        assertion: input.popAssertion,
+        expectedCredentialId: input.credentialId,
+        expectedChallenge: popChallenge.webAuthnChallenge,
+        expectedRpId: normalizedRpId,
+        allowedOrigins,
+        publicKeySpkiBase64: input.publicKeySpkiBase64,
+        coseAlgorithm: input.coseAlgorithm,
+        storedSignCount: 0,
+        requireDeviceBound: this.requireDeviceBoundPasskeys,
+      });
+      popChallenge.consumedAt = nowIso;
 
       created = {
         id: `fac_${randomUUID()}`,
@@ -1390,9 +1602,9 @@ export class StepUpEngine {
         publicKeySpkiBase64: input.publicKeySpkiBase64,
         publicKeySpkiSha256: parsedSpki.spkiSha256Hex,
         transports: input.transports !== undefined ? [...input.transports] : [],
-        signCount: initialSignCount,
-        backupEligible: input.backupEligible ?? false,
-        backupState: input.backupState ?? false,
+        signCount: popResult.newSignCount,
+        backupEligible: popResult.backupEligible,
+        backupState: popResult.backupState,
         active: true,
         createdAt: nowIso,
         revokedAt: null,

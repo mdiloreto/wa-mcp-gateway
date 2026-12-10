@@ -5,6 +5,7 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import {
   createHash,
+  createPublicKey,
   generateKeyPairSync,
   sign as cryptoSign,
   type KeyObject,
@@ -572,7 +573,7 @@ describe('Pure node:crypto WebAuthn Verifier (C3, H9, M8, L1)', () => {
     );
   });
 
-  it('integrates passkey enrollment (key-bound opHash C3) and WebAuthn challenge verification inside StepUpEngine', () => {
+  it('integrates passkey PoP enrollment (key-bound opHash C3/R12) and WebAuthn challenge verification inside StepUpEngine', () => {
     const origin = 'http://localhost:8787';
     const engine = new StepUpEngine({
       allowedOrigins: [origin],
@@ -589,6 +590,22 @@ describe('Pure node:crypto WebAuthn Verifier (C3, H9, M8, L1)', () => {
     const totpSecret = totpEnrolled.totpProvisioning?.secretBase32 ?? '';
 
     const parsedSpki = parseAndValidatePasskeySpki(es256Key.publicKeySpkiBase64, -7);
+    const popChallenge = engine.createPasskeyPopChallenge({
+      publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+      coseAlgorithm: -7,
+      rpId: 'localhost',
+      now: t0,
+    });
+    const popAssertion = buildAssertion({
+      key: es256Key,
+      rawId: 'cred_touchid_1',
+      challenge: popChallenge.webAuthnChallenge,
+      rpId: 'localhost',
+      origin,
+      flags: WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV | WEBAUTHN_FLAG_BE,
+      signCount: 1,
+    });
+
     const enrollParams = computePasskeyEnrollCanonicalParams({
       label: 'macbook-touchid',
       deactivateExisting: false,
@@ -616,13 +633,17 @@ describe('Pure node:crypto WebAuthn Verifier (C3, H9, M8, L1)', () => {
         rpId: 'localhost',
         coseAlgorithm: -7,
         publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
-        initialSignCount: 1,
+        popChallengeId: popChallenge.id,
+        popAssertion,
       },
       now: t0,
     });
 
     expect(passkeyEnrolled.factor.factorType).toBe('passkey');
     expect(passkeyEnrolled.factor.publicKeySpkiSha256).toBe(parsedSpki.spkiSha256Hex);
+    expect(passkeyEnrolled.factor.signCount).toBe(1);
+    expect(passkeyEnrolled.factor.backupEligible).toBe(true);
+    expect(passkeyEnrolled.factor.backupState).toBe(false);
     expect(engine.hasActivePasskey()).toBe(true);
 
     // Once passkey is active, TOTP challenge creation fails with ERR_STEP_UP_ASSURANCE_TOO_LOW
@@ -670,5 +691,170 @@ describe('Pure node:crypto WebAuthn Verifier (C3, H9, M8, L1)', () => {
     expect(verified.acr).toBe('phishing_resistant');
     expect(verified.method).toBe('webauthn');
     expect(verified.factorType).toBe('passkey');
+  });
+
+  it('rejects weak RSA exponents (e=1 / e=3), Ed448, RSA-PSS, invalid BS=1&&BE=0 flags, malformed DER signatures, and origin port/trailing-slash mismatches (#17, #19, #20)', () => {
+    // #19: Reject RSA public keys with publicExponent !== 65537 (e.g., e=1 or e=3)
+    const baseRsaJwk = createPublicKey({
+      key: Buffer.from(rs256Key.publicKeySpkiBase64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    }).export({ format: 'jwk' });
+    const weakRsaExp1Spki = createPublicKey({
+      key: { ...baseRsaJwk, e: 'AQ' }, // e = 1
+      format: 'jwk',
+    })
+      .export({ format: 'der', type: 'spki' })
+      .toString('base64');
+    expectGatewayError(
+      () => parseAndValidatePasskeySpki(weakRsaExp1Spki, -257),
+      'ERR_VALIDATION',
+    );
+
+    const weakRsaExp3Spki = createPublicKey({
+      key: { ...baseRsaJwk, e: 'Aw' }, // e = 3
+      format: 'jwk',
+    })
+      .export({ format: 'der', type: 'spki' })
+      .toString('base64');
+    expectGatewayError(
+      () => parseAndValidatePasskeySpki(weakRsaExp3Spki, -257),
+      'ERR_VALIDATION',
+    );
+
+    // #17: Reject Ed448 for COSE -8 and RSA-PSS SPKI for COSE -257
+    const ed448Spki = generateKeyPairSync('ed448')
+      .publicKey.export({ format: 'der', type: 'spki' })
+      .toString('base64');
+    expectGatewayError(() => parseAndValidatePasskeySpki(ed448Spki, -8), 'ERR_VALIDATION');
+
+    const rsaPssSpki = generateKeyPairSync('rsa-pss', {
+      modulusLength: 2048,
+      hashAlgorithm: 'sha256',
+      mgf1HashAlgorithm: 'sha256',
+    })
+      .publicKey.export({ format: 'der', type: 'spki' })
+      .toString('base64');
+    expectGatewayError(() => parseAndValidatePasskeySpki(rsaPssSpki, -257), 'ERR_VALIDATION');
+
+    const origin = 'http://localhost:8787';
+    const rpId = 'localhost';
+    const challenge = computeWebAuthnStepUpChallenge('chg_edge', 'nonce_edge', 'a'.repeat(64));
+
+    // #20: Reject BS=1 && BE=0 invalid flag combination
+    const bsWithoutBe = buildAssertion({
+      key: es256Key,
+      rawId: 'cred_flags',
+      challenge,
+      rpId,
+      origin,
+      flags: WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV | WEBAUTHN_FLAG_BS,
+      signCount: 1,
+    });
+    expectGatewayError(
+      () =>
+        verifyWebAuthnAssertion({
+          assertion: bsWithoutBe,
+          expectedCredentialId: 'cred_flags',
+          expectedChallenge: challenge,
+          expectedRpId: rpId,
+          allowedOrigins: [origin],
+          publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+          coseAlgorithm: -7,
+          storedSignCount: 0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+
+    // #17: Reject trailing bytes, non-minimal sequence length, and unnecessary zero-padding in DER ECDSA signature
+    const validEs256 = buildAssertion({
+      key: es256Key,
+      rawId: 'cred_der',
+      challenge,
+      rpId,
+      origin,
+      signCount: 1,
+    });
+    const validSigBuf = Buffer.from(validEs256.signature, 'base64url');
+    const trailingByteSig = Buffer.concat([validSigBuf, Buffer.from([0x00])]).toString('base64url');
+    expectGatewayError(
+      () =>
+        verifyWebAuthnAssertion({
+          assertion: { ...validEs256, signature: trailingByteSig },
+          expectedCredentialId: 'cred_der',
+          expectedChallenge: challenge,
+          expectedRpId: rpId,
+          allowedOrigins: [origin],
+          publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+          coseAlgorithm: -7,
+          storedSignCount: 0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+
+    // Non-minimal 0x81 length encoding for a short sequence (< 128 bytes)
+    const nonMinimalLenSig = Buffer.concat([
+      Buffer.from([0x30, 0x81, validSigBuf.byteLength - 2]),
+      validSigBuf.subarray(2),
+    ]).toString('base64url');
+    expectGatewayError(
+      () =>
+        verifyWebAuthnAssertion({
+          assertion: { ...validEs256, signature: nonMinimalLenSig },
+          expectedCredentialId: 'cred_der',
+          expectedChallenge: challenge,
+          expectedRpId: rpId,
+          allowedOrigins: [origin],
+          publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+          coseAlgorithm: -7,
+          storedSignCount: 0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+
+    // Unnecessary leading 0x00 padding on r INTEGER (r = 0x00 0x01, s = 0x01)
+    const zeroPaddedIntSig = Buffer.from([0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01]).toString(
+      'base64url',
+    );
+    expectGatewayError(
+      () =>
+        verifyWebAuthnAssertion({
+          assertion: { ...validEs256, signature: zeroPaddedIntSig },
+          expectedCredentialId: 'cred_der',
+          expectedChallenge: challenge,
+          expectedRpId: rpId,
+          allowedOrigins: [origin],
+          publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+          coseAlgorithm: -7,
+          storedSignCount: 0,
+        }),
+      'ERR_STEP_UP_INVALID',
+    );
+
+    // #17: Reject origin port mismatch and trailing slash variant
+    for (const badOrigin of ['http://localhost:8788', 'http://localhost:8787/', 'https://localhost:8787']) {
+      const badOriginAssertion = buildAssertion({
+        key: es256Key,
+        rawId: 'cred_origin',
+        challenge,
+        rpId,
+        origin: badOrigin,
+        signCount: 1,
+      });
+      expectGatewayError(
+        () =>
+          verifyWebAuthnAssertion({
+            assertion: badOriginAssertion,
+            expectedCredentialId: 'cred_origin',
+            expectedChallenge: challenge,
+            expectedRpId: rpId,
+            allowedOrigins: [origin],
+            publicKeySpkiBase64: es256Key.publicKeySpkiBase64,
+            coseAlgorithm: -7,
+            storedSignCount: 0,
+          }),
+        'ERR_STEP_UP_INVALID',
+      );
+    }
   });
 });

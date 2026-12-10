@@ -226,6 +226,7 @@ export const ElevationTargetModeSchema = z.enum(ELEVATION_TARGET_MODES);
 export type ElevationTargetMode = z.infer<typeof ElevationTargetModeSchema>;
 
 export const MIN_ELEVATION_TTL_SECONDS = 300;
+export const MIN_ELEVATION_TTL_SKEW_SECONDS = 5;
 export const MAX_ELEVATION_TTL_SECONDS = 3600;
 export const MAX_ELEVATION_BUDGET = 100;
 export const MAX_ELEVATION_RATE_COUNT = 1000;

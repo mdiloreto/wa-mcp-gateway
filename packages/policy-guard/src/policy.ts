@@ -14,6 +14,7 @@ import {
   MAX_MANDATE_TTL_DAYS,
   MIN_ELEVATION_RATE_PERIOD_SECONDS,
   MIN_ELEVATION_TTL_SECONDS,
+  MIN_ELEVATION_TTL_SKEW_SECONDS,
   MIN_MANDATE_RATE_PERIOD_SECONDS,
   MandateApprovalModeSchema,
   MandateRateLimitSchema,
@@ -850,6 +851,7 @@ export interface ResolveElevationApprovalDecisionInput {
 }
 
 const MIN_ELEVATION_TTL_MS = MIN_ELEVATION_TTL_SECONDS * 1000;
+const MIN_ELEVATION_TTL_SKEW_MS = MIN_ELEVATION_TTL_SKEW_SECONDS * 1000;
 const MAX_ELEVATION_TTL_MS = MAX_ELEVATION_TTL_SECONDS * 1000;
 
 function isElevationExpired(grant: Pick<ElevationGrant, 'expiresAt'>, nowMs: number): boolean {
@@ -864,7 +866,7 @@ function isAliasCoveredByElevationGrant(
   if (grant.targetMode === 'whitelist') {
     return grant.aliasIds.includes(alias.id);
   }
-  return alias.source !== 'auto';
+  return alias.source === 'owner';
 }
 
 /**
@@ -1092,7 +1094,7 @@ export function validateElevationGrantCreateInput(
     });
   }
   const ttlMs = expiresMs - nowMs;
-  if (ttlMs < MIN_ELEVATION_TTL_MS || ttlMs > MAX_ELEVATION_TTL_MS) {
+  if (ttlMs < MIN_ELEVATION_TTL_MS - MIN_ELEVATION_TTL_SKEW_MS || ttlMs > MAX_ELEVATION_TTL_MS) {
     throw new GatewayError(
       'ERR_VALIDATION',
       `Elevation grant TTL must be between ${MIN_ELEVATION_TTL_SECONDS} and ${MAX_ELEVATION_TTL_SECONDS} seconds`,
@@ -1570,6 +1572,16 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
   }
 
   const tainted = isTokenEffectivelyTainted(input.token);
+  // #7: L3/L4 tokens may auto-queue ONLY via a bound mandate (or L4 elevation grant);
+  // policy.approvalDefault auto-queueing applies only to legacy (permissionTier === null) tokens.
+  const effectiveApprovalMode: MandateApprovalMode =
+    input.token.permissionTier === 'L2'
+      ? 'required'
+      : matchedMandate !== null
+        ? matchedMandate.approvalMode
+        : input.token.permissionTier === 'L3' || input.token.permissionTier === 'L4'
+          ? 'required'
+          : (input.policy?.approvalDefault ?? 'required');
   const approval =
     matchedElevationGrant !== null
       ? resolveElevationApprovalDecision({
@@ -1583,12 +1595,7 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
           action: input.action,
           aliasType: input.alias.type,
           tainted,
-          approvalMode:
-            input.token.permissionTier === 'L2'
-              ? 'required'
-              : matchedMandate !== null
-                ? matchedMandate.approvalMode
-                : (input.policy?.approvalDefault ?? 'required'),
+          approvalMode: effectiveApprovalMode,
         });
 
   return {
@@ -1792,14 +1799,24 @@ export function reevaluateOutboxAuthorization(
       `Token lacks required scope or permission tier for '${requiredTool}'`,
     );
   }
-  if (
-    input.phase === 'claim' &&
-    token.permissionTier === 'L2' &&
-    (outbox.ownerApprovedAt === null || outbox.ownerApprovedAt === undefined)
-  ) {
+  const hasOwnerApproval =
+    typeof outbox.ownerApprovedAt === 'string' && outbox.ownerApprovedAt.length > 0;
+  if (input.phase === 'claim' && token.permissionTier === 'L2' && !hasOwnerApproval) {
     return failReeval(
       'ERR_POLICY_DENIED',
       'Token permission tier L2 requires explicit owner approval before dispatch',
+    );
+  }
+  if (
+    input.phase === 'claim' &&
+    (token.permissionTier === 'L3' || token.permissionTier === 'L4') &&
+    outbox.mandateId === null &&
+    (outbox.elevationGrantId ?? null) === null &&
+    !hasOwnerApproval
+  ) {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      `Token permission tier ${token.permissionTier} requires explicit owner approval when no mandate or elevation grant is bound`,
     );
   }
   if (!token.accountIds.includes(outbox.accountId)) {
@@ -1934,17 +1951,22 @@ export function reevaluateOutboxAuthorization(
 
     if (input.phase === 'approve') {
       // M10/R9: Explicit owner approval supersedes grant TTL expiry within the 24-hour pending cap.
-      if (outbox.createdAt !== undefined) {
-        const createdMs = Date.parse(outbox.createdAt);
-        if (
-          !Number.isFinite(createdMs) ||
-          nowMs - createdMs > MAX_ELEVATION_PENDING_APPROVAL_TTL_MS
-        ) {
-          return failReeval(
-            'ERR_ELEVATION_EXPIRED',
-            'Pending elevation approval exceeded 24-hour maximum TTL',
-          );
-        }
+      // #36: Fail-closed if createdAt is missing or unparseable.
+      if (outbox.createdAt === undefined) {
+        return failReeval(
+          'ERR_ELEVATION_EXPIRED',
+          'Pending elevation approval is missing createdAt timestamp',
+        );
+      }
+      const createdMs = Date.parse(outbox.createdAt);
+      if (
+        !Number.isFinite(createdMs) ||
+        nowMs - createdMs > MAX_ELEVATION_PENDING_APPROVAL_TTL_MS
+      ) {
+        return failReeval(
+          'ERR_ELEVATION_EXPIRED',
+          'Pending elevation approval exceeded 24-hour maximum TTL',
+        );
       }
     } else {
       // R9: At claim time, auto-queued items (`ownerApprovedAt == null`) enforce grant TTL;

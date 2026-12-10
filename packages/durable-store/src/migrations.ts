@@ -609,6 +609,9 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
 
       ALTER TABLE aliases ADD COLUMN source TEXT NOT NULL DEFAULT 'owner' CHECK (source IN ('owner', 'auto'));
 
+      ALTER TABLE messages ADD COLUMN participant_jid TEXT NULL;
+      CREATE INDEX idx_messages_account_participant_jid ON messages (account_id, participant_jid);
+
       ALTER TABLE tokens ADD COLUMN permission_tier TEXT NULL CHECK (permission_tier IS NULL OR permission_tier IN ('L0','L1','L2','L3','L4'));
 
       CREATE TABLE broker_keys (

@@ -457,7 +457,7 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
     }
   });
 
-  it('enforces DM-only altJids, alias_jid_index uniqueness, fail-closed @lid guard, resolveByJids conflicts, and participant_alias_id cleanup on delete', () => {
+  it('enforces DM-only altJids, alias_jid_index uniqueness, fail-closed @lid guard, resolveByJids conflicts, and preserves participant_alias_id on delete', () => {
     const { store } = createTestStore();
     try {
       // Account without lidJid yet (unlinked LID)
@@ -600,7 +600,8 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
         expect(isGatewayError(err) && err.code === 'ERR_VALIDATION').toBe(true);
       }
 
-      // Deleting an alias clears messages.participant_alias_id = NULL and removes alias_jid_index entries.
+      // Deleting an alias removes alias_jid_index entries while preserving opaque
+      // messages.participant_alias_id so read blacklists keep hiding historical group rows (#2).
       const grp = store.aliases.create({
         id: 'als_grp',
         accountId: 'acc_1',
@@ -622,7 +623,7 @@ describe('Accounts, aliases, policies, mandates, tokens, step-up, and immutable 
 
       expect(store.aliases.remove(alice.id)).toBe(true);
       expect(store.aliases.getByJid('acc_1', '22223333@lid')).toBeNull();
-      expect(store.messages.getByMessageId('acc_1', 'grp-msg-1')?.participantAliasId).toBeUndefined();
+      expect(store.messages.getByMessageId('acc_1', 'grp-msg-1')?.participantAliasId).toBe(alice.id);
       expect(store.aliases.getExistingIds('acc_1', [alice.id, bob.id, grp.id])).toEqual(
         new Set([bob.id, grp.id]),
       );

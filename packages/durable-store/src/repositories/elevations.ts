@@ -6,6 +6,7 @@ import {
   MAX_ELEVATION_BUDGET,
   MAX_ELEVATION_TTL_SECONDS,
   MIN_ELEVATION_TTL_SECONDS,
+  MIN_ELEVATION_TTL_SKEW_SECONDS,
   MandateApprovalModeSchema,
   StepUpAcrSchema,
   type ElevationAction,
@@ -84,7 +85,7 @@ function assertValidElevationExpiry(expiresAt: string, nowIso: string): void {
     );
   }
   const ttlMs = expiresMs - nowMs;
-  const minMs = MIN_ELEVATION_TTL_SECONDS * 1000;
+  const minMs = (MIN_ELEVATION_TTL_SECONDS - MIN_ELEVATION_TTL_SKEW_SECONDS) * 1000;
   const maxMs = MAX_ELEVATION_TTL_SECONDS * 1000;
   if (ttlMs < minMs || ttlMs > maxMs) {
     throw new GatewayError(
