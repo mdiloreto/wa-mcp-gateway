@@ -1,6 +1,14 @@
-# wa-mcp-gateway
+<p align="center"><img src="docs/assets/gateway-logo.png" width="88" height="88" alt="WhatsApp MCP Gateway logo"></p>
 
-**A security-hardened, local-first, multi-account WhatsApp MCP Gateway for AI agents.**
+<h1 align="center">WhatsApp MCP Gateway</h1>
+
+<p align="center"><strong>Give AI agents access to WhatsApp with policies you control.</strong></p>
+
+<p align="center">
+  <a href="#quickstart">Get started</a> · <a href="docs/mcp-clients.md">Connect your agent</a> · <a href="#architecture-overview">Explore the architecture</a>
+</p>
+
+![A terminal connects through a glowing green gateway to two chat bubbles](docs/assets/gateway-banner.webp)
 
 `wa-mcp-gateway` lets coding and automation agents—**Claude Code**, **Codex CLI**, **OpenCode**, **Hermes**, **Cursor**, or any MCP client—read and send WhatsApp messages through a **curated, fail-closed 12-tool surface**. It keeps WhatsApp session keys, raw JIDs, unrestricted outbound sending, internet egress, and host credentials strictly out of the agent's reach.
 
@@ -41,6 +49,21 @@ Connecting an AI agent directly to WhatsApp creates a classic **lethal trifecta*
 
 ```mermaid
 flowchart TB
+  accTitle: Gateway trust planes
+  agent["Agent plane · MCP client"] -->|"Scoped MCP access"| mcp["MCP server"]
+  owner["Owner plane · wa-owner"] -->|"Policies and approvals"| broker["Broker · Policy and outbox"]
+  mcp --> broker
+  broker -->|"Authenticated RPC"| slot["Transport plane · Per-account slots"]
+  slot --> proxy["Allowlisted egress proxy"] --> wa["WhatsApp Web"]
+  classDef gateway fill:#113a32,stroke:#24b482,color:#ecfdf5
+  class broker,slot gateway
+```
+
+<details>
+<summary>Container and network topology</summary>
+
+```mermaid
+flowchart TB
   subgraph host["Host OS (Separate Owner and Agent Users)"]
     owner["wa-owner CLI and wa-owner doctor (Owner OS User)"]
     agent["AI CLIs: Claude Code, Codex CLI, OpenCode, Hermes, Cursor (Dedicated Agent OS User)"]
@@ -69,6 +92,8 @@ flowchart TB
   slotN -- "egress-slot-2..N (internal: true)" --> egress
   egress -- "egress-wan" --> wa
 ```
+
+</details>
 
 `wa-mcp-gateway` enforces three strict trust planes:
 
@@ -270,6 +295,32 @@ bearer_token_env_var = "WA_MCP_TOKEN"
 > **Tip**: Set your MCP client tool-call timeout to at least **60 seconds** when calling `wa_messages_wait` (which supports up to `45s` of server-side long polling).
 
 ### Step 5: Example End-to-End Agent Workflow
+
+When a send requires approval, the broker holds it in the outbox until the owner approves and authorization is rechecked.
+
+```mermaid
+---
+config:
+  sequence:
+    actorMargin: 25
+    width: 90
+    mirrorActors: false
+---
+sequenceDiagram
+  accTitle: Owner approval and delivery tracking
+  participant A as Agent
+  participant G as Gateway
+  participant O as Owner
+  participant W as WhatsApp
+  A->>G: Request send
+  G-->>A: Pending approval
+  O->>G: Review and approve
+  G->>G: Recheck policy
+  G->>W: Dispatch via account slot
+  W-->>G: Delivery receipt
+  A->>G: Check outbox status
+  G-->>A: Recorded status
+```
 
 1. **Discover scope & wait for inbound messages** (Agent Plane):
    - Call `wa_accounts_list` and `wa_aliases_list({ accountId: "work" })` to discover opaque `aliasId` values.
