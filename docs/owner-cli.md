@@ -315,6 +315,47 @@ wa-owner batch status setup_2026_12_10 --json
 | `elevation grant` | `--actions`, `--ttl` / `--expires-at`, `--budget`, `--reason`, `--target-mode`, `--aliases`, `--approval`, `--rate-limit` | Grant short-lived (`5m..60m`), bounded (`1..100`) elevation to an `L4` token (`--rate-limit <count>/<period>` or `none`). Manual two-phase passkey flows print `--expires-at <iso>` and automatically reuse the challenge's bound `expiresAt` when `--stepup-challenge-id` is supplied. |
 | `batch` | `--file <path>` / `--json <raw>`, `--batch-id <id>`, `--reveal-tokens` | Execute `1..8` operations atomically under one step-up confirmation. |
 
+### Chat Discovery & History Backfill
+
+`wa-owner chats` exposes synced chat/group metadata and on-demand history for ONE registered alias chat. Backfill asks the linked phone for older messages (WhatsApp on-demand history sync), is gated by operation-bound step-up (`chat:backfill`), and stores whatever comes back through the normal inbound pipeline so agents with read scope on that alias see it via `wa_messages_list`.
+
+`chats backfill` anchors on the oldest stored message in the chat. With none, it sends a synthetic anchor, which the phone ignored in a live test, so the chat needs one stored message first: wait for a new message in that chat before backfilling.
+
+```bash
+# List synced known chats/groups (normalized JID, type, display name, registered alias id)
+wa-owner chats list --account work --json
+
+# Fetch older messages for one registered alias (count defaults to 50, max 200)
+wa-owner chats backfill --account work --alias finance --count 100 --stepup-code 123456 --json
+# Human output: Backfill for alias 'finance' on account 'work': requested 100, received 12 (anchor: stored).
+
+# Request a step-up challenge first, then submit the code (same as other gated commands)
+wa-owner chats backfill --account work --alias finance --stepup-oob-account work
+wa-owner chats backfill --account work --alias finance \
+  --stepup-challenge <challengeId> --stepup-code <XXXX-XXXX> --json
+```
+
+The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stored"`). If the alias has no stored messages yet, a synthetic anchor is sent (`anchor: "synthetic"`) and whether the phone honours it depends on WhatsApp. `received: 0` is a valid answer when the phone has nothing older or is offline.
+
+#### Limitations
+
+- `received` counts messages the transport emitted for the requested chat. The broker may still drop or dedupe some (for example unregistered or duplicate messages), so it is an upper bound on what was stored.
+- Group history messages whose sender is not a phone number and cannot be resolved to one (for example a LID with no stored mapping) are skipped and not counted in `received`: without the phone number a phone-number blacklist could not be applied to the sender.
+- Backfilled messages get new message sequence numbers. An agent that follows the message cursor (`wa_messages_wait`) sees them as new events, out of chronological order. Only backfill chats whose agents can handle old messages.
+- Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
+- Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
+- `timedOut: true` means no message for the chat arrived within 30 seconds: the phone did not answer, answered with nothing older, or the socket dropped. A repeat backfill of the same chat before the transport reconnects can also time out, because Baileys does not resend the chat's LID mapping on that socket.
+- A LID/PN mapping lookup that fails or returns nothing is not retried during the same backfill.
+- A slow mapping lookup can hold later batches until the 30-second limit, and the backfill then reports `timedOut: true`.
+- A sender identity is learned only from the message key (`key.participant` / `key.participantAlt`), not from the top-level `participant` field.
+- In a one-to-one chat, history keyed by a hosted LID (`@hosted.lid`) may not match a chat registered by phone number, and the backfill can time out.
+
+| Command | Flag | Behavior |
+| --- | --- | --- |
+| `chats backfill` | `--account <id>` | Linked account that owns the alias. |
+| `chats backfill` | `--alias <aliasName>` | Registered alias chat to backfill (required). |
+| `chats backfill` | `--count <n>` | Messages to request (`1..200`, default `50`). |
+
 ### Outbox Approvals, Media Staging, Audit & Backups
 
 ```bash

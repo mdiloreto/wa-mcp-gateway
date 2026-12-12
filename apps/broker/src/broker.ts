@@ -22,6 +22,10 @@ import { SlidingWindowRateLimiter, type RateLimiterOptions } from './rate-limite
 import { SlotRpcServer, type SlotListenerConfig } from './slot-rpc-server.js';
 import { BrokerStepUpService } from './stepup-service.js';
 
+// Account-state changes (quarantine/unlink/halt, self-identity) must never be silently lost, so
+// their handler errors propagate; every other event is isolated so one bad row cannot take down all slots.
+const FAIL_CLOSED_TRANSPORT_EVENTS: ReadonlySet<string> = new Set(['disconnect', 'connected']);
+
 export interface BrokerDaemonOptions {
   readonly dbPath: string;
   readonly blobsDir: string;
@@ -118,7 +122,22 @@ export class BrokerDaemon {
         ? { commandTimeoutMs: options.commandTimeoutMs }
         : {}),
       onEvent: (slotId, event) => {
-        coreRef?.handleTransportEvent(slotId, event);
+        if (FAIL_CLOSED_TRANSPORT_EVENTS.has(event.event)) {
+          coreRef?.handleTransportEvent(slotId, event);
+          return;
+        }
+        try {
+          coreRef?.handleTransportEvent(slotId, event);
+        } catch (error: unknown) {
+          this.logger.error(
+            {
+              slotId,
+              event: event.event,
+              err: error instanceof Error ? error.message : 'unknown',
+            },
+            'Failed to handle transport event',
+          );
+        }
       },
       onSlotOnline: (slotId) => {
         coreRef?.handleSlotOnline(slotId);

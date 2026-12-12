@@ -17,6 +17,7 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import {
   WAMessageStatus,
+  proto,
   type AnyMessageContent,
   type BaileysEventMap,
   type BinaryNode,
@@ -27,7 +28,6 @@ import {
   type UserFacingSocketConfig,
   type WAMessage,
   type WAVersion,
-  type proto,
 } from 'baileys';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import pino from 'pino';
@@ -50,6 +50,11 @@ interface FakeSocketController {
   readonly relayed: { jid: string; message: proto.IMessage; options: MessageRelayOptions }[];
   readonly pairingRequests: string[];
   readonly groupCreateCalls: { subject: string; participants: string[] }[];
+  readonly fetchMessageHistoryCalls: {
+    count: number;
+    key: { remoteJid?: string | null; id?: string | null; fromMe?: boolean | null };
+    timestampMs: number;
+  }[];
   readonly sentNodes: BinaryNode[];
   ended: boolean;
   isOpen: boolean;
@@ -76,6 +81,7 @@ function createFakeSocket(): FakeSocketController {
   const relayed: FakeSocketController['relayed'] = [];
   const pairingRequests: string[] = [];
   const groupCreateCalls: { subject: string; participants: string[] }[] = [];
+  const fetchMessageHistoryCalls: FakeSocketController['fetchMessageHistoryCalls'] = [];
   const sentNodes: BinaryNode[] = [];
 
   let relayHandler:
@@ -94,6 +100,7 @@ function createFakeSocket(): FakeSocketController {
     relayed,
     pairingRequests,
     groupCreateCalls,
+    fetchMessageHistoryCalls,
     sentNodes,
     ended: false,
     isOpen: true,
@@ -156,6 +163,18 @@ function createFakeSocket(): FakeSocketController {
           creation: 1700001000,
           participants: participants.map((id) => ({ id })),
         });
+      },
+      fetchMessageHistory: (count, oldestMsgKey, oldestMsgTimestamp) => {
+        fetchMessageHistoryCalls.push({
+          count,
+          key: {
+            remoteJid: oldestMsgKey.remoteJid,
+            id: oldestMsgKey.id,
+            fromMe: oldestMsgKey.fromMe,
+          },
+          timestampMs: oldestMsgTimestamp,
+        });
+        return Promise.resolve('pdo-history-request-id');
       },
       end: () => {
         controller.ended = true;
@@ -1967,6 +1986,1219 @@ describe('BaileysAccountTransport', () => {
     await expect(transport.createGroup({ subject: 'Offline' })).rejects.toMatchObject({
       code: 'ERR_TRANSPORT_DISCONNECTED',
     });
+  });
+
+  it('accepts only owner-requested ON_DEMAND history, filters to the requested chat, and resolves a single in-flight fetch', async () => {
+    const authDir = await makeTempDir();
+    const createdConfigs: UserFacingSocketConfig[] = [];
+    const fakeSocket = createFakeSocket();
+    const fixedNow = Date.parse('2026-12-08T12:00:00.000Z');
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      now: () => fixedNow,
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 2_000,
+      socketFactory: (cfg) => {
+        createdConfigs.push(cfg);
+        return fakeSocket.socket;
+      },
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    const requestedJid = '15550101001@s.whatsapp.net';
+    const request = {
+      remoteJid: requestedJid,
+      count: 25,
+      anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+    } as const;
+
+    // 1. Disconnected transport fails closed before any history request.
+    await expect(transport.fetchHistory(request)).rejects.toMatchObject({
+      code: 'ERR_TRANSPORT_DISCONNECTED',
+    });
+    expect(fakeSocket.fetchMessageHistoryCalls).toHaveLength(0);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+    expect(transport.getState()).toBe('open');
+
+    // 2. Predicate rejects every history type and accepts ON_DEMAND only while a fetch is pending.
+    const predicate = createdConfigs[0]?.shouldSyncHistoryMessage;
+    expect(predicate).toBeDefined();
+    if (predicate === undefined) {
+      throw new Error('Expected shouldSyncHistoryMessage in socket config');
+    }
+    for (const syncType of [
+      proto.Message.HistorySyncType.INITIAL_BOOTSTRAP,
+      proto.Message.HistorySyncType.RECENT,
+      proto.Message.HistorySyncType.FULL,
+      proto.Message.HistorySyncType.PUSH_NAME,
+      proto.Message.HistorySyncType.NON_BLOCKING_DATA,
+      proto.Message.HistorySyncType.INITIAL_STATUS_V3,
+    ]) {
+      expect(predicate({ syncType })).toBe(false);
+    }
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+
+    // 3. Fetch sends the ms timestamp + message key through Baileys.
+    const fetchPromise = transport.fetchHistory(request);
+    expect(fakeSocket.fetchMessageHistoryCalls).toEqual([
+      {
+        count: 25,
+        key: { remoteJid: requestedJid, id: 'ANCHOR-1', fromMe: false },
+        timestampMs: 1_700_000_000_000,
+      },
+    ]);
+    // Pending fetch allows ON_DEMAND only.
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(true);
+    expect(predicate({ syncType: proto.Message.HistorySyncType.RECENT })).toBe(false);
+
+    // 4. A second concurrent fetch is rejected.
+    await expect(transport.fetchHistory(request)).rejects.toMatchObject({
+      code: 'ERR_SLOT_UNAVAILABLE',
+    });
+
+    // 5. ON_DEMAND batch: requested chat (direct + alt JID) is emitted, other chats dropped.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-1', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'older inbound' },
+          messageTimestamp: 1_690_000_000,
+        },
+        {
+          key: { id: 'HIST-OTHER', remoteJid: '15559999999@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'other chat' },
+        },
+        {
+          key: { id: 'HIST-2', remoteJid: '1001001@lid', remoteJidAlt: requestedJid, fromMe: true },
+          message: { conversation: 'older outbound' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['HIST-1', 'HIST-2']);
+
+    // 6. Unsolicited ON_DEMAND after the fetch settled is ignored by the listener.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-UNSOLICITED', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'unsolicited' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(2);
+    expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
+  });
+
+  it('skips an ON_DEMAND message whose mapping throws and still emits later valid messages and settles', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      now: () => Date.parse('2026-12-08T12:00:00.000Z'),
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 2_000,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const requestedJid = '15550101001@s.whatsapp.net';
+    const fetchPromise = transport.fetchHistory({
+      remoteJid: requestedJid,
+      count: 10,
+      anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+    });
+
+    fakeSocket.emit('messaging-history.set', {
+      chats: [],
+      contacts: [],
+      messages: [
+        {
+          // A timestamp outside the JS Date range makes the inbound mapper throw.
+          key: { id: 'HIST-BAD', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'malformed' },
+          messageTimestamp: 1e16,
+        },
+        {
+          key: { id: 'HIST-GOOD', remoteJid: requestedJid, fromMe: false },
+          message: { conversation: 'valid' },
+          messageTimestamp: 1_690_000_000,
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+    const emittedIds = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload.messageId] : [],
+    );
+    expect(emittedIds).toEqual(['HIST-GOOD']);
+  });
+
+  describe('ON_DEMAND history hardening', () => {
+    const PN = '15550101001@s.whatsapp.net';
+    const LID = '1001001@lid';
+    const GROUP = '120363999000111@g.us';
+
+    async function openTransport(
+      extra: Partial<Parameters<typeof BaileysAccountTransport.create>[0]> = {},
+    ): Promise<{
+      transport: BaileysAccountTransport;
+      fakeSocket: FakeSocketController;
+      events: TransportPushEvent[];
+    }> {
+      const fakeSocket = createFakeSocket();
+      const transport = await BaileysAccountTransport.create({
+        authDir: await makeTempDir(),
+        proxyUrl: 'http://egress-proxy:3128',
+        fetchWaWebVersion: offlineWaVersionFetch,
+        now: () => Date.parse('2026-12-08T12:00:00.000Z'),
+        historyFetchSettleMs: 20,
+        historyFetchTimeoutMs: 2_000,
+        socketFactory: () => fakeSocket.socket,
+        ...extra,
+      });
+      transports.push(transport);
+      const events: TransportPushEvent[] = [];
+      transport.onEvent((event) => events.push(event));
+      await transport.connect();
+      fakeSocket.emit('connection.update', { connection: 'open' });
+      return { transport, fakeSocket, events };
+    }
+
+    const request = (remoteJid: string, altJids?: string[]) =>
+      ({
+        remoteJid,
+        count: 10,
+        anchor: { messageId: 'ANCHOR-1', fromMe: false, timestampMs: 1_700_000_000_000 },
+        ...(altJids !== undefined ? { altJids } : {}),
+      }) as const;
+
+    const inbound = (events: TransportPushEvent[]) =>
+      events.flatMap((event) => (event.event === 'inboundMessage' ? [event.payload] : []));
+
+    function withLidStore(fakeSocket: FakeSocketController, store: { lid: string; pn: string }[]) {
+      Object.assign(fakeSocket.socket, {
+        signalRepository: {
+          lidMapping: {
+            getPNsForLIDs: (lids: string[]) =>
+              Promise.resolve(store.filter((m) => lids.includes(m.lid))),
+            getLIDsForPNs: (pns: string[]) =>
+              Promise.resolve(store.filter((m) => pns.includes(m.pn))),
+          },
+        },
+      });
+    }
+
+    it('adds participantAlt to a LID group participant from the socket mapping store and skips unresolvable ones', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      withLidStore(fakeSocket, [{ lid: '9001@lid', pn: '15550202002:7@s.whatsapp.net' }]);
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'G-KNOWN', remoteJid: GROUP, fromMe: false, participant: '9001@lid' },
+            message: { conversation: 'known sender' },
+            messageTimestamp: 1_690_000_000,
+          },
+          {
+            key: { id: 'G-UNKNOWN', remoteJid: GROUP, fromMe: false, participant: '9002@lid' },
+            message: { conversation: 'unresolvable sender' },
+            messageTimestamp: 1_690_000_001,
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['G-KNOWN']);
+      expect(emitted[0]?.participantAltJid).toBe('15550202002@s.whatsapp.net');
+    });
+
+    it('resolves a LID group participant from the batch lidPnMappings and from a mapping learned in an earlier batch', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        lidPnMappings: [{ lid: '9001@lid', pn: '15550202002@s.whatsapp.net' }],
+        messages: [
+          {
+            key: { id: 'G-1', remoteJid: GROUP, fromMe: false, participant: '9001@lid' },
+            message: { conversation: 'first' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'G-2', remoteJid: GROUP, fromMe: false, participant: '9001@lid' },
+            message: { conversation: 'second, no metadata in this batch' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+      expect(inbound(events).map((m) => m.participantAltJid)).toEqual([
+        '15550202002@s.whatsapp.net',
+        '15550202002@s.whatsapp.net',
+      ]);
+    });
+
+    it('does not let a stalled dispatch of a timed-out fetch settle the next fetch', async () => {
+      const { transport, fakeSocket, events } = await openTransport({ historyFetchTimeoutMs: 60, historyFetchSettleMs: 5 });
+      const rejectors: ((error: Error) => void)[] = [];
+      Object.assign(fakeSocket.socket, {
+        fetchMessageHistory: () =>
+          new Promise<string>((_resolve, reject) => {
+            rejectors.push(reject);
+          }),
+      });
+
+      // A: dispatch never settles, so only the overall timeout can release the caller.
+      await expect(transport.fetchHistory(request(PN))).resolves.toEqual({
+        received: 0,
+        timedOut: true,
+      });
+
+      // B starts, then A's stalled dispatch rejects late.
+      const fetchB = transport.fetchHistory(request(PN));
+      rejectors[0]?.(new Error('late dispatch failure of A'));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'B-1', remoteJid: PN, fromMe: false },
+            message: { conversation: 'for B' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchB).resolves.toEqual({ received: 1, timedOut: false });
+      expect(inbound(events).map((m) => m.messageId)).toEqual(['B-1']);
+    });
+
+    it('pairs PN and LID keys across batches without chat metadata', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(PN));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [{ id: LID, pnJid: PN, lidJid: LID }],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'P-1', remoteJid: LID, fromMe: false },
+            message: { conversation: 'with metadata' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'P-2', remoteJid: LID, fromMe: false },
+            message: { conversation: 'no metadata, same socket' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+      expect(inbound(events).map((m) => [m.messageId, m.remoteJidAlt])).toEqual([
+        ['P-1', PN],
+        ['P-2', PN],
+      ]);
+    });
+
+    it('adds the LID as remoteJidAlt to PN-keyed history for a LID-primary alias', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(LID, [PN]));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'R-1', remoteJid: PN, fromMe: false },
+            message: { conversation: 'pn keyed' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      expect(inbound(events)[0]?.remoteJidAlt).toBe(LID);
+    });
+
+    it('keeps a later LID-keyed voice note downloadable when its batch has no chat metadata', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport, fakeSocket } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const fetchPromise = transport.fetchHistory(request(PN));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [{ id: LID, pnJid: PN, lidJid: LID }],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'V-0', remoteJid: LID, fromMe: false },
+            message: { conversation: 'seed pairing' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          {
+            key: { id: 'V-1', remoteJid: LID, fromMe: false },
+            message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, fileLength: bytes.length } },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await fetchPromise;
+      const downloaded = await transport.downloadMedia({
+        messageId: 'V-1',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloaded.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('never replaces a cached message with one that carries fewer identifiers', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-LIVE', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-LIVE', remoteJid: LID, fromMe: false },
+        message: audio,
+      });
+      const downloaded = await transport.downloadMedia({
+        messageId: 'V-LIVE',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloaded.sha256).toBe(sha256Hex(bytes));
+    });
+
+    const groupBatch = (messages: unknown[]) =>
+      ({
+        chats: [],
+        contacts: [],
+        messages,
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      }) as never;
+    const SENDER_PN = '15550202002@s.whatsapp.net';
+
+    it('emits a group message from a sender that is itself a phone number', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'S-PN', remoteJid: GROUP, fromMe: false, participant: SENDER_PN },
+            message: { conversation: 'pn sender' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      expect(inbound(events)[0]?.participantJid).toBe(SENDER_PN);
+    });
+
+    it('resolves a hosted LID sender through the mapping store and skips it when unmapped', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      withLidStore(fakeSocket, [{ lid: '9001@lid', pn: SENDER_PN }]);
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'H-OK', remoteJid: GROUP, fromMe: false, participant: '9001@hosted.lid' },
+            message: { conversation: 'hosted, mapped' },
+          },
+          {
+            key: { id: 'H-NO', remoteJid: GROUP, fromMe: false, participant: '9002@hosted.lid' },
+            message: { conversation: 'hosted, unmapped' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['H-OK']);
+      expect(emitted[0]?.participantAltJid).toBe(SENDER_PN);
+    });
+
+    it('does not let a sender given only as WAMessage.participant bypass the allow-check', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'P-LID', remoteJid: GROUP, fromMe: false },
+            participant: '9003@lid',
+            message: { conversation: 'lid sender in msg.participant' },
+          },
+          {
+            key: { id: 'P-PN', remoteJid: GROUP, fromMe: false },
+            participant: SENDER_PN,
+            message: { conversation: 'pn sender in msg.participant' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['P-PN']);
+      expect(emitted[0]?.participantJid).toBe(SENDER_PN);
+    });
+
+    it('does not trust a non-PN or invalid participantAlt as a resolved sender', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      withLidStore(fakeSocket, [{ lid: '9005@lid', pn: SENDER_PN }]);
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: {
+              id: 'A-LID',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '9004@lid',
+              participantAlt: '9999@lid',
+            },
+            message: { conversation: 'alt is another lid' },
+          },
+          {
+            key: {
+              id: 'A-BAD',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '9005@lid',
+              participantAlt: 'not a jid',
+            },
+            message: { conversation: 'alt invalid but store knows the pair' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['A-BAD']);
+      expect(emitted[0]?.participantAltJid).toBe(SENDER_PN);
+    });
+
+    it('counts every matching batch when a lookup for one of them is slow', async () => {
+      const { transport, fakeSocket, events } = await openTransport({ historyFetchSettleMs: 15 });
+      Object.assign(fakeSocket.socket, {
+        signalRepository: {
+          lidMapping: {
+            getPNsForLIDs: async (lids: string[]) => {
+              await new Promise((resolve) => setTimeout(resolve, 80));
+              return lids.map((lid) => ({ lid, pn: SENDER_PN }));
+            },
+          },
+        },
+      });
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      const row = (id: string, participant: string) => ({
+        key: { id, remoteJid: GROUP, fromMe: false, participant },
+        message: { conversation: id },
+      });
+      fakeSocket.emit('messaging-history.set', groupBatch([row('B-1', SENDER_PN)]));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      fakeSocket.emit('messaging-history.set', groupBatch([row('B-2', '9006@lid')]));
+      fakeSocket.emit('messaging-history.set', groupBatch([row('B-3', SENDER_PN)]));
+      await expect(fetchPromise).resolves.toEqual({ received: 3, timedOut: false });
+      expect(inbound(events).map((m) => m.messageId)).toEqual(['B-1', 'B-2', 'B-3']);
+    });
+
+    it('keeps mappings from a lookup that succeeded when the other lookup rejects', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const getPNsForLIDs = vi.fn((lids: string[]) =>
+        Promise.resolve(lids.map((lid) => ({ lid, pn: SENDER_PN }))),
+      );
+      const getLIDsForPNs = vi.fn(() => Promise.reject(new Error('pn lookup failed')));
+      Object.assign(fakeSocket.socket, {
+        signalRepository: {
+          lidMapping: {
+            getPNsForLIDs,
+            getLIDsForPNs,
+          },
+        },
+      });
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'L-1', remoteJid: GROUP, fromMe: false, participant: '9007@lid' },
+            message: { conversation: 'lid sender' },
+          },
+          {
+            key: {
+              id: 'L-2',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '15550303003@s.whatsapp.net',
+            },
+            message: { conversation: 'pn sender triggers the failing lookup' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+      expect(getPNsForLIDs).toHaveBeenCalledWith(['9007@lid']);
+      expect(getLIDsForPNs).toHaveBeenCalledWith(['15550303003@s.whatsapp.net']);
+      expect(inbound(events)[0]?.participantAltJid).toBe(SENDER_PN);
+    });
+
+    it('accepts LID-keyed history for a PN-only request when the pair is known from the store', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      withLidStore(fakeSocket, [{ lid: LID, pn: PN }]);
+      const fetchPromise = transport.fetchHistory(request(PN));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'D-1', remoteJid: LID, fromMe: false },
+            message: { conversation: 'lid keyed dm' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      expect(inbound(events)[0]?.remoteJidAlt).toBe(PN);
+    });
+
+    it('stores the decoded message payload when a placeholder with an alternate was cached first', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-PH', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: null,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-PH', remoteJid: LID, fromMe: false },
+        message: { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } },
+      });
+      const downloaded = await transport.downloadMedia({
+        messageId: 'V-PH',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloaded.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('keeps the alternate on a replay whose key swaps it for another identifier', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-EQ', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-EQ', remoteJid: LID, participant: '9008@lid', fromMe: false },
+        message: audio,
+      });
+      const downloaded = await transport.downloadMedia({
+        messageId: 'V-EQ',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloaded.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('does not emit or cache an ephemeral-wrapped history-sync notification', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const cacheSpy = vi.spyOn(transport, 'cacheInboundMessageForLookup');
+      fakeSocket.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'HSN-EPH', remoteJid: '15550009999@s.whatsapp.net', fromMe: true },
+            message: {
+              ephemeralMessage: {
+                message: {
+                  protocolMessage: {
+                    type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+                    historySyncNotification: { fileLength: 1 },
+                  },
+                },
+              },
+            },
+          },
+        ],
+      });
+      expect(inbound(events)).toHaveLength(0);
+      expect(cacheSpy).not.toHaveBeenCalled();
+    });
+
+    it('ignores link-time history types while a fetch is pending', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const cacheSpy = vi.spyOn(transport, 'cacheInboundMessageForLookup');
+      const fetchPromise = transport.fetchHistory(request(PN));
+      for (const syncType of [
+        proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
+        proto.HistorySync.HistorySyncType.RECENT,
+        proto.HistorySync.HistorySyncType.FULL,
+      ]) {
+        fakeSocket.emit('messaging-history.set', {
+          chats: [],
+          contacts: [],
+          messages: [
+            {
+              key: { id: `LT-${String(syncType)}`, remoteJid: PN, fromMe: false },
+              message: { conversation: 'link-time row for the requested chat' },
+            },
+          ],
+          syncType,
+        });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(inbound(events)).toHaveLength(0);
+      expect(cacheSpy).not.toHaveBeenCalled();
+
+      // Not settled: a real ON_DEMAND batch still counts afterwards.
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        messages: [
+          { key: { id: 'OD-1', remoteJid: PN, fromMe: false }, message: { conversation: 'ok' } },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+    });
+
+    it('does not emit or cache a history-sync notification envelope delivered through messages.upsert', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const cacheSpy = vi.spyOn(transport, 'cacheInboundMessageForLookup');
+      fakeSocket.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          {
+            key: { id: 'HSN-1', remoteJid: '15550009999@s.whatsapp.net', fromMe: true },
+            message: {
+              protocolMessage: {
+                type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+                historySyncNotification: { fileLength: 1 },
+              },
+            },
+          },
+        ],
+      });
+      expect(inbound(events)).toHaveLength(0);
+      expect(cacheSpy).not.toHaveBeenCalled();
+    });
+
+    it('does not emit group messages from senders whose PN user part is invalid', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'INV-ABC', remoteJid: GROUP, fromMe: false, participant: 'abc@s.whatsapp.net' },
+            message: { conversation: 'letters' },
+          },
+          {
+            key: { id: 'INV-HOSTED', remoteJid: GROUP, fromMe: false, participant: '123@hosted' },
+            message: { conversation: 'short hosted' },
+          },
+          {
+            key: {
+              id: 'VAL-DEVICE',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '15550000001:7@s.whatsapp.net',
+            },
+            message: { conversation: 'device suffix' },
+          },
+          {
+            key: {
+              id: 'VAL-HOSTED',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '15550000001@hosted',
+            },
+            message: { conversation: 'valid hosted' },
+          },
+          {
+            key: { id: 'VAL-PN', remoteJid: GROUP, fromMe: false, participant: SENDER_PN },
+            message: { conversation: 'valid pn' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 3, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['VAL-DEVICE', 'VAL-HOSTED', 'VAL-PN']);
+      expect(emitted[1]?.participantJid).toBe('15550000001@s.whatsapp.net');
+    });
+
+    it('looks up a LID sender whose PN alternate is invalid instead of trusting that alternate', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      withLidStore(fakeSocket, [
+        { lid: '900000000000001@lid', pn: '15550000011@s.whatsapp.net' },
+        { lid: '900000000000002@lid', pn: '15550000012@s.whatsapp.net' },
+        { lid: '900000000000003@lid', pn: '15550000013@s.whatsapp.net' },
+      ]);
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        lidPnMappings: [{ lid: '900000000000003@lid', pn: 'abc@s.whatsapp.net' }],
+        messages: [
+          {
+            key: {
+              id: 'ALT-ABC',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '900000000000001@lid',
+              participantAlt: 'abc@s.whatsapp.net',
+            },
+            message: { conversation: 'alt letters' },
+          },
+          {
+            key: {
+              id: 'ALT-NONDIGIT',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '900000000000002@lid',
+              participantAlt: '1555000000x2@s.whatsapp.net',
+            },
+            message: { conversation: 'alt contains a letter' },
+          },
+          {
+            key: {
+              id: 'ALT-LEARNED',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '900000000000003@lid',
+            },
+            message: { conversation: 'invalid pair from batch mappings' },
+          },
+          {
+            key: {
+              id: 'ALT-UNMAPPED',
+              remoteJid: GROUP,
+              fromMe: false,
+              participant: '900000000000099@lid',
+              participantAlt: '123@hosted',
+            },
+            message: { conversation: 'invalid alt, unmapped' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      await expect(fetchPromise).resolves.toEqual({ received: 3, timedOut: false });
+      const emitted = inbound(events);
+      expect(emitted.map((m) => m.messageId)).toEqual(['ALT-ABC', 'ALT-NONDIGIT', 'ALT-LEARNED']);
+      expect(emitted.map((m) => m.participantAltJid)).toEqual([
+        '15550000011@s.whatsapp.net',
+        '15550000012@s.whatsapp.net',
+        '15550000013@s.whatsapp.net',
+      ]);
+    });
+
+    it('adds the LID as participantAlt to a PN group sender from batch mappings and from the mapping store', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const pnFromBatch = '15550000021@s.whatsapp.net';
+      const lidFromBatch = '900000000000021@lid';
+      const pnFromStore = '15550000022@s.whatsapp.net';
+      const lidFromStore = '900000000000022@lid';
+      const pnUnmapped = '15550000023@s.whatsapp.net';
+      const getLIDsForPNsCalls: string[][] = [];
+      Object.assign(fakeSocket.socket, {
+        signalRepository: {
+          lidMapping: {
+            getPNsForLIDs: () => Promise.resolve([]),
+            getLIDsForPNs: (pns: string[]) => {
+              getLIDsForPNsCalls.push([...pns]);
+              return Promise.resolve(
+                pns.filter((pn) => pn === pnFromStore).map((pn) => ({ lid: lidFromStore, pn })),
+              );
+            },
+          },
+        },
+      });
+      const fetchPromise = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit('messaging-history.set', {
+        chats: [],
+        contacts: [],
+        lidPnMappings: [{ lid: lidFromBatch, pn: pnFromBatch }],
+        messages: [
+          {
+            key: { id: 'PN-BATCH', remoteJid: GROUP, fromMe: false, participant: pnFromBatch },
+            message: { conversation: 'pn sender, pair in batch mappings' },
+          },
+        ],
+        syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+      });
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'PN-STORE', remoteJid: GROUP, fromMe: false, participant: pnFromStore },
+            message: { conversation: 'pn sender, pair in store' },
+          },
+          {
+            key: { id: 'PN-NOLID', remoteJid: GROUP, fromMe: false, participant: pnUnmapped },
+            message: { conversation: 'pn sender without a lid' },
+          },
+        ]),
+      );
+      await expect(fetchPromise).resolves.toEqual({ received: 3, timedOut: false });
+      expect(getLIDsForPNsCalls.flat()).toEqual(expect.arrayContaining([pnFromStore, pnUnmapped]));
+      expect(inbound(events).map((m) => [m.messageId, m.participantAltJid])).toEqual([
+        ['PN-BATCH', lidFromBatch],
+        ['PN-STORE', lidFromStore],
+        ['PN-NOLID', undefined],
+      ]);
+    });
+
+    it('skips a message whose remoteJid and remoteJidAlt disagree on group versus user kind', async () => {
+      const { transport, fakeSocket, events } = await openTransport({
+        historyFetchTimeoutMs: 80,
+        historyFetchSettleMs: 10,
+      });
+      const bad = {
+        key: {
+          id: 'X-BAD',
+          remoteJid: '15550000001@s.whatsapp.net',
+          remoteJidAlt: GROUP,
+          fromMe: false,
+        },
+        message: { conversation: 'pn remote with group alt, no participant' },
+      };
+      const first = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit('messaging-history.set', groupBatch([bad]));
+      await expect(first).resolves.toEqual({ received: 0, timedOut: true });
+
+      const second = transport.fetchHistory(request(GROUP));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          bad,
+          {
+            key: { id: 'X-OK', remoteJid: GROUP, fromMe: false, participant: SENDER_PN },
+            message: { conversation: 'valid group message' },
+          },
+        ]),
+      );
+      await expect(second).resolves.toEqual({ received: 1, timedOut: false });
+      expect(inbound(events).map((m) => m.messageId)).toEqual(['X-OK']);
+    });
+
+    it('does not let repeated unrelated batches postpone settlement after a matched batch', async () => {
+      const { transport, fakeSocket, events } = await openTransport({
+        historyFetchSettleMs: 20,
+        historyFetchTimeoutMs: 600,
+      });
+      const fetchPromise = transport.fetchHistory(request(PN));
+      fakeSocket.emit(
+        'messaging-history.set',
+        groupBatch([
+          {
+            key: { id: 'M-1', remoteJid: PN, fromMe: false },
+            message: { conversation: 'matched' },
+          },
+        ]),
+      );
+      let unrelatedCount = 0;
+      const timer = setInterval(() => {
+        unrelatedCount += 1;
+        fakeSocket.emit(
+          'messaging-history.set',
+          groupBatch([
+            {
+              key: { id: `U-${unrelatedCount}`, remoteJid: '15550009998@s.whatsapp.net', fromMe: false },
+              message: { conversation: 'unrelated' },
+            },
+          ]),
+        );
+      }, 5);
+      try {
+        await expect(fetchPromise).resolves.toEqual({ received: 1, timedOut: false });
+      } finally {
+        clearInterval(timer);
+      }
+      expect(inbound(events).map((m) => m.messageId)).toEqual(['M-1']);
+    });
+
+    it('keeps decoded media when a later null or undefined replay is cached for the same message', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-NULL', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-NULL', remoteJid: LID, fromMe: false },
+        message: null,
+      });
+      const downloadedNull = await transport.downloadMedia({
+        messageId: 'V-NULL',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloadedNull.sha256).toBe(sha256Hex(bytes));
+
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-UNDEF', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-UNDEF', remoteJid: LID, fromMe: false },
+        message: undefined,
+      });
+      const downloadedUndef = await transport.downloadMedia({
+        messageId: 'V-UNDEF',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloadedUndef.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('does not keep decoded media after a revoke replay for the same message', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      for (const [messageId, messageStubType] of [
+        ['V-REVOKE', proto.WebMessageInfo.StubType.REVOKE],
+        ['V-ADMIN-REVOKE', proto.WebMessageInfo.StubType.ADMIN_REVOKE],
+      ] as const) {
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: audio,
+        });
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: null,
+          messageStubType,
+        });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: PN, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      }
+    });
+
+    it('does not transfer cached media to a conflicting PN alternate on a null replay', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const conflictingPn = '15550000002@s.whatsapp.net';
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-CONFLICT', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-CONFLICT', remoteJid: LID, remoteJidAlt: conflictingPn, fromMe: false },
+        message: null,
+      });
+      await expect(
+        transport.downloadMedia({ messageId: 'V-CONFLICT', remoteJid: conflictingPn, maxBytes: 1024 }),
+      ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      await expect(
+        transport.downloadMedia({ messageId: 'V-CONFLICT', remoteJid: PN, maxBytes: 1024 }),
+      ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+    });
+
+    it('keeps decoded media when a null replay alternate differs only by a device suffix', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-DEVICE', remoteJid: LID, remoteJidAlt: '15550101001:4@s.whatsapp.net', fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-DEVICE', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: null,
+      });
+      const downloadedViaLid = await transport.downloadMedia({
+        messageId: 'V-DEVICE',
+        remoteJid: LID,
+        maxBytes: 1024,
+      });
+      expect(downloadedViaLid.sha256).toBe(sha256Hex(bytes));
+      const downloadedViaPn = await transport.downloadMedia({
+        messageId: 'V-DEVICE',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloadedViaPn.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('does not keep decoded media after a swapped-identifier revoke replay', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      for (const [messageId, messageStubType] of [
+        ['V-SWAP-REVOKE', proto.WebMessageInfo.StubType.REVOKE],
+        ['V-SWAP-ADMIN-REVOKE', proto.WebMessageInfo.StubType.ADMIN_REVOKE],
+      ] as const) {
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: audio,
+        });
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: PN, remoteJidAlt: LID, fromMe: false },
+          message: null,
+          messageStubType,
+        });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: LID, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: PN, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      }
+    });
+  });
+
+  it('resolves a history fetch with received 0 when no ON_DEMAND batch arrives before the overall timeout', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 10,
+      historyFetchTimeoutMs: 25,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    await expect(
+      transport.fetchHistory({
+        remoteJid: '15550101001@s.whatsapp.net',
+        count: 5,
+        anchor: { messageId: 'ANCHOR-TIMEOUT', fromMe: true, timestampMs: 0 },
+      }),
+    ).resolves.toEqual({ received: 0, timedOut: true });
+  });
+
+  it('does not arm settle on a stray non-matching batch and accepts LID/altJid-mapped history', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://egress-proxy:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      historyFetchSettleMs: 20,
+      historyFetchTimeoutMs: 200,
+      socketFactory: () => fakeSocket.socket,
+    });
+    transports.push(transport);
+    const events: TransportPushEvent[] = [];
+    transport.onEvent((event) => events.push(event));
+
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const fetchPromise = transport.fetchHistory({
+      remoteJid: '15550101001@s.whatsapp.net',
+      count: 10,
+      altJids: ['1001001@lid'],
+      anchor: { messageId: 'ANCHOR-LID', fromMe: false, timestampMs: 1_700_000_000_000 },
+    });
+
+    // Stray batch: no accepted JID match, must not arm settle/resolve.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: '15559999999@s.whatsapp.net', pnJid: '15559999999@s.whatsapp.net' }],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-STRAY', remoteJid: '15559999999@s.whatsapp.net', fromMe: false },
+          message: { conversation: 'stray' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(events.filter((event) => event.event === 'inboundMessage')).toHaveLength(0);
+
+    // Matching batch: message keyed by LID only; chat maps LID -> PN so broker can resolve alias.
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: '1001001@lid', pnJid: '15550101001@s.whatsapp.net', lidJid: '1001001@lid' }],
+      contacts: [],
+      messages: [
+        {
+          key: { id: 'HIST-LID', remoteJid: '1001001@lid', fromMe: false },
+          message: { conversation: 'older by lid' },
+          messageTimestamp: 1_690_000_000,
+        },
+        {
+          key: { id: 'HIST-ALT', remoteJid: '1001001@lid', remoteJidAlt: '15550101001@s.whatsapp.net', fromMe: true },
+          message: { conversation: 'already mapped' },
+        },
+      ],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+
+    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+    const inbound = events.flatMap((event) =>
+      event.event === 'inboundMessage' ? [event.payload] : [],
+    );
+    expect(inbound.map((msg) => msg.messageId)).toEqual(['HIST-LID', 'HIST-ALT']);
+    expect(inbound[0]?.remoteJidAlt).toBe('15550101001@s.whatsapp.net');
   });
 
   it('signals ERR_UNSUPPORTED_OPERATION with wa_send_text fallback when sendMenuReply is unsupported or rejected by protocol', async () => {
