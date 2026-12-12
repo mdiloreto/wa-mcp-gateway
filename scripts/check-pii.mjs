@@ -77,7 +77,6 @@ function scanFile(repoRoot, relPath) {
           line: i + 1,
           ruleId: rule.id,
           description: rule.description,
-          match: match[0],
         });
         match = rule.regex.exec(line);
       }
@@ -105,7 +104,7 @@ function main() {
     console.error(`Zero-PII hygiene check FAILED with ${allFindings.length} finding(s):`);
     for (const finding of allFindings) {
       console.error(
-        `  ${finding.file}:${finding.line} [${finding.ruleId}] matched "${finding.match}" (${finding.description})`,
+        `  ${finding.file}:${finding.line} [${finding.ruleId}] ${finding.description} (value redacted)`,
       );
     }
     process.exit(1);

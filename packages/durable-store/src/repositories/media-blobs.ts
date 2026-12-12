@@ -128,7 +128,7 @@ export class MediaBlobStore {
       ...quotas,
     };
     if (!existsSync(this.blobsDir)) {
-      mkdirSync(this.blobsDir, { recursive: true });
+      mkdirSync(this.blobsDir, { recursive: true, mode: 0o700 });
     }
   }
 

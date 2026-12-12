@@ -1,3 +1,4 @@
+import { constants, lstatSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import {
@@ -36,8 +37,19 @@ function requireNonEmpty(value: string | undefined, name: string): string {
 export async function loadSlotSecretFromFile(filePath: string): Promise<string> {
   let raw: string;
   try {
-    raw = await readFile(filePath, 'utf8');
-  } catch {
+    if (!lstatSync(filePath).isFile()) {
+      throw new GatewayError('ERR_VALIDATION', 'SLOT_SECRET_FILE must be a regular file, not a symlink', {
+        field: 'SLOT_SECRET_FILE',
+      });
+    }
+    raw = await readFile(filePath, {
+      encoding: 'utf8',
+      flag: process.platform === 'win32' ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW,
+    });
+  } catch (err) {
+    if (err instanceof GatewayError) {
+      throw err;
+    }
     throw new GatewayError('ERR_VALIDATION', 'Failed to read SLOT_SECRET_FILE', {
       field: 'SLOT_SECRET_FILE',
     });

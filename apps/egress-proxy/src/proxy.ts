@@ -39,6 +39,8 @@ export interface EgressProxyOptions {
   readonly maxEarlyDataBytes?: number;
   readonly headerTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
+  readonly maxConnections?: number;
+  readonly maxSocketsPerIp?: number;
   readonly maxConcurrentTunnels?: number;
   readonly idleTimeoutMs?: number;
   readonly maxTunnelBytes?: number;
@@ -84,10 +86,9 @@ function normalizeRemoteIp(remoteAddress: string | undefined): string | undefine
 }
 
 function resolveSlotFromIp(
-  remoteAddress: string | undefined,
+  normalizedIp: string | undefined,
   slotByIp: SlotByIpResolver | undefined,
 ): string | null {
-  const normalizedIp = normalizeRemoteIp(remoteAddress);
   if (slotByIp !== undefined) {
     const mapped =
       typeof slotByIp === 'function'
@@ -150,6 +151,7 @@ export function createEgressProxy(options: EgressProxyOptions = {}): EgressProxy
   const maxEarlyDataBytes = options.maxEarlyDataBytes ?? DEFAULT_MAX_EARLY_DATA_BYTES;
   const headerTimeoutMs = options.headerTimeoutMs ?? DEFAULT_HEADER_TIMEOUT_MS;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const maxSocketsPerIp = options.maxSocketsPerIp ?? 64;
   const maxConcurrentTunnels = options.maxConcurrentTunnels ?? DEFAULT_MAX_CONCURRENT_TUNNELS;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const maxTunnelBytes = options.maxTunnelBytes ?? DEFAULT_MAX_TUNNEL_BYTES;
@@ -162,6 +164,7 @@ export function createEgressProxy(options: EgressProxyOptions = {}): EgressProxy
 
   let activeTunnels = 0;
   const openSockets = new Set<net.Socket>();
+  const socketsPerIp = new Map<string | undefined, number>();
   const activeTunnelTeardowns = new Set<() => void>();
 
   function emitAudit(entry: Omit<AuditLogEntry, 'timestamp'>): void {
@@ -172,17 +175,41 @@ export function createEgressProxy(options: EgressProxyOptions = {}): EgressProxy
   }
 
   function handleConnection(clientSocket: net.Socket): void {
+    const startTimeMs = Date.now();
+    const ip = normalizeRemoteIp(clientSocket.remoteAddress);
+    const ipFallbackSlot = resolveSlotFromIp(ip, slotByIp);
+    const count = socketsPerIp.get(ip) ?? 0;
+    if (count >= maxSocketsPerIp) {
+      clientSocket.destroy();
+      emitAudit({
+        slot: ipFallbackSlot,
+        domain: null,
+        port: null,
+        decision: 'deny',
+        status: 503,
+        pinnedIp: null,
+        bytesTransferred: 0,
+        durationMs: Date.now() - startTimeMs,
+        reason: 'socket_limit_per_ip_exceeded',
+      });
+      return;
+    }
+
+    socketsPerIp.set(ip, count + 1);
     openSockets.add(clientSocket);
     clientSocket.once('close', () => {
       openSockets.delete(clientSocket);
+      const remaining = (socketsPerIp.get(ip) ?? 1) - 1;
+      if (remaining === 0) {
+        socketsPerIp.delete(ip);
+      } else {
+        socketsPerIp.set(ip, remaining);
+      }
     });
     // Prevent unhandled socket errors from crashing the proxy process.
     clientSocket.on('error', () => {
       // Handled via close/state transitions.
     });
-
-    const startTimeMs = Date.now();
-    const ipFallbackSlot = resolveSlotFromIp(clientSocket.remoteAddress, slotByIp);
 
     let state: 'reading_headers' | 'connecting' | 'tunneling' | 'closed' = 'reading_headers';
     let headerChunks: Buffer[] = [];
@@ -711,6 +738,7 @@ export function createEgressProxy(options: EgressProxyOptions = {}): EgressProxy
   }
 
   const server = net.createServer({ allowHalfOpen: false }, handleConnection);
+  server.maxConnections = options.maxConnections ?? 256;
 
   return {
     start(): Promise<{ readonly host: string; readonly port: number }> {
