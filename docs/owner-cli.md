@@ -345,6 +345,10 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 - Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
 - Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
 - `timedOut: true` means no message for the chat arrived within 30 seconds: the phone did not answer, answered with nothing older, or the socket dropped. A repeat backfill of the same chat before the transport reconnects can also time out, because Baileys does not resend the chat's LID mapping on that socket.
+- A LID/PN mapping lookup that fails or returns nothing is not retried during the same backfill.
+- A slow mapping lookup can hold later batches until the 30-second limit, and the backfill then reports `timedOut: true`.
+- A sender identity is learned only from the message key (`key.participant` / `key.participantAlt`), not from the top-level `participant` field.
+- In a one-to-one chat, history keyed by a hosted LID (`@hosted.lid`) may not match a chat registered by phone number, and the backfill can time out.
 
 | Command | Flag | Behavior |
 | --- | --- | --- |

@@ -431,6 +431,9 @@ function isAcceptedJid(jid: string | null | undefined, acceptedJids: ReadonlySet
 }
 
 function messageBelongsToJids(msg: WAMessage, acceptedJids: ReadonlySet<string>): boolean {
+  if (hasIncompatibleRemoteKinds(msg)) {
+    return false;
+  }
   return (
     isAcceptedJid(msg.key.remoteJid, acceptedJids) ||
     isAcceptedJid(msg.key.remoteJidAlt, acceptedJids)
@@ -492,6 +495,10 @@ function learnJidPair(
   const kindA = getJidKind(na);
   const kindB = getJidKind(nb);
   if ((kindA === 'pn' && kindB === 'lid') || (kindA === 'lid' && kindB === 'pn')) {
+    const pnSide = kindA === 'pn' ? na : nb;
+    if (validPnOf(pnSide) === undefined) {
+      return;
+    }
     pairs.set(na, nb);
     pairs.set(nb, na);
   }
@@ -505,6 +512,17 @@ function pairedJidOf(pairs: JidPairMap, jid: string | null | undefined): string 
 function jidKindOf(jid: string | null | undefined): string | undefined {
   const normalized = normalizeForPairing(jid);
   return normalized === undefined ? undefined : getJidKind(normalized);
+}
+
+/** True when `remoteJid` and `remoteJidAlt` disagree on group versus user (PN/LID) kind. */
+function hasIncompatibleRemoteKinds(msg: WAMessage): boolean {
+  const remoteKind = jidKindOf(msg.key.remoteJid);
+  const altKind = jidKindOf(msg.key.remoteJidAlt);
+  const isUserKind = (kind: string | undefined): boolean => kind === 'pn' || kind === 'lid';
+  return (
+    (remoteKind === 'group' && isUserKind(altKind)) ||
+    (altKind === 'group' && isUserKind(remoteKind))
+  );
 }
 
 function hasText(value: unknown): value is string {
@@ -539,7 +557,11 @@ function senderOf(msg: WAMessage): string | undefined {
 
 function validPnOf(jid: string | null | undefined): string | undefined {
   const normalized = normalizeForPairing(jid);
-  return normalized !== undefined && getJidKind(normalized) === 'pn' ? normalized : undefined;
+  if (normalized === undefined || getJidKind(normalized) !== 'pn') {
+    return undefined;
+  }
+  const userPart = normalized.slice(0, normalized.indexOf('@')).split(':')[0] ?? '';
+  return PN_USER_DIGITS_REGEX.test(userPart) ? normalized : undefined;
 }
 
 /** Identifiers of the given messages that still lack a known counterpart (canonical forms). */
@@ -567,6 +589,16 @@ function collectUnpairedJids(
       !pairs.has(sender)
     ) {
       lids.add(sender);
+    }
+    const validSenderPn = validPnOf(sender);
+    if (
+      validSenderPn !== undefined &&
+      !msg.key.fromMe &&
+      jidKindOf(msg.key.remoteJid) === 'group' &&
+      !hasText(msg.key.participantAlt) &&
+      !pairs.has(validSenderPn)
+    ) {
+      pns.add(validSenderPn);
     }
   }
   return { lids, pns };
@@ -598,7 +630,15 @@ function withResolvedAlternates(
     if (!hasText(msg.key.participant) || msg.key.participant.includes('@hosted')) {
       key.participant = sender;
     }
-    if (getJidKind(sender) !== 'pn') {
+    const validSenderPn = validPnOf(sender);
+    if (validSenderPn !== undefined) {
+      if (!hasText(msg.key.participantAlt)) {
+        const lidAlt = pairedJidOf(pairs, validSenderPn);
+        if (lidAlt !== undefined && getJidKind(lidAlt) === 'lid') {
+          key.participantAlt = lidAlt;
+        }
+      }
+    } else {
       const alt = validPnOf(msg.key.participantAlt) ?? validPnOf(pairs.get(sender));
       if (getJidKind(sender) !== 'lid' || alt === undefined) {
         return { message: msg, unresolvable: true };
@@ -647,6 +687,10 @@ interface PendingHistoryFetch {
   inFlightBatches: number;
   /** Whether any batch has matched the requested chat. */
   matched: boolean;
+  /** Whether any batch in the current busy period (`inFlightBatches > 0`) matched the requested chat. */
+  matchedInCurrentBusyPeriod: boolean;
+  /** The settle timer fired while batches were in flight; handled when the queue drains. */
+  settleDueWhileBusy: boolean;
   /** Identifiers already sent to the mapping store, so each is looked up once per fetch. */
   readonly lookedUp: Set<string>;
   received: number;
@@ -1311,6 +1355,8 @@ export class BaileysAccountTransport implements AccountTransport {
         batchTail: Promise.resolve(),
         inFlightBatches: 0,
         matched: false,
+        matchedInCurrentBusyPeriod: false,
+        settleDueWhileBusy: false,
         lookedUp: new Set<string>(),
         received: 0,
         settleTimer: null,
@@ -1424,6 +1470,10 @@ export class BaileysAccountTransport implements AccountTransport {
       }
     }
     const accepted = payload.messages.filter((msg) => messageBelongsToJids(msg, pending.acceptedJids));
+    if (accepted.length > 0) {
+      pending.matched = true;
+      pending.matchedInCurrentBusyPeriod = true;
+    }
     await this.lookupPairs(sock, pending, collectUnpairedJids(pending.pairs, accepted));
 
     let skipped = 0;
@@ -1433,7 +1483,6 @@ export class BaileysAccountTransport implements AccountTransport {
         return;
       }
       try {
-        pending.matched = true;
         const resolved = withResolvedAlternates(msg, pending.pairs);
         if (resolved.unresolvable) {
           skipped += 1;
@@ -1542,16 +1591,23 @@ export class BaileysAccountTransport implements AccountTransport {
     }
     const key = makeCacheKey(remoteJid, messageId);
     const existing = this.inboundMessageCache.get(key);
-    // Always keep the newest payload (a placeholder must not outlive the decoded message), but a
-    // replay (for example from backfill) can lack the alternate JIDs the earlier copy had, and
-    // media lookup by the paired JID depends on them: carry over only what the new key lacks.
+    // Keep the newest payload (a placeholder must not outlive the decoded message), but a null or
+    // undefined replay must not erase a decoded payload. A replay (for example from backfill) can
+    // also lack the alternate JIDs the earlier copy had, and media lookup by the paired JID
+    // depends on them: carry over only what the new key lacks.
     const carryRemoteAlt = !hasText(msg.key.remoteJidAlt) && hasText(existing?.key.remoteJidAlt);
     const carryParticipantAlt =
       !hasText(msg.key.participantAlt) && hasText(existing?.key.participantAlt);
+    const keepExistingMessage =
+      existing !== undefined &&
+      (msg.message === null || msg.message === undefined) &&
+      existing.message !== null &&
+      existing.message !== undefined;
     const toStore =
-      existing !== undefined && (carryRemoteAlt || carryParticipantAlt)
+      existing !== undefined && (carryRemoteAlt || carryParticipantAlt || keepExistingMessage)
         ? ({
             ...msg,
+            ...(keepExistingMessage ? { message: existing.message } : {}),
             key: {
               ...msg.key,
               ...(carryRemoteAlt ? { remoteJidAlt: existing.key.remoteJidAlt } : {}),
@@ -2139,12 +2195,13 @@ export class BaileysAccountTransport implements AccountTransport {
       // Baileys 7.1.1 also carries `peerDataRequestSessionId` on this event, but whether it equals
       // the id `fetchMessageHistory` returns cannot be verified offline, so batches are matched
       // to the single in-flight fetch by chat only.
-      // Suspend the settle window before any await so it cannot fire while a batch is queued.
-      pending.inFlightBatches += 1;
-      if (pending.settleTimer !== null) {
-        clearTimeout(pending.settleTimer);
-        pending.settleTimer = null;
+      // Only a batch that matched the requested chat may arm or reset the settle timer, and that
+      // is known only after processing, so arrival does not clear a running timer. The timer
+      // callback defers while batches are in flight (`settleDueWhileBusy`) instead.
+      if (pending.inFlightBatches === 0) {
+        pending.matchedInCurrentBusyPeriod = false;
       }
+      pending.inFlightBatches += 1;
       pending.batchTail = pending.batchTail
         .then(() => this.processOnDemandBatch(sock, pending, payload))
         .catch((error: unknown) => {
@@ -2155,15 +2212,29 @@ export class BaileysAccountTransport implements AccountTransport {
         })
         .finally(() => {
           pending.inFlightBatches -= 1;
-          // Resolve only after a batch matched the requested chat and the queue has drained.
-          if (
-            pending.inFlightBatches === 0 &&
-            pending.matched &&
-            this.pendingHistoryFetch === pending
-          ) {
+          if (pending.inFlightBatches !== 0 || this.pendingHistoryFetch !== pending) {
+            return;
+          }
+          // The queue has drained. Re-arm only when some batch in this busy period matched;
+          // an unrelated batch leaves a running settle timer alone.
+          if (pending.matchedInCurrentBusyPeriod) {
+            pending.matchedInCurrentBusyPeriod = false;
+            pending.settleDueWhileBusy = false;
+            if (pending.settleTimer !== null) {
+              clearTimeout(pending.settleTimer);
+            }
             pending.settleTimer = setTimeout(() => {
+              pending.settleTimer = null;
+              if (pending.inFlightBatches > 0) {
+                pending.settleDueWhileBusy = true;
+                return;
+              }
               this.finishPendingHistoryFetch(false, pending);
             }, this.historyFetchSettleMs);
+          } else if (pending.settleDueWhileBusy) {
+            // The settle window elapsed while an unrelated batch was in flight.
+            pending.settleDueWhileBusy = false;
+            this.finishPendingHistoryFetch(false, pending);
           }
         });
     };
