@@ -156,7 +156,9 @@ export async function readJsonBodyWithLimit(
       chunks.push(buf);
     };
 
-    const onEnd = (): void => finish();
+    const onEnd = (): void => {
+      finish();
+    };
 
     const onError = (): void => {
       finish(new GatewayError('ERR_VALIDATION', 'Failed to read HTTP request body'));
