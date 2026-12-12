@@ -495,6 +495,9 @@ export function ownerUnixRequest(
     const req = httpRequest(
       {
         socketPath,
+        // One connection per request: tests restart the broker on the same socket path, and a pooled
+        // keep-alive connection to the stopped broker fails the next request with EPIPE.
+        agent: false,
         path: reqPath,
         method,
         headers:
