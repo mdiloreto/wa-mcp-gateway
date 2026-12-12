@@ -4,11 +4,15 @@ import {
   SHA256_HEX_REGEX,
   TOKEN_SCOPE_TOOL_MAP,
   TOOL_REQUIRED_SCOPE_MAP,
+  normalizeAccountWriteScope,
+  normalizeTokenWriteCeiling,
   resolvePermissionTierRank,
+  type AccountWriteScope,
   type McpToolName,
   type PermissionTier,
   type TokenIntrospectResponse,
   type TokenScope,
+  type TokenWriteCeiling,
 } from '@wa-mcp-gateway/core-contracts';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isTokenEffectivelyTainted, shouldTaintOnIssuance } from './taint.js';
@@ -47,6 +51,33 @@ export interface PolicyTokenRecord {
   readonly identityAliasIds?: readonly string[] | null;
   readonly principalId?: string | null;
   readonly permissionTier?: PermissionTier | null;
+  readonly writeCeiling?: TokenWriteCeiling | null;
+}
+
+const WRITE_SCOPE_RANK: Readonly<Record<AccountWriteScope, number>> = Object.freeze({
+  none: 0,
+  mandate: 1,
+  known_chats: 2,
+});
+const WRITE_SCOPE_BY_RANK: readonly AccountWriteScope[] = Object.freeze([
+  'none',
+  'mandate',
+  'known_chats',
+]);
+
+/**
+ * Effective write scope is the narrower of account `writeScope` and token
+ * `writeCeiling` (`none < mandate < known_chats`); absent values use the narrow
+ * defaults (`mandate`), so `none` on the account always wins.
+ */
+export function resolveEffectiveWriteScope(
+  account: { readonly writeScope?: AccountWriteScope | null } | null | undefined,
+  token: Pick<PolicyTokenRecord, 'writeCeiling'> | null | undefined,
+): AccountWriteScope {
+  const accountScope = normalizeAccountWriteScope(account?.writeScope ?? null);
+  const ceiling = normalizeTokenWriteCeiling(token?.writeCeiling ?? null);
+  const rank = Math.min(WRITE_SCOPE_RANK[accountScope], WRITE_SCOPE_RANK[ceiling]);
+  return WRITE_SCOPE_BY_RANK[rank] ?? 'mandate';
 }
 
 const FULL_TOKEN_SCOPES = Object.freeze([

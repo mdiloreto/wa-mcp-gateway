@@ -18,7 +18,7 @@ Send policy MUST compute the effective write scope as the narrower of the accoun
 
 ### Requirement: Open send path below mandates and elevation grants
 
-Send policy MUST resolve authorization in this order: matching active mandate, then covering elevation grant, then the open path. The open path MUST apply only when no mandate and no grant authorizes the send and the effective write scope is `known_chats`. It MUST require that the alias belongs to the account and is not write-blacklisted, and MUST keep all Layer 0 checks and the token scope checks. The account's `openApproval` MUST govern only the open path: `auto` queues, `required` creates `pending_approval`, and `elevation` denies. A send that matches a mandate MUST keep that mandate's approval mode, rate limit and budget regardless of the account axes. The L2 clamp to `pending_approval` MUST apply on the open path, and a media send on the open path MUST go to `pending_approval` when the account's `mediaApproval` is `required`.
+Send policy MUST resolve authorization in this order: matching active mandate, then covering elevation grant, then the open path. The open path MUST apply only when no mandate and no grant authorizes the send and the effective write scope is `known_chats`. It MUST require that the alias belongs to the account and is not write-blacklisted, and MUST keep all Layer 0 checks and the token scope checks. When the token's `readAliasIds` is non-null, the open path MUST apply only to aliases listed in it, at accept and at approve and claim re-evaluation; a mandate or elevation grant for another alias is unaffected. The account's `openApproval` MUST govern only the open path: `auto` queues, `required` creates `pending_approval`, and `elevation` denies. A send that matches a mandate MUST keep that mandate's approval mode, rate limit and budget regardless of the account axes. The L2 clamp to `pending_approval` MUST apply on the open path, and a media send on the open path MUST go to `pending_approval` when the account's `mediaApproval` is `required`.
 
 The existing profile checks MUST run first and stay unchanged: a `read-only` profile (or no profile) MUST still deny every send, and the `group-allowlist` constraint MUST still apply to the target before any path. The open path MUST exist only inside the `mandate-scoped` branch, as the fallback after mandate and elevation grant. When the token holds a non-revoked, non-expired mandate that covers the alias and action but fails on budget or rate, the send MUST return that mandate's error and MUST NOT fall through to the open path. A revoked or expired mandate MUST NOT block the open path.
 
@@ -58,6 +58,11 @@ The existing profile checks MUST run first and stay unchanged: a `read-only` pro
 - **THEN** the send is accepted as `pending_approval` under that mandate, and the mandate's rate limit and budget are applied
 
 #### Scenario: Blacklisted alias stays denied on the open path
+
+- **WHEN** a token with `writeCeiling: "known_chats"` and `readAliasIds: ["als_a"]` sends on an open account to `als_b` with no mandate
+- **THEN** the send is denied with `ERR_POLICY_DENIED`, while a send to `als_a` is accepted on the open path
+
+#### Scenario: Blacklisted alias is denied before any path
 
 - **WHEN** an open-path send targets an alias that is write-blacklisted
 - **THEN** the send is denied and no outbox row is created

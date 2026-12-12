@@ -9,12 +9,15 @@ import {
   TOKEN_SCOPE_TOOL_MAP,
   type AccountRole,
   type Mandate,
+  type ElevationGrant,
   type McpToolName,
+  type PermissionTier,
   type TokenScope,
 } from '@wa-mcp-gateway/core-contracts';
 import { describe, expect, it } from 'vitest';
 import {
   assertAccountInTokenScope,
+  assertAccountWithinSendQuota,
   assertAltJidsAllowedForAliasType,
   assertMandateWithinRateLimit,
   assertNoOutboundSecrets,
@@ -36,6 +39,7 @@ import {
   isTokenEffectivelyTainted,
   prepareMandateMutationPolicy,
   reevaluateOutboxAuthorization,
+  resolveEffectiveWriteScope,
   shouldTaintOnIssuance,
   shouldTaintOnToolCall,
   validateAndNormalizeAliasJids,
@@ -310,6 +314,7 @@ describe('Policy Guard: Policy Profiles & Composition', () => {
       initialStatus: 'pending_approval',
       approvalReason: 'default_policy',
       mandateId: 'mnd_1',
+      authPath: 'mandate',
       tainted: false,
     });
   });
@@ -1760,6 +1765,7 @@ describe('Policy Guard V1.2: bot vs personal account-role mandate guardrails & p
       initialStatus: 'pending_approval',
       approvalReason: 'lethal_trifecta',
       mandateId: personalMandate.id,
+      authPath: 'mandate',
       tainted: true,
     });
 
@@ -1807,5 +1813,989 @@ describe('Policy Guard V1.2: bot vs personal account-role mandate guardrails & p
     expectGatewayError(() => {
       assertNoOutboundSecrets('Here is my AWS key AKIAIOSFODNN7EXAMPLE');
     }, 'ERR_SECRET_TRIPWIRE');
+  });
+});
+
+describe('Policy Guard open-permission-axes: default-axes decision matrix (task 3.11)', () => {
+  function makeMatrixGrant(overrides?: Partial<ElevationGrant>): ElevationGrant {
+    return {
+      id: 'elv_1',
+      accountId: 'acc_1',
+      tokenId: 'tok_a',
+      actions: ['send:text', 'send:media', 'send:menu'],
+      targetMode: 'whitelist',
+      aliasIds: ['al_dm'],
+      budgetTotal: 10,
+      budgetRemaining: 5,
+      rateLimit: { count: 5, periodSeconds: 3600 },
+      approvalMode: 'required',
+      approverAcr: 'phishing_resistant',
+      reason: 'matrix',
+      expiresAt: FUTURE,
+      revokedAt: null,
+      createdAt: '2026-06-01T11:55:00.000Z',
+      ...overrides,
+    };
+  }
+
+  interface MatrixCase {
+    readonly name: string;
+    readonly tier: PermissionTier | null;
+    readonly tainted: boolean;
+    readonly action: 'send:text' | 'send:media';
+    readonly aliasKind: 'dm' | 'group' | 'auto';
+    readonly mandateMode: 'none' | 'required' | 'auto';
+    readonly mandateExpired?: boolean;
+    readonly mandateBudgetExhausted?: boolean;
+    readonly grantMode: 'none' | 'required' | 'auto' | 'all_except_required';
+    readonly blacklisted?: boolean;
+    readonly expected:
+      | { readonly error: string }
+      | {
+          readonly initialStatus: 'pending_approval' | 'queued';
+          readonly approvalReason: string | null;
+          readonly mandateId: string | null;
+          readonly elevationGrantId: string | null;
+          readonly tainted: boolean;
+        };
+  }
+
+  // Literal expected table captured from behaviour at HEAD with every axis absent
+  // (narrow defaults). Written and verified before any policy.ts change.
+  const MATRIX: readonly MatrixCase[] = [
+    { name: 'legacy clean text mandate-required', tier: null, tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'legacy clean text mandate-auto', tier: null, tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'legacy tainted text mandate-required', tier: null, tainted: true, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'lethal_trifecta', mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+    { name: 'legacy tainted text mandate-auto', tier: null, tainted: true, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+    { name: 'legacy clean media mandate-auto', tier: null, tainted: false, action: 'send:media', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'legacy clean media mandate-required', tier: null, tainted: false, action: 'send:media', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'media_send', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'legacy clean text no mandate no grant', tier: null, tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'none', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'legacy clean text no mandate grant-auto ignored', tier: null, tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'auto', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L0 clean text mandate-required', tier: 'L0', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L1 clean text mandate-required', tier: 'L1', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L2 clean text mandate-auto clamped', tier: 'L2', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L2 clean text mandate-required', tier: 'L2', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L2 tainted text mandate-auto clamped lethal', tier: 'L2', tainted: true, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'lethal_trifecta', mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+    { name: 'L2 clean media mandate-auto clamped', tier: 'L2', tainted: false, action: 'send:media', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'media_send', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L2 clean text no mandate grant-auto ignored', tier: 'L2', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'auto', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L3 clean text mandate-required', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L3 clean text mandate-auto', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L3 tainted text mandate-auto', tier: 'L3', tainted: true, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+    { name: 'L3 tainted media mandate-required', tier: 'L3', tainted: true, action: 'send:media', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'media_send', mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+    { name: 'L3 clean text no mandate', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'none', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L4 clean text mandate-required wins over grant-auto', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'auto', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L4 clean text mandate-auto wins over grant-required', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'required', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L4 clean text no mandate grant-required', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'required', expected: { initialStatus: 'pending_approval', approvalReason: 'default_policy', mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 clean text no mandate grant-auto', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'auto', expected: { initialStatus: 'queued', approvalReason: null, mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 tainted text no mandate grant-auto lethal', tier: 'L4', tainted: true, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'auto', expected: { initialStatus: 'pending_approval', approvalReason: 'lethal_trifecta', mandateId: null, elevationGrantId: 'elv_1', tainted: true } },
+    { name: 'L4 clean media no mandate grant-auto media', tier: 'L4', tainted: false, action: 'send:media', aliasKind: 'dm', mandateMode: 'none', grantMode: 'auto', expected: { initialStatus: 'pending_approval', approvalReason: 'media_send', mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 clean text no mandate no grant', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'none', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L4 clean text expired mandate grant-auto wins', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', mandateExpired: true, grantMode: 'auto', expected: { initialStatus: 'queued', approvalReason: null, mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 clean text budget mandate grant-auto wins', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', mandateBudgetExhausted: true, grantMode: 'auto', expected: { initialStatus: 'queued', approvalReason: null, mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 clean text budget mandate no grant', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', mandateBudgetExhausted: true, grantMode: 'none', expected: { error: 'ERR_MANDATE_BUDGET_EXCEEDED' } },
+    { name: 'L3 clean text group mandate-required', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'group', mandateMode: 'required', grantMode: 'none', expected: { initialStatus: 'pending_approval', approvalReason: 'group_send', mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L3 clean text group mandate-auto', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'group', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: false } },
+    { name: 'L4 clean text group no mandate grant-auto whitelist', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'group', mandateMode: 'none', grantMode: 'auto', expected: { initialStatus: 'queued', approvalReason: null, mandateId: null, elevationGrantId: 'elv_1', tainted: false } },
+    { name: 'L4 clean text auto alias all-except grant denied', tier: 'L4', tainted: false, action: 'send:text', aliasKind: 'auto', mandateMode: 'none', grantMode: 'all_except_required', expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L3 clean text mandate-required blacklisted', tier: 'L3', tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'required', grantMode: 'none', blacklisted: true, expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'legacy clean text no mandate blacklisted', tier: null, tainted: false, action: 'send:text', aliasKind: 'dm', mandateMode: 'none', grantMode: 'none', blacklisted: true, expected: { error: 'ERR_POLICY_DENIED' } },
+    { name: 'L4 tainted media mandate-auto taint ignored under auto', tier: 'L4', tainted: true, action: 'send:media', aliasKind: 'dm', mandateMode: 'auto', grantMode: 'none', expected: { initialStatus: 'queued', approvalReason: null, mandateId: 'mnd_1', elevationGrantId: null, tainted: true } },
+  ];
+
+  it('replays the literal default-axes decision matrix (every tier, mandate/grant, text/media, tainted/clean, blacklisted/not)', () => {
+    const account = makeAccount({ policyProfiles: ['mandate-scoped'] });
+    for (const c of MATRIX) {
+      const alias =
+        c.aliasKind === 'group'
+          ? makeGroupAlias()
+          : c.aliasKind === 'auto'
+            ? makeAlias({ id: 'al_auto', alias: 'auto_deadbeef1234', source: 'auto' })
+            : makeAlias();
+      const token = makeToken({
+        scopes: ['send:text', 'send:media', 'send:menu'],
+        permissionTier: c.tier,
+        tainted: c.tainted,
+      });
+      const mandates =
+        c.mandateMode === 'none'
+          ? []
+          : [
+              makeMandate({
+                aliasIds: [alias.id],
+                approvalMode: c.mandateMode,
+                ...(c.mandateExpired === true ? { expiresAt: PAST } : {}),
+                ...(c.mandateBudgetExhausted === true ? { budgetRemaining: 0 } : {}),
+              }),
+            ];
+      const grants =
+        c.grantMode === 'none'
+          ? []
+          : [
+              makeMatrixGrant(
+                c.grantMode === 'all_except_required'
+                  ? { targetMode: 'all_except_blacklist', aliasIds: [], approvalMode: 'required' }
+                  : { aliasIds: [alias.id], approvalMode: c.grantMode },
+              ),
+            ];
+      let actual: unknown;
+      try {
+        const decision = evaluateSendPolicy({
+          token,
+          accountId: account.id,
+          account,
+          alias,
+          action: c.action,
+          mandates,
+          elevationGrants: grants,
+          writeBlacklisted: c.blacklisted ?? false,
+          now: NOW,
+        });
+        actual = {
+          initialStatus: decision.initialStatus,
+          approvalReason: decision.approvalReason ?? null,
+          mandateId: decision.mandateId,
+          elevationGrantId: decision.elevationGrantId ?? null,
+          tainted: decision.tainted,
+        };
+      } catch (err) {
+        expect(err).toBeInstanceOf(GatewayError);
+        actual = { error: (err as GatewayError).code };
+      }
+      expect(actual, c.name).toEqual(c.expected);
+    }
+  });
+});
+
+describe('Policy Guard open-permission-axes: effective scope and open send path', () => {
+  function makeOpenAccount(overrides?: Partial<PolicyAccountRecord>): PolicyAccountRecord {
+    return makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'required',
+      ...overrides,
+    });
+  }
+
+  function makeOpenToken(overrides?: Partial<PolicyTokenRecord>): PolicyTokenRecord {
+    return makeToken({
+      scopes: ['send:text', 'send:media', 'send:menu', 'media:stage'],
+      permissionTier: 'L4',
+      writeCeiling: 'known_chats',
+      tainted: false,
+      ...overrides,
+    });
+  }
+
+  function makeOpenGrant(overrides?: Partial<ElevationGrant>): ElevationGrant {
+    return {
+      id: 'elv_1',
+      accountId: 'acc_1',
+      tokenId: 'tok_a',
+      actions: ['send:text', 'send:media', 'send:menu'],
+      targetMode: 'whitelist',
+      aliasIds: ['al_dm'],
+      budgetTotal: 10,
+      budgetRemaining: 5,
+      rateLimit: null,
+      approvalMode: 'required',
+      approverAcr: 'phishing_resistant',
+      reason: 'open test',
+      expiresAt: FUTURE,
+      revokedAt: null,
+      createdAt: '2026-06-01T11:55:00.000Z',
+      ...overrides,
+    };
+  }
+
+  it('resolveEffectiveWriteScope is the narrower of account and ceiling with narrow defaults', () => {
+    expect(resolveEffectiveWriteScope({}, {})).toBe('mandate');
+    expect(resolveEffectiveWriteScope(null, null)).toBe('mandate');
+    expect(resolveEffectiveWriteScope({ writeScope: 'known_chats' }, {})).toBe('mandate');
+    expect(resolveEffectiveWriteScope({ writeScope: 'known_chats' }, { writeCeiling: 'known_chats' })).toBe('known_chats');
+    expect(resolveEffectiveWriteScope({ writeScope: 'known_chats' }, { writeCeiling: 'mandate' })).toBe('mandate');
+    expect(resolveEffectiveWriteScope({ writeScope: 'mandate' }, { writeCeiling: 'known_chats' })).toBe('mandate');
+    expect(resolveEffectiveWriteScope({ writeScope: 'none' }, { writeCeiling: 'known_chats' })).toBe('none');
+    expect(resolveEffectiveWriteScope({ writeScope: 'none' }, {})).toBe('none');
+    expect(resolveEffectiveWriteScope({ writeScope: null }, { writeCeiling: null })).toBe('mandate');
+  });
+
+  it('open account does not widen a token left at the default ceiling', () => {
+    const account = makeOpenAccount();
+    const alias = makeAlias();
+    for (const token of [
+      makeOpenToken({ writeCeiling: undefined }),
+      makeOpenToken({ writeCeiling: 'mandate' }),
+    ]) {
+      expectGatewayError(
+        () =>
+          evaluateSendPolicy({
+            token, accountId: account.id, account, alias, action: 'send:text', mandates: [], now: NOW,
+          }),
+        'ERR_POLICY_DENIED',
+      );
+    }
+  });
+
+  it('write scope none denies a send that has a mandate', () => {
+    const account = makeOpenAccount({ writeScope: 'none' });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [makeMandate()], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('open account with read-only profile still denies', () => {
+    const account = makeOpenAccount({ policyProfiles: ['read-only'] });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('open path applies only with the mandate-scoped profile (authPath policy otherwise)', () => {
+    const account = makeOpenAccount({ policyProfiles: ['group-allowlist'] });
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeGroupAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(decision.authPath).toBe('policy');
+    expect(decision.initialStatus).toBe('pending_approval');
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('open path queues a send with no mandate', () => {
+    const account = makeOpenAccount();
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(decision).toEqual({
+      allowed: true, initialStatus: 'queued', mandateId: null, authPath: 'open', tainted: false,
+    });
+    // The open path is not L4-only: an L3 opted-in token queues the same way.
+    const l3Decision = evaluateSendPolicy({
+      token: makeOpenToken({ permissionTier: 'L3' }), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(l3Decision.initialStatus).toBe('queued');
+    expect(l3Decision.authPath).toBe('open');
+  });
+
+  it('open path respects the token readAliasIds scope; a mandate for another alias still works', () => {
+    const account = makeOpenAccount();
+    const aliasA = makeAlias({ id: 'al_a' });
+    const aliasB = makeAlias({ id: 'al_b' });
+    const token = makeOpenToken({ readAliasIds: ['al_a'] });
+
+    const inScope = evaluateSendPolicy({
+      token, accountId: account.id, account, alias: aliasA, action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(inScope.initialStatus).toBe('queued');
+    expect(inScope.authPath).toBe('open');
+
+    const outOfScope = expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token, accountId: account.id, account, alias: aliasB, action: 'send:text', mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+    const noMandateClosed = expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token, accountId: 'acc_1', account: makeOpenAccount({ writeScope: 'mandate' }),
+          alias: aliasB, action: 'send:text', mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+    expect(outOfScope.code).toBe(noMandateClosed.code);
+
+    const viaMandate = evaluateSendPolicy({
+      token, accountId: account.id, account, alias: aliasB, action: 'send:text',
+      mandates: [makeMandate({ aliasIds: ['al_b'] })], now: NOW,
+    });
+    expect(viaMandate.authPath).toBe('mandate');
+  });
+
+  it('open path with required approval creates pending_approval', () => {
+    const account = makeOpenAccount({ openApproval: 'required' });
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(decision).toEqual({
+      allowed: true,
+      initialStatus: 'pending_approval',
+      approvalReason: 'default_policy',
+      mandateId: null,
+      authPath: 'open',
+      tainted: false,
+    });
+  });
+
+  it('a required mandate is not turned into auto by an open account', () => {
+    const account = makeOpenAccount();
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text',
+      mandates: [makeMandate({ approvalMode: 'required', aliasIds: ['al_dm'] })],
+      now: NOW,
+    });
+    expect(decision.initialStatus).toBe('pending_approval');
+    expect(decision.authPath).toBe('mandate');
+    expect(decision.mandateId).toBe('mnd_1');
+    // The mandate's own rolling rate limit still applies on an open account.
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text',
+          mandates: [
+            makeMandate({
+              aliasIds: ['al_dm'], approvalMode: 'required',
+              rateLimit: { count: 1, periodSeconds: 3600 },
+            }),
+          ],
+          mandateRateUsedInWindow: 1,
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+  });
+
+  it('exhausted mandate does not fall through to the open path', () => {
+    const account = makeOpenAccount();
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text',
+          mandates: [makeMandate({ aliasIds: ['al_dm'], budgetRemaining: 0 })],
+          now: NOW,
+        }),
+      'ERR_MANDATE_BUDGET_EXCEEDED',
+    );
+  });
+
+  it('rate-limited mandate does not fall through to the open path', () => {
+    const account = makeOpenAccount();
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text',
+          mandates: [
+            makeMandate({ aliasIds: ['al_dm'], rateLimit: { count: 1, periodSeconds: 3600 } }),
+          ],
+          mandateRateUsedInWindow: 1,
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+  });
+
+  it('revoked or expired mandate does not block the open path', () => {
+    const account = makeOpenAccount();
+    for (const mandate of [
+      makeMandate({ aliasIds: ['al_dm'], revokedAt: PAST }),
+      makeMandate({ aliasIds: ['al_dm'], expiresAt: PAST }),
+    ]) {
+      const decision = evaluateSendPolicy({
+        token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+        action: 'send:text', mandates: [mandate], now: NOW,
+      });
+      expect(decision.initialStatus).toBe('queued');
+      expect(decision.authPath).toBe('open');
+      expect(decision.mandateId).toBeNull();
+    }
+  });
+
+  it('blacklisted alias stays denied on the open path', () => {
+    const account = makeOpenAccount();
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [], writeBlacklisted: true, now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('open approval elevation leaves grants as the only route', () => {
+    const account = makeOpenAccount({ openApproval: 'elevation' });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [], elevationGrants: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+    const granted = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], elevationGrants: [makeOpenGrant()], now: NOW,
+    });
+    expect(granted.authPath).toBe('elevation');
+    expect(granted.initialStatus).toBe('pending_approval');
+  });
+
+  it('media on the open path waits for approval by default and queues when mediaApproval is auto', () => {
+    const account = makeOpenAccount({ mediaApproval: 'required' });
+    const pending = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:media', mandates: [], now: NOW,
+    });
+    expect(pending.initialStatus).toBe('pending_approval');
+    expect(pending.approvalReason).toBe('media_send');
+    expect(pending.authPath).toBe('open');
+
+    const autoAccount = makeOpenAccount({ mediaApproval: 'auto' });
+    const queued = evaluateSendPolicy({
+      token: makeOpenToken(), accountId: autoAccount.id, account: autoAccount, alias: makeAlias(),
+      action: 'send:media', mandates: [], now: NOW,
+    });
+    expect(queued.initialStatus).toBe('queued');
+    expect(queued.authPath).toBe('open');
+  });
+
+  it('tainted token queues on the auto open path and is audited (tainted + authPath open)', () => {
+    const account = makeOpenAccount();
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken({ tainted: true }), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(decision.initialStatus).toBe('queued');
+    expect(decision.tainted).toBe(true);
+    expect(decision.authPath).toBe('open');
+  });
+
+  it('L2 clamp keeps an auto open-path send pending', () => {
+    const account = makeOpenAccount();
+    const decision = evaluateSendPolicy({
+      token: makeOpenToken({ permissionTier: 'L2', scopes: ['send:text', 'send:media'] }),
+      accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [], now: NOW,
+    });
+    expect(decision.initialStatus).toBe('pending_approval');
+    expect(decision.approvalReason).toBe('default_policy');
+    expect(decision.authPath).toBe('open');
+  });
+
+  it('staging denied when write scope is none', () => {
+    const account = makeOpenAccount({ writeScope: 'none' });
+    expectGatewayError(
+      () =>
+        evaluateMediaStagePolicy({
+          token: makeOpenToken(), accountId: account.id, account, mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('staging allowed on an open account without a mandate and denied under elevation openApproval', () => {
+    const requiredAccount = makeOpenAccount({ openApproval: 'required' });
+    expect(
+      evaluateMediaStagePolicy({
+        token: makeOpenToken(), accountId: requiredAccount.id, account: requiredAccount,
+        mandates: [], elevationGrants: [], now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+
+    const elevationAccount = makeOpenAccount({ openApproval: 'elevation' });
+    expectGatewayError(
+      () =>
+        evaluateMediaStagePolicy({
+          token: makeOpenToken(), accountId: elevationAccount.id, account: elevationAccount,
+          mandates: [], elevationGrants: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('staging follows existing mandate rules (active mandate allows, no open scope denies)', () => {
+    const account = makeAccount({ policyProfiles: ['mandate-scoped'] });
+    const token = makeOpenToken({ writeCeiling: 'mandate' });
+    expect(
+      evaluateMediaStagePolicy({
+        token, accountId: account.id, account,
+        mandates: [makeMandate({ actions: ['send:media'] })], now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+    expectGatewayError(
+      () =>
+        evaluateMediaStagePolicy({
+          token, accountId: account.id, account, mandates: [], now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+});
+
+describe('Policy Guard open-permission-axes: account send quota', () => {
+  function usageGetter(
+    byWindow: Readonly<Record<number, { count: number; distinctAliases: number; targetAliasAlreadyCounted: boolean }>>,
+  ) {
+    return (windowSeconds: number) =>
+      byWindow[windowSeconds] ?? { count: 0, distinctAliases: 0, targetAliasAlreadyCounted: false };
+  }
+
+  function quotaAccount(quota: PolicyAccountRecord['sendQuota']): PolicyAccountRecord {
+    return makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      sendQuota: quota,
+    });
+  }
+
+  function quotaToken(overrides?: Partial<PolicyTokenRecord>): PolicyTokenRecord {
+    return makeToken({
+      scopes: ['send:text', 'send:media'],
+      permissionTier: 'L4',
+      writeCeiling: 'known_chats',
+      tainted: false,
+      ...overrides,
+    });
+  }
+
+  it('denied send is not reported as rate limited (quota runs after authorization)', () => {
+    const account = quotaAccount({ perHour: 1 });
+    const hotGetter = usageGetter({ 3600: { count: 99, distinctAliases: 1, targetAliasAlreadyCounted: true } });
+    // Blacklisted: Layer 0 denial wins over quota.
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [], writeBlacklisted: true,
+          getAccountUsageInWindow: hotGetter, now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+    // Exhausted mandate budget wins over quota (and blocks open fall-through).
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text',
+          mandates: [makeMandate({ aliasIds: ['al_dm'], budgetRemaining: 0 })],
+          getAccountUsageInWindow: hotGetter, now: NOW,
+        }),
+      'ERR_MANDATE_BUDGET_EXCEEDED',
+    );
+    // writeScope none wins over quota.
+    const noneAccount = quotaAccount({ perHour: 1 });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken(), accountId: noneAccount.id,
+          account: { ...noneAccount, writeScope: 'none' }, alias: makeAlias(),
+          action: 'send:text', mandates: [makeMandate({ aliasIds: ['al_dm'] })],
+          getAccountUsageInWindow: hotGetter, now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('two tokens share the account quota', () => {
+    const account = quotaAccount({ perHour: 2 });
+    // Getter reflects account-wide usage (token A already sent two).
+    const err = expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken({ id: 'tok_b' }), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [],
+          getAccountUsageInWindow: usageGetter({
+            3600: { count: 2, distinctAliases: 1, targetAliasAlreadyCounted: true },
+          }),
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+    expect(err.retryable).toBe(true);
+    const allowed = evaluateSendPolicy({
+      token: quotaToken({ id: 'tok_b' }), accountId: account.id, account, alias: makeAlias(),
+      action: 'send:text', mandates: [],
+      getAccountUsageInWindow: usageGetter({
+        3600: { count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true },
+      }),
+      now: NOW,
+    });
+    expect(allowed.initialStatus).toBe('queued');
+    expect(allowed.authPath).toBe('open');
+  });
+
+  it('distinct recipient limit rejects only a new alias', () => {
+    const account = quotaAccount({ distinctRecipientsPerDay: 1 });
+    const mandateToken = makeToken({ scopes: ['send:text'] });
+    const base = {
+      token: mandateToken, accountId: account.id, account: { ...account, writeScope: 'mandate' },
+      alias: makeAlias(), action: 'send:text' as const,
+      mandates: [makeMandate({ aliasIds: ['al_dm'] })], now: NOW,
+    };
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          ...base,
+          getAccountUsageInWindow: usageGetter({
+            86400: { count: 1, distinctAliases: 1, targetAliasAlreadyCounted: false },
+          }),
+        }),
+      'ERR_RATE_LIMITED',
+    );
+    const allowed = evaluateSendPolicy({
+      ...base,
+      getAccountUsageInWindow: usageGetter({
+        86400: { count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true },
+      }),
+    });
+    expect(allowed.allowed).toBe(true);
+    expect(allowed.authPath).toBe('mandate');
+  });
+
+  it('assertAccountWithinSendQuota: empty quota is unlimited, configured quota needs a getter', () => {
+    expect(() => {
+      assertAccountWithinSendQuota({ sendQuota: {} });
+    }).not.toThrow();
+    expect(() => {
+      assertAccountWithinSendQuota({});
+    }).not.toThrow();
+    expect(() => {
+      assertAccountWithinSendQuota({ sendQuota: null });
+    }).not.toThrow();
+    expectGatewayError(() => {
+      assertAccountWithinSendQuota({ sendQuota: { perMinute: 1 } });
+    }, 'ERR_VALIDATION');
+    expectGatewayError(() => {
+      assertAccountWithinSendQuota({
+        sendQuota: { perMinute: 1 },
+        getAccountUsageInWindow: usageGetter({
+          60: { count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true },
+        }),
+        targetAliasId: 'al_dm',
+      });
+    }, 'ERR_RATE_LIMITED');
+  });
+
+  it('perMinute and perDay windows are enforced through the getter', () => {
+    const account = quotaAccount({ perMinute: 1, perDay: 3 });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [],
+          getAccountUsageInWindow: usageGetter({
+            60: { count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true },
+            86400: { count: 0, distinctAliases: 0, targetAliasAlreadyCounted: false },
+          }),
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: quotaToken(), accountId: account.id, account, alias: makeAlias(),
+          action: 'send:text', mandates: [],
+          getAccountUsageInWindow: usageGetter({
+            60: { count: 0, distinctAliases: 0, targetAliasAlreadyCounted: false },
+            86400: { count: 3, distinctAliases: 1, targetAliasAlreadyCounted: true },
+          }),
+          now: NOW,
+        }),
+      'ERR_RATE_LIMITED',
+    );
+  });
+});
+
+describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () => {
+  function reevalAccount(overrides?: Partial<PolicyAccountRecord>): PolicyAccountRecord {
+    return makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'auto',
+      ...overrides,
+    });
+  }
+
+  function reevalToken(overrides?: Partial<PolicyTokenRecord>): PolicyTokenRecord {
+    return makeToken({
+      scopes: ['send:text', 'send:media'],
+      permissionTier: 'L4',
+      writeCeiling: 'known_chats',
+      tainted: false,
+      ...overrides,
+    });
+  }
+
+  function openOutbox(overrides?: Partial<Parameters<typeof reevaluateOutboxAuthorization>[0]['outbox']>) {
+    return {
+      id: 'obx_open',
+      accountId: 'acc_1',
+      aliasId: 'al_dm',
+      tokenId: 'tok_a',
+      mandateId: null,
+      elevationGrantId: null,
+      authPath: 'open' as const,
+      ownerApprovedAt: null,
+      action: 'send:text' as const,
+      budgetDebited: false,
+      ...overrides,
+    };
+  }
+
+  it('auto open-path row passes claim without owner approval', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+        account: reevalAccount(), alias: makeAlias(), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('moving from auto to required denies an unapproved queued row', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+        account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', cancelReason: 'policy_reeval', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('open-path row created under required passes claim once owner-approved', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
+        account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('narrowing media approval denies an unapproved queued media row', () => {
+    const outbox = openOutbox({ action: 'send:media' });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox, token: reevalToken(),
+        account: reevalAccount({ mediaApproval: 'auto' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox, token: reevalToken(),
+        account: reevalAccount({ mediaApproval: 'required' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('legacy token open-path row follows the same approval rule', () => {
+    const legacy = reevalToken({ permissionTier: null });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: legacy,
+        account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: legacy,
+        account: reevalAccount({ openApproval: 'auto' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('narrowing the account stops a queued open-path row (writeScope mandate at claim)', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+        account: reevalAccount({ writeScope: 'mandate' }), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', cancelReason: 'policy_reeval', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('lowering the token ceiling stops a pending open-path row at approve', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'approve', outbox: openOutbox(), token: reevalToken({ writeCeiling: 'mandate' }),
+        account: reevalAccount(), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('token readAliasIds that excludes the row alias denies an open-path row at approve and claim', () => {
+    for (const phase of ['approve', 'claim'] as const) {
+      expect(
+        reevaluateOutboxAuthorization({
+          phase, outbox: openOutbox({ aliasId: 'al_b', ownerApprovedAt: NOW }),
+          token: reevalToken({ readAliasIds: ['al_a'] }),
+          account: reevalAccount(), alias: makeAlias({ id: 'al_b' }), now: NOW,
+        }),
+      ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+    }
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox({ aliasId: 'al_a' }),
+        token: reevalToken({ readAliasIds: ['al_a'] }),
+        account: reevalAccount(), alias: makeAlias({ id: 'al_a' }), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('write scope none denies a queued mandate-backed row at claim', () => {
+    const mandate = makeMandate({ aliasIds: ['al_dm'] });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim',
+        outbox: {
+          id: 'obx_m', accountId: 'acc_1', aliasId: 'al_dm', tokenId: 'tok_a',
+          mandateId: mandate.id, authPath: 'mandate', action: 'send:text', budgetDebited: true,
+        },
+        token: reevalToken(), account: reevalAccount({ writeScope: 'none' }),
+        alias: makeAlias(), mandate, now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+    // ... and every other path, including open rows under required approval.
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'approve', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
+        account: reevalAccount({ writeScope: 'none', openApproval: 'required' }),
+        alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('new blacklist denies an open-path row at re-evaluation', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+        account: reevalAccount(), alias: makeAlias(), writeBlacklisted: true, now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('open-path row no longer qualifies when the profile loses mandate-scoped', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox({ aliasId: 'al_grp' }), token: reevalToken(),
+        account: reevalAccount({ policyProfiles: ['group-allowlist'] }),
+        alias: makeGroupAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('group-allowlist row without a mandate keeps working and needs approval (authPath policy)', () => {
+    const account = makeAccount({ policyProfiles: ['group-allowlist'] });
+    const token = makeToken({ scopes: ['send:text'], permissionTier: 'L3' });
+    const row = {
+      id: 'obx_grp', accountId: account.id, aliasId: 'al_grp', tokenId: token.id,
+      mandateId: null, elevationGrantId: null, authPath: 'policy' as const,
+      ownerApprovedAt: null, action: 'send:text' as const, budgetDebited: false,
+    };
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: row, token, account, alias: makeGroupAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: { ...row, ownerApprovedAt: NOW }, token, account,
+        alias: makeGroupAlias(), now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('legacy rows with null authPath keep existing re-evaluation logic', () => {
+    const mandate = makeMandate({ aliasIds: ['al_dm'] });
+    // Mandate-backed legacy row passes at claim.
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim',
+        outbox: {
+          id: 'obx_leg', accountId: 'acc_1', aliasId: 'al_dm', tokenId: 'tok_a',
+          mandateId: mandate.id, authPath: null, action: 'send:text', budgetDebited: true,
+        },
+        token: makeToken({ scopes: ['send:text'] }), account: makeAccount(),
+        alias: makeAlias(), mandate, now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+    // L3 row with null ids and null authPath is NOT treated as open.
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim',
+        outbox: {
+          id: 'obx_leg2', accountId: 'acc_1', aliasId: 'al_dm', tokenId: 'tok_a',
+          mandateId: null, elevationGrantId: null, authPath: null,
+          ownerApprovedAt: null, action: 'send:text', budgetDebited: false,
+        },
+        token: makeToken({ scopes: ['send:text'], permissionTier: 'L3' }),
+        account: makeAccount(), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('quota exhausted at claim defers the row (skip, stays queued) for open and mandate rows', () => {
+    const account = reevalAccount({ sendQuota: { perHour: 1 } });
+    const exhausted = () => ({ count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true });
+    const deferred = reevaluateOutboxAuthorization({
+      phase: 'claim', outbox: openOutbox(), token: reevalToken(), account,
+      alias: makeAlias(), getAccountUsageInWindow: exhausted, now: NOW,
+    });
+    expect(deferred).toMatchObject({
+      allowed: false, claimAction: 'skip', retryable: true, errorCode: 'ERR_RATE_LIMITED',
+    });
+    expect('cancelReason' in deferred).toBe(false);
+
+    const mandate = makeMandate({ aliasIds: ['al_dm'] });
+    const mandateDeferred = reevaluateOutboxAuthorization({
+      phase: 'claim',
+      outbox: {
+        id: 'obx_mq', accountId: 'acc_1', aliasId: 'al_dm', tokenId: 'tok_a',
+        mandateId: mandate.id, authPath: 'mandate', action: 'send:text', budgetDebited: true,
+      },
+      token: reevalToken(), account, alias: makeAlias(), mandate,
+      getAccountUsageInWindow: exhausted, now: NOW,
+    });
+    expect(mandateDeferred).toMatchObject({
+      allowed: false, claimAction: 'skip', retryable: true, errorCode: 'ERR_RATE_LIMITED',
+    });
+
+    // Approve phase does not defer on quota; it moves the row to queued.
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'approve', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
+        account, alias: makeAlias(), getAccountUsageInWindow: exhausted, now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
+  it('claim quota getter is called excluding the row being claimed', () => {
+    const seen: string[] = [];
+    const res = reevaluateOutboxAuthorization({
+      phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+      account: reevalAccount({ sendQuota: { perHour: 5 } }), alias: makeAlias(),
+      getAccountUsageInWindow: (windowSeconds, opts) => {
+        seen.push(`${windowSeconds}:${opts?.excludeOutboxId ?? ''}:${opts?.targetAliasId ?? ''}`);
+        return { count: 0, distinctAliases: 0, targetAliasAlreadyCounted: false };
+      },
+      now: NOW,
+    });
+    expect(res).toEqual({ allowed: true });
+    expect(seen).toEqual(['3600:obx_open:al_dm']);
   });
 });

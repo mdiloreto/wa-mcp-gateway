@@ -20,10 +20,18 @@ import {
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   getJidKind,
+  normalizeAccountMediaApproval,
+  normalizeAccountOpenApproval,
   normalizeAccountRole,
+  normalizeAccountSendQuota,
+  normalizeAccountWriteScope,
   normalizeJid,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
   type AccountReadMode,
   type AccountRole,
+  type AccountSendQuota,
+  type AccountWriteScope,
   type AliasSource,
   type AliasType,
   type ElevationAction,
@@ -37,6 +45,7 @@ import {
   type MandateRateLimit,
   type McpToolName,
   type OutboxAction,
+  type OutboxAuthPath,
   type OutboxApprovalReason,
   type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
@@ -53,6 +62,7 @@ import {
   assertTokenScopeForTool,
   createOracleFreeForbiddenError,
   isToolAuthorizedByToken,
+  resolveEffectiveWriteScope,
   type PolicyTokenRecord,
 } from './tokens.js';
 
@@ -60,6 +70,10 @@ export interface PolicyAccountRecord {
   readonly id: string;
   readonly role?: AccountRole;
   readonly readMode?: AccountReadMode;
+  readonly writeScope?: AccountWriteScope | null;
+  readonly openApproval?: AccountOpenApproval | null;
+  readonly mediaApproval?: AccountMediaApproval | null;
+  readonly sendQuota?: AccountSendQuota | null;
   readonly policyProfiles: readonly PolicyProfile[];
   readonly pnJid: string | null;
   readonly lidJid: string | null;
@@ -250,6 +264,20 @@ export interface AuthorizeAgentToolInput {
   readonly now?: Date | string;
 }
 
+export interface AccountUsageInWindow {
+  readonly count: number;
+  readonly distinctAliases: number;
+  readonly targetAliasAlreadyCounted: boolean;
+}
+
+export type AccountUsageWindowGetter = (
+  windowSeconds: number,
+  opts?: {
+    readonly targetAliasId?: string;
+    readonly excludeOutboxId?: string;
+  },
+) => AccountUsageInWindow;
+
 export interface EvaluateSendPolicyInput {
   readonly token: PolicyTokenRecord | null;
   readonly accountId: string;
@@ -267,6 +295,7 @@ export interface EvaluateSendPolicyInput {
   readonly getMandateRateUsedInWindow?: (mandate: Mandate) => number;
   readonly elevationRateUsedInWindow?: number;
   readonly getElevationRateUsedInWindow?: (grant: ElevationGrant) => number;
+  readonly getAccountUsageInWindow?: AccountUsageWindowGetter;
   readonly now?: Date | string;
 }
 
@@ -276,6 +305,7 @@ export interface SendPolicyDecision {
   readonly approvalReason?: OutboxApprovalReason;
   readonly mandateId: string | null;
   readonly elevationGrantId?: string | null;
+  readonly authPath: OutboxAuthPath;
   readonly tainted: boolean;
 }
 
@@ -319,6 +349,7 @@ export interface OutboxReevaluationItem {
   readonly tokenId: string;
   readonly mandateId: string | null;
   readonly elevationGrantId?: string | null;
+  readonly authPath?: OutboxAuthPath | null;
   readonly ownerApprovedAt?: string | null;
   readonly createdAt?: string;
   readonly action: OutboxAction;
@@ -337,6 +368,7 @@ export interface ReevaluateOutboxAuthorizationInput {
   readonly elevationGrant?: ElevationGrant | null;
   readonly elevationRateUsedInWindow?: number;
   readonly writeBlacklisted?: boolean;
+  readonly getAccountUsageInWindow?: AccountUsageWindowGetter;
   readonly now?: Date | string;
 }
 
@@ -794,6 +826,93 @@ export function assertMandateWithinRateLimit(
   }
 }
 
+export interface AssertAccountWithinSendQuotaInput {
+  readonly sendQuota?: AccountSendQuota | null;
+  readonly getAccountUsageInWindow?: AccountUsageWindowGetter;
+  readonly targetAliasId?: string;
+  readonly excludeOutboxId?: string;
+}
+
+/**
+ * Throws retryable `ERR_RATE_LIMITED` when the account-wide send quota would be
+ * exceeded. An absent/empty quota imposes no limit (today's behaviour); the
+ * distinct-recipient limit rejects only a target alias not already counted.
+ * Usage is fetched per needed rolling window (60s/3600s/86400s) via the getter.
+ */
+export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuotaInput): void {
+  const quota = normalizeAccountSendQuota(input.sendQuota ?? null);
+  const limits: readonly { readonly field: string; readonly windowSeconds: number; readonly limit: number }[] =
+    [
+      ...(quota.perMinute !== undefined
+        ? [{ field: 'sendQuota.perMinute', windowSeconds: 60, limit: quota.perMinute }]
+        : []),
+      ...(quota.perHour !== undefined
+        ? [{ field: 'sendQuota.perHour', windowSeconds: 3600, limit: quota.perHour }]
+        : []),
+      ...(quota.perDay !== undefined
+        ? [{ field: 'sendQuota.perDay', windowSeconds: 86400, limit: quota.perDay }]
+        : []),
+    ];
+  const distinctLimit = quota.distinctRecipientsPerDay;
+  if (limits.length === 0 && distinctLimit === undefined) {
+    return;
+  }
+  const getter = input.getAccountUsageInWindow;
+  if (getter === undefined) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'getAccountUsageInWindow is required when account sendQuota is configured',
+      { field: 'getAccountUsageInWindow' },
+    );
+  }
+  const usageByWindow = new Map<number, AccountUsageInWindow>();
+  const usageFor = (windowSeconds: number): AccountUsageInWindow => {
+    const cached = usageByWindow.get(windowSeconds);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const usage = getter(windowSeconds, {
+      ...(input.targetAliasId !== undefined ? { targetAliasId: input.targetAliasId } : {}),
+      ...(input.excludeOutboxId !== undefined ? { excludeOutboxId: input.excludeOutboxId } : {}),
+    });
+    if (
+      !Number.isFinite(usage.count) ||
+      usage.count < 0 ||
+      !Number.isFinite(usage.distinctAliases) ||
+      usage.distinctAliases < 0 ||
+      typeof usage.targetAliasAlreadyCounted !== 'boolean'
+    ) {
+      throw new GatewayError('ERR_VALIDATION', 'Invalid account usage in window', {
+        field: 'getAccountUsageInWindow',
+      });
+    }
+    usageByWindow.set(windowSeconds, usage);
+    return usage;
+  };
+  for (const { field, windowSeconds, limit } of limits) {
+    const usage = usageFor(windowSeconds);
+    if (usage.count >= limit) {
+      throw new GatewayError('ERR_RATE_LIMITED', 'Account send quota exceeded', {
+        field,
+        limit,
+        windowSeconds,
+        usedInWindow: usage.count,
+      });
+    }
+  }
+  if (distinctLimit !== undefined) {
+    const usage = usageFor(86400);
+    if (!usage.targetAliasAlreadyCounted && usage.distinctAliases >= distinctLimit) {
+      throw new GatewayError('ERR_RATE_LIMITED', 'Account send quota exceeded', {
+        field: 'sendQuota.distinctRecipientsPerDay',
+        limit: distinctLimit,
+        windowSeconds: 86400,
+        usedInWindow: usage.distinctAliases,
+      });
+    }
+  }
+}
+
 export interface EvaluatePersonalElevationGuardrailsInput {
   readonly accountRole?: AccountRole | null;
   readonly targetMode: ElevationTargetMode;
@@ -863,11 +982,18 @@ function isElevationExpired(grant: Pick<ElevationGrant, 'expiresAt'>, nowMs: num
 function isAliasCoveredByElevationGrant(
   grant: Pick<ElevationGrant, 'targetMode' | 'aliasIds'>,
   alias: Pick<PolicyAliasRecord, 'id' | 'source'>,
+  accountWriteScope?: AccountWriteScope | null,
 ): boolean {
   if (grant.targetMode === 'whitelist') {
     return grant.aliasIds.includes(alias.id);
   }
-  return alias.source === 'owner';
+  if (alias.source === 'owner') {
+    return true;
+  }
+  return (
+    alias.source === 'auto' &&
+    normalizeAccountWriteScope(accountWriteScope ?? null) === 'known_chats'
+  );
 }
 
 /**
@@ -1274,17 +1400,18 @@ function selectActiveElevationGrant(params: {
   readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source'>;
   readonly action: ElevationAction;
   readonly nowMs: number;
+  readonly accountWriteScope?: AccountWriteScope | null;
 }):
   | { readonly found: true; readonly grant: ElevationGrant }
   | { readonly found: false; readonly matchedErrorCode: ErrorCode | null } {
-  const { grants, accountId, tokenId, alias, action, nowMs } = params;
+  const { grants, accountId, tokenId, alias, action, nowMs, accountWriteScope } = params;
 
   const matching = grants.filter(
     (g) =>
       g.accountId === accountId &&
       g.tokenId === tokenId &&
       g.actions.includes(action) &&
-      (alias === undefined || isAliasCoveredByElevationGrant(g, alias)),
+      (alias === undefined || isAliasCoveredByElevationGrant(g, alias, accountWriteScope)),
   );
 
   if (matching.length === 0) {
@@ -1465,6 +1592,33 @@ function resolveApprovalDecision(params: {
   return { initialStatus: 'pending_approval', approvalReason: 'default_policy' };
 }
 
+// Open path: taint is audit-only (never forces pending, never the reason);
+// media waits when mediaApproval is required, L2 always clamps to pending.
+function resolveOpenApprovalDecision(params: {
+  readonly action: OutboxAction;
+  readonly aliasType: AliasType;
+  readonly permissionTier: PolicyTokenRecord['permissionTier'];
+  readonly openApproval: AccountOpenApproval;
+  readonly mediaApproval: AccountMediaApproval;
+}): { readonly initialStatus: 'pending_approval' | 'queued'; readonly approvalReason?: OutboxApprovalReason } {
+  const pendingReason: OutboxApprovalReason =
+    params.action === 'send:media'
+      ? 'media_send'
+      : params.aliasType === 'group'
+        ? 'group_send'
+        : 'default_policy';
+  if (params.action === 'send:media' && params.mediaApproval === 'required') {
+    return { initialStatus: 'pending_approval', approvalReason: 'media_send' };
+  }
+  if (params.permissionTier === 'L2') {
+    return { initialStatus: 'pending_approval', approvalReason: pendingReason };
+  }
+  if (params.openApproval === 'required') {
+    return { initialStatus: 'pending_approval', approvalReason: pendingReason };
+  }
+  return { initialStatus: 'queued' };
+}
+
 /**
  * Pure fail-closed send policy evaluation covering `read-only`, `mandate-scoped`,
  * `group-allowlist` (including composition with `mandate-scoped`), `mandate.tokenIds[]`,
@@ -1507,8 +1661,20 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     });
   }
 
+  const accountWriteScope = normalizeAccountWriteScope(input.account.writeScope);
+  if (accountWriteScope === 'none') {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Account write scope is none and denies all outbound sends',
+    );
+  }
+  const effectiveWriteScope = resolveEffectiveWriteScope(input.account, input.token);
+  const openApproval = normalizeAccountOpenApproval(input.account.openApproval);
+  const mediaApproval = normalizeAccountMediaApproval(input.account.mediaApproval);
+
   let matchedMandate: Mandate | null = null;
   let matchedElevationGrant: ElevationGrant | null = null;
+  let openPath = false;
 
   if (profiles.includes('mandate-scoped')) {
     if (input.requestedMandateId !== undefined) {
@@ -1540,43 +1706,80 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
       }
 
       if (matchedMandate !== null) {
+        // Rate failure here rethrows and never falls through to grant/open.
         const rateUsed =
           input.mandateRateUsedInWindow ?? input.getMandateRateUsedInWindow?.(matchedMandate);
         assertMandateWithinRateLimit(matchedMandate, rateUsed);
-      } else if (
-        input.token.permissionTier === 'L4' &&
-        input.elevationGrants !== undefined &&
-        input.elevationGrants.length > 0
-      ) {
-        const grantSelection = selectActiveElevationGrant({
-          grants: input.elevationGrants,
-          accountId: input.account.id,
-          tokenId: input.token.id,
-          alias: input.alias,
-          action: input.action,
-          nowMs,
-        });
-        if (grantSelection.found) {
-          matchedElevationGrant = grantSelection.grant;
-          const rateUsed =
-            input.elevationRateUsedInWindow ??
-            input.getElevationRateUsedInWindow?.(matchedElevationGrant);
-          assertElevationWithinRateLimit(matchedElevationGrant, rateUsed);
-        } else if (
-          grantSelection.matchedErrorCode !== null &&
-          !(
-            mandateError instanceof GatewayError &&
-            (mandateError.code === 'ERR_MANDATE_BUDGET_EXCEEDED' ||
-              mandateError.code === 'ERR_MANDATE_EXPIRED' ||
-              mandateError.code === 'ERR_MANDATE_REVOKED')
-          )
-        ) {
-          throw new GatewayError(grantSelection.matchedErrorCode);
-        } else {
-          throw mandateError;
-        }
       } else {
-        throw mandateError;
+        let grantMatchedErrorCode: ErrorCode | null = null;
+        if (
+          input.token.permissionTier === 'L4' &&
+          input.elevationGrants !== undefined &&
+          input.elevationGrants.length > 0
+        ) {
+          const grantSelection = selectActiveElevationGrant({
+            grants: input.elevationGrants,
+            accountId: input.account.id,
+            tokenId: input.token.id,
+            alias: input.alias,
+            action: input.action,
+            nowMs,
+            accountWriteScope,
+          });
+          if (grantSelection.found) {
+            matchedElevationGrant = grantSelection.grant;
+            const rateUsed =
+              input.elevationRateUsedInWindow ??
+              input.getElevationRateUsedInWindow?.(matchedElevationGrant);
+            assertElevationWithinRateLimit(matchedElevationGrant, rateUsed);
+          } else {
+            grantMatchedErrorCode = grantSelection.matchedErrorCode;
+          }
+        }
+
+        if (matchedElevationGrant === null) {
+          // Open path (mandate-scoped only): alias ownership and blacklist were
+          // already enforced at Layer 0 above. Mandate budget failure blocks
+          // fall-through; expired/revoked/no-matching mandates may fall through.
+          const mandateBudgetBlocked =
+            mandateError instanceof GatewayError &&
+            mandateError.code === 'ERR_MANDATE_BUDGET_EXCEEDED';
+          const mandateMayFallThrough =
+            mandateError instanceof GatewayError &&
+            (mandateError.code === 'ERR_POLICY_DENIED' ||
+              mandateError.code === 'ERR_MANDATE_EXPIRED' ||
+              mandateError.code === 'ERR_MANDATE_REVOKED');
+          // A non-null token readAliasIds also bounds the open path; an
+          // out-of-scope alias gets the same denial as a no-mandate send.
+          const aliasInTokenReadScope =
+            input.token.readAliasIds == null || input.token.readAliasIds.includes(input.alias.id);
+          if (
+            !mandateBudgetBlocked &&
+            mandateMayFallThrough &&
+            aliasInTokenReadScope &&
+            effectiveWriteScope === 'known_chats'
+          ) {
+            if (openApproval === 'elevation') {
+              throw new GatewayError(
+                'ERR_POLICY_DENIED',
+                'Account openApproval is elevation and no elevation grant authorizes this send',
+              );
+            }
+            openPath = true;
+          } else if (
+            grantMatchedErrorCode !== null &&
+            !(
+              mandateError instanceof GatewayError &&
+              (mandateError.code === 'ERR_MANDATE_BUDGET_EXCEEDED' ||
+                mandateError.code === 'ERR_MANDATE_EXPIRED' ||
+                mandateError.code === 'ERR_MANDATE_REVOKED')
+            )
+          ) {
+            throw new GatewayError(grantMatchedErrorCode);
+          } else {
+            throw mandateError;
+          }
+        }
       }
     }
   }
@@ -1601,12 +1804,37 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
           targetMode: matchedElevationGrant.targetMode,
           approvalMode: matchedElevationGrant.approvalMode,
         })
-      : resolveApprovalDecision({
-          action: input.action,
-          aliasType: input.alias.type,
-          tainted,
-          approvalMode: effectiveApprovalMode,
-        });
+      : openPath
+        ? resolveOpenApprovalDecision({
+            action: input.action,
+            aliasType: input.alias.type,
+            permissionTier: input.token.permissionTier,
+            openApproval,
+            mediaApproval,
+          })
+        : resolveApprovalDecision({
+            action: input.action,
+            aliasType: input.alias.type,
+            tainted,
+            approvalMode: effectiveApprovalMode,
+          });
+
+  const authPath: OutboxAuthPath =
+    matchedMandate !== null
+      ? 'mandate'
+      : matchedElevationGrant !== null
+        ? 'elevation'
+        : openPath
+          ? 'open'
+          : 'policy';
+
+  // Account quota runs only after every authorization-path check above, so a
+  // denied send never surfaces ERR_RATE_LIMITED from this quota.
+  assertAccountWithinSendQuota({
+    sendQuota: input.account.sendQuota,
+    getAccountUsageInWindow: input.getAccountUsageInWindow,
+    targetAliasId: input.alias.id,
+  });
 
   return {
     allowed: true,
@@ -1614,6 +1842,7 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     ...(approval.approvalReason !== undefined ? { approvalReason: approval.approvalReason } : {}),
     mandateId: matchedMandate?.id ?? null,
     ...(matchedElevationGrant !== null ? { elevationGrantId: matchedElevationGrant.id } : {}),
+    authPath,
     tainted,
   };
 }
@@ -1635,6 +1864,16 @@ export function evaluateMediaStagePolicy(
   const profiles = resolveEffectiveProfiles(input.account, input.policy);
   assertProfilesValidAndWritable(profiles);
 
+  const accountWriteScope = normalizeAccountWriteScope(input.account.writeScope);
+  if (accountWriteScope === 'none') {
+    throw new GatewayError(
+      'ERR_POLICY_DENIED',
+      'Account write scope is none and denies media staging',
+    );
+  }
+  const effectiveWriteScope = resolveEffectiveWriteScope(input.account, input.token);
+  const openApproval = normalizeAccountOpenApproval(input.account.openApproval);
+
   if (profiles.includes('mandate-scoped') && input.mandates !== undefined) {
     try {
       selectActiveMandate({
@@ -1645,6 +1884,7 @@ export function evaluateMediaStagePolicy(
         nowMs,
       });
     } catch (mandateErr) {
+      let grantMatchedErrorCode: ErrorCode | null = null;
       if (
         input.token.permissionTier === 'L4' &&
         input.elevationGrants !== undefined &&
@@ -1656,13 +1896,27 @@ export function evaluateMediaStagePolicy(
           tokenId: input.token.id,
           action: 'send:media',
           nowMs,
+          accountWriteScope,
         });
         if (grantSelection.found) {
           return { allowed: true };
         }
-        if (grantSelection.matchedErrorCode !== null) {
-          throw new GatewayError(grantSelection.matchedErrorCode);
-        }
+        grantMatchedErrorCode = grantSelection.matchedErrorCode;
+      }
+      const mandateMayFallThrough =
+        mandateErr instanceof GatewayError &&
+        (mandateErr.code === 'ERR_POLICY_DENIED' ||
+          mandateErr.code === 'ERR_MANDATE_EXPIRED' ||
+          mandateErr.code === 'ERR_MANDATE_REVOKED');
+      if (
+        mandateMayFallThrough &&
+        effectiveWriteScope === 'known_chats' &&
+        openApproval !== 'elevation'
+      ) {
+        return { allowed: true };
+      }
+      if (grantMatchedErrorCode !== null) {
+        throw new GatewayError(grantMatchedErrorCode);
       }
       throw mandateErr;
     }
@@ -1817,8 +2071,12 @@ export function reevaluateOutboxAuthorization(
       'Token permission tier L2 requires explicit owner approval before dispatch',
     );
   }
+  // Open-path rows follow the open claim rule below; all other rows keep
+  // this L3/L4 owner-approval rule exactly (the L2 rule above is unchanged).
+  const isOpenPathRow = outbox.authPath === 'open';
   if (
     input.phase === 'claim' &&
+    !isOpenPathRow &&
     (token.permissionTier === 'L3' || token.permissionTier === 'L4') &&
     outbox.mandateId === null &&
     (outbox.elevationGrantId ?? null) === null &&
@@ -1866,6 +2124,25 @@ export function reevaluateOutboxAuthorization(
     return failReeval('ERR_POLICY_DENIED', 'Account policy is now read-only');
   }
 
+  let accountWriteScope: AccountWriteScope;
+  let openApproval: AccountOpenApproval = 'required';
+  let mediaApproval: AccountMediaApproval = 'required';
+  try {
+    accountWriteScope = normalizeAccountWriteScope(account.writeScope);
+    if (isOpenPathRow) {
+      openApproval = normalizeAccountOpenApproval(account.openApproval);
+      mediaApproval = normalizeAccountMediaApproval(account.mediaApproval);
+    }
+  } catch {
+    return failReeval('ERR_VALIDATION', 'Account write axes are invalid');
+  }
+  if (accountWriteScope === 'none') {
+    return failReeval(
+      'ERR_POLICY_DENIED',
+      'Account write scope is none and denies all outbound sends',
+    );
+  }
+
   if (profiles.includes('group-allowlist')) {
     if (alias.type !== 'group' || !alias.allowlisted) {
       return failReeval('ERR_POLICY_DENIED', 'Target group alias is no longer allowlisted');
@@ -1881,7 +2158,12 @@ export function reevaluateOutboxAuthorization(
   }
 
   const requiresMandate = profiles.includes('mandate-scoped');
-  if (requiresMandate && outbox.mandateId === null && elevationGrantId === null) {
+  if (
+    requiresMandate &&
+    !isOpenPathRow &&
+    outbox.mandateId === null &&
+    elevationGrantId === null
+  ) {
     return failReeval('ERR_POLICY_DENIED', 'Account policy now requires a bound mandate');
   }
 
@@ -1940,7 +2222,7 @@ export function reevaluateOutboxAuthorization(
     if (elevationGrant.tokenId !== token.id) {
       return failReeval('ERR_POLICY_DENIED', 'Token is not bound to elevation grant');
     }
-    if (!isAliasCoveredByElevationGrant(elevationGrant, alias)) {
+    if (!isAliasCoveredByElevationGrant(elevationGrant, alias, accountWriteScope)) {
       return failReeval('ERR_POLICY_DENIED', 'Alias is not covered by elevation grant');
     }
     if (!elevationGrant.actions.includes(outbox.action)) {
@@ -1991,6 +2273,70 @@ export function reevaluateOutboxAuthorization(
           'Elevation grant rolling rate limit reached; deferring claim without cancelling',
         );
       }
+    }
+  }
+
+  if (isOpenPathRow) {
+    // Repeat the open-path check against current axes, ceiling and profile.
+    // Alias ownership/blacklist/self-chat were already re-checked above.
+    let effectiveWriteScope: AccountWriteScope;
+    try {
+      effectiveWriteScope = resolveEffectiveWriteScope(account, token);
+    } catch {
+      return failReeval('ERR_VALIDATION', 'Account write axes are invalid');
+    }
+    if (
+      !profiles.includes('mandate-scoped') ||
+      effectiveWriteScope !== 'known_chats' ||
+      alias.accountId !== account.id
+    ) {
+      return failReeval(
+        'ERR_POLICY_DENIED',
+        'Open-path row no longer qualifies under current account axes',
+      );
+    }
+    if (token.readAliasIds != null && !token.readAliasIds.includes(alias.id)) {
+      return failReeval(
+        'ERR_POLICY_DENIED',
+        'Open-path row alias is no longer within the token read alias scope',
+      );
+    }
+    if (input.phase === 'claim' && !hasOwnerApproval) {
+      if (openApproval !== 'auto') {
+        return failReeval(
+          'ERR_POLICY_DENIED',
+          'Open-path row requires owner approval under current openApproval',
+        );
+      }
+      if (outbox.action === 'send:media' && mediaApproval !== 'auto') {
+        return failReeval(
+          'ERR_POLICY_DENIED',
+          'Open-path media row requires owner approval under current mediaApproval',
+        );
+      }
+    }
+  }
+
+  // Account quota re-check at claim (all paths): exhausted quota defers the
+  // row (skip, stays queued) rather than cancelling it. Denials above win.
+  if (input.phase === 'claim') {
+    try {
+      assertAccountWithinSendQuota({
+        sendQuota: account.sendQuota,
+        getAccountUsageInWindow: input.getAccountUsageInWindow,
+        targetAliasId: alias.id,
+        excludeOutboxId: outbox.id,
+      });
+    } catch (err) {
+      if (err instanceof GatewayError && err.code === 'ERR_RATE_LIMITED') {
+        return deferReevalRateLimited(
+          'Account send quota reached; deferring claim without cancelling',
+        );
+      }
+      if (err instanceof GatewayError) {
+        return failReeval(err.code, err.message);
+      }
+      throw err;
     }
   }
 

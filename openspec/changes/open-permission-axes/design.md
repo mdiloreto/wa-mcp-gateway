@@ -36,7 +36,7 @@ Alternative considered: reuse `policy.approvalDefault` for the open path. Reject
 1. Layer 0, blacklist, scope and tier checks as today. `writeScope = none` denies here.
 2. A matching active mandate authorizes the send with that mandate's approval mode, rate and budget. This is unchanged and independent of the account axes.
 3. No mandate: an elevation grant that covers the alias authorizes the send as today. Coverage of `auto_` aliases is added only when `account.writeScope = known_chats`.
-4. No mandate and no grant, and `effectiveWriteScope = known_chats`: the open path. The alias must belong to the account and must not be write-blacklisted. `openApproval = auto` queues, `required` creates `pending_approval`, `elevation` denies (a grant is then the only route).
+4. No mandate and no grant, and `effectiveWriteScope = known_chats`: the open path. The alias must belong to the account and must not be write-blacklisted, and when the token has a non-null `readAliasIds` the alias must be listed in it. `openApproval = auto` queues, `required` creates `pending_approval`, `elevation` denies (a grant is then the only route).
 5. Otherwise deny with `ERR_POLICY_DENIED` as today.
 
 On every path the L2 clamp to `pending_approval` stays. On the open path a media send with `mediaApproval = required` goes to `pending_approval`.
