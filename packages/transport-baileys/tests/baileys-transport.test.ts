@@ -991,6 +991,89 @@ describe('BaileysAccountTransport', () => {
     expect(await transport.queryOutboxSeen('out-wipe-1')).toEqual({ seen: false, tombstoned: false });
   });
 
+  it.each([
+    ['audio/ogg; codecs=opus', 'audio/ogg'],
+    [' Audio/OGG ; CODECS = Opus ', 'audio/ogg'],
+    ['audio/ogg; codecs=vorbis', 'audio/ogg; codecs=vorbis'],
+    ['audio/ogg; codecs=opus; extra=1', 'audio/ogg; codecs=opus; extra=1'],
+  ])('downloads voice notes with MIME %s as %s', async (mimetype, expected) => {
+    const fakeSocket = createFakeSocket();
+    const bytes = Buffer.from('OggS-test');
+    const transport = await BaileysAccountTransport.create({
+      authDir: await makeTempDir(),
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+      downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+    });
+    transports.push(transport);
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const remoteJid = '15551234567@s.whatsapp.net';
+    const messageId = 'IN-VOICE-1';
+    fakeSocket.emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        {
+          key: { id: messageId, remoteJid, fromMe: false },
+          message: { audioMessage: { mimetype, ptt: true, fileLength: bytes.length } },
+        },
+      ],
+    });
+    const downloaded = await transport.downloadMedia({ messageId, remoteJid, maxBytes: 1024 });
+    expect(downloaded.mimeType).toBe(expected);
+    expect(downloaded.fileName).toBe('media.ogg');
+    expect(downloaded.sha256).toBe(sha256Hex(bytes));
+  });
+
+  it('uses only an unambiguous DM phone/LID pair on a media cache miss', async () => {
+    const fakeSocket = createFakeSocket();
+    const downloadMediaStream = vi.fn((msg: WAMessage) =>
+      Promise.resolve(streamFromChunks([Buffer.from(msg.key.remoteJid ?? '')])),
+    );
+    const transport = await BaileysAccountTransport.create({
+      authDir: await makeTempDir(),
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+      downloadMediaStream,
+    });
+    transports.push(transport);
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+    const pn = '15551234567@s.whatsapp.net';
+    const lid = '12345678@lid';
+    const cache = (id: string, remoteJid: string, remoteJidAlt: string, fromMe = false) => {
+      transport.cacheInboundMessageForLookup({
+        key: { id, remoteJid, remoteJidAlt, fromMe },
+        message: { audioMessage: { mimetype: 'audio/ogg', ptt: true } },
+      });
+    };
+    const download = (messageId: string, remoteJid = pn) =>
+      transport.downloadMedia({ messageId, remoteJid, maxBytes: 1024 });
+
+    cache('group', '123@g.us', pn);
+    cache('self', lid, pn, true);
+    cache('invalid', lid, ' ' + pn);
+    cache('unrelated', '15557654321@s.whatsapp.net', pn);
+    cache('voice', lid, '15551234567:4@s.whatsapp.net');
+    for (const id of ['group', 'self', 'invalid', 'unrelated', 'unknown']) {
+      await expect(download(id)).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+    }
+    await expect(download('voice', '15557654321@s.whatsapp.net')).rejects.toMatchObject({
+      code: 'ERR_NOT_FOUND',
+    });
+    expect(downloadMediaStream).not.toHaveBeenCalled();
+    expect((await download('voice')).sha256).toBe(sha256Hex(Buffer.from(lid)));
+    cache('voice', '87654321@lid', pn);
+    await expect(download('voice')).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+    cache('voice', pn, lid);
+    expect((await download('voice')).sha256).toBe(sha256Hex(Buffer.from(pn)));
+    cache('reverse', pn, lid);
+    expect((await download('reverse', lid)).sha256).toBe(sha256Hex(Buffer.from(pn)));
+  });
+
   it('verifies SHA-256 on blobStream upload, downloads media on demand via fetchAgent, and handles best-effort menu replies', async () => {
     const authDir = await makeTempDir();
     const fakeSocket = createFakeSocket();

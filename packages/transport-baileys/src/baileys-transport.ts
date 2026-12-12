@@ -819,7 +819,9 @@ export class BaileysAccountTransport implements AccountTransport {
       throw new GatewayError('ERR_TRANSPORT_DISCONNECTED');
     }
 
-    const cachedMessage = this.inboundMessageCache.get(makeCacheKey(req.remoteJid, req.messageId));
+    const cachedMessage =
+      this.inboundMessageCache.get(makeCacheKey(req.remoteJid, req.messageId)) ??
+      this.findMediaByAlternateJid(req.remoteJid, req.messageId);
     if (cachedMessage === undefined) {
       throw new GatewayError('ERR_NOT_FOUND', 'Media message not found in transport cache');
     }
@@ -865,7 +867,10 @@ export class BaileysAccountTransport implements AccountTransport {
     }
 
     const combined = Buffer.concat(chunks, totalBytes);
-    const mimeType = descriptor.mimeType ?? 'application/octet-stream';
+    const declared = descriptor.mimeType ?? 'application/octet-stream';
+    const mimeType = /^audio\/ogg[ \t]*;[ \t]*codecs[ \t]*=[ \t]*opus$/i.test(declared.trim())
+      ? 'audio/ogg'
+      : declared;
     const fileName = descriptor.fileName ?? `media.${defaultExtensionForMime(mimeType)}`;
 
     return {
@@ -1040,6 +1045,35 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       this.inboundMessageCache.delete(oldestKey);
     }
+  }
+
+  private findMediaByAlternateJid(remoteJid: string, messageId: string): WAMessage | undefined {
+    // The broker addresses a DM by its registered alias, which may use the other PN/LID.
+    const target = tryNormalizeJid(remoteJid);
+    if (!target) {
+      return undefined;
+    }
+    const kind = getJidKind(target);
+    if (kind !== 'pn' && kind !== 'lid') {
+      return undefined;
+    }
+    const pairedKind = kind === 'pn' ? 'lid' : 'pn';
+    let match: WAMessage | undefined;
+    for (const msg of this.inboundMessageCache.values()) {
+      const { id, fromMe, remoteJidAlt } = msg.key;
+      if (id !== messageId || fromMe || typeof remoteJidAlt !== 'string' || /\s/.test(remoteJidAlt)) {
+        continue;
+      }
+      const primary = tryNormalizeJid(msg.key.remoteJid);
+      if (!primary || getJidKind(primary) !== pairedKind || tryNormalizeJid(remoteJidAlt) !== target) {
+        continue;
+      }
+      if (match) {
+        return undefined;
+      }
+      match = msg;
+    }
+    return match;
   }
 
   private assertNotClosed(): void {
