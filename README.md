@@ -309,6 +309,8 @@ bearer_token_env_var = "WA_MCP_TOKEN"
 
 > **Tip**: Set your MCP client tool-call timeout to at least **60 seconds** when calling `wa_messages_wait` (which supports up to `45s` of server-side long polling).
 
+**Optional — Install the bundled Agent Skill ([`skills/wa-mcp-gateway/SKILL.md`](skills/wa-mcp-gateway/SKILL.md)):** Teach OpenCode, Claude Code, Codex CLI, Cursor, or Hermes to configure accounts, aliases, `L0`–`L4` tiers, mandates, and JIT elevation grants with human Passkey/TOTP step-up hand-off by symlinking or copying `skills/wa-mcp-gateway/` into `~/.config/opencode/skills/`, `~/.claude/skills/`, or `~/.agents/skills/` (see [`docs/mcp-clients.md`](docs/mcp-clients.md#7-bundled-agent-skill-skillswa-mcp-gateway)).
+
 ### Step 5: Example End-to-End Agent Workflow
 
 When a send requires approval, the broker holds it in the outbox until the owner approves and authorization is rechecked.
@@ -364,6 +366,7 @@ sequenceDiagram
 | [`docs/security-model.md`](docs/security-model.md) | Threat model, trust planes, fail-closed policy profiles, lethal-trifecta taint, self-chat drop, secret tripwire & honest PDF/DLP limitations, shared-OS-user `stdio` caveats |
 | [`docs/owner-cli.md`](docs/owner-cli.md) | Full `wa-owner` CLI reference (`init`, `stepup`, `account`, `alias`, `policy`, `mandate`, `token`, `outbox`, `media`, `audit`, `backup`, `doctor`) |
 | [`docs/mcp-clients.md`](docs/mcp-clients.md) | Copy-paste Streamable HTTP and `stdio` bridge configs for Claude Code, Codex CLI, OpenCode, and Hermes |
+| [`skills/wa-mcp-gateway/SKILL.md`](skills/wa-mcp-gateway/SKILL.md) | Portable agent skill for configuring accounts, aliases, `L0`–`L4` tiers, mandates, JIT elevations, and human Passkey/TOTP step-up flows (with Mermaid diagrams & `wa-owner` recipes) |
 | [`docs/contracts.md`](docs/contracts.md) | Pure Zod v4 `z.strictObject` schemas, 28-code error registry, V1.1 agent-mesh contracts, 11-state outbox matrix, Transport RPC binary framing, Broker Agent HTTP API v1, and `AccountTransport` contract |
 | [`docs/sandbox-deployment.md`](docs/sandbox-deployment.md) | Docker Engine >= 28 hardening & CI verification suite, dedicated agent OS user setup, verified `sbx v0.47+` microVM end-to-end packaging, secret rotation, and `VACUUM INTO` backup/restore |
 | [`docs/desktop-setup.md`](docs/desktop-setup.md) | Cross-platform Docker Desktop profile (`deploy/desktop/compose.desktop.yaml`) for macOS/Windows/Linux, Desktop vs Hardened security tradeoffs, opt-in Owner HTTP Bridge pairing, `wa-owner doctor --profile desktop`, `bot` vs `personal` roles, `group create`, and `chats list` |

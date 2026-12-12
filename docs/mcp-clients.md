@@ -214,3 +214,22 @@ mcp_servers:
 | `wa_media_stage` | `media:stage` | Max `4 MiB` decoded (`ERR_MEDIA_TOO_LARGE` / `HTTP 422`); safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`, `video/mp4`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`). |
 | `wa_media_download` | `media:download` | Policy- and `readAliasIds`-gated (oracle-free `ERR_FORBIDDEN`); content verified, up to `16 MiB` for inbound Ogg audio (including WhatsApp Opus notes) and `4 MiB` otherwise, durably taints token. |
 | `wa_outbox_cancel` | `outbox:cancel` | Atomically cancels only `pending_approval` or `queued` outbox items. |
+
+---
+
+## 7. Bundled Agent Skill (`skills/wa-mcp-gateway`)
+
+This repository ships a portable, zero-PII agent skill at [`skills/wa-mcp-gateway/SKILL.md`](../skills/wa-mcp-gateway/SKILL.md) (with architecture diagrams and CLI recipes in [`skills/wa-mcp-gateway/references/permissions-and-elevations.md`](../skills/wa-mcp-gateway/references/permissions-and-elevations.md)). Installing it teaches your coding or assistant agent (OpenCode, Claude Code, Codex CLI, Cursor, Hermes, etc.) to inspect accounts/aliases/mandates/step-up factors, choose safely between JIT elevation grants (`L4`, 5–60 min), bound mandates (up to 90 days), and send-only `L3` scheduled tokens, drive `wa-owner` / `wa-owner batch` with human Passkey/TOTP step-up hand-off, and verify outbox delivery.
+
+Symlink (or copy) the skill directory into your client's skills folder:
+
+```bash
+# OpenCode
+ln -s /path/to/wa-mcp-gateway/skills/wa-mcp-gateway ~/.config/opencode/skills/wa-mcp-gateway
+
+# Claude Code
+ln -s /path/to/wa-mcp-gateway/skills/wa-mcp-gateway ~/.claude/skills/wa-mcp-gateway
+
+# Codex CLI / generic Agent Skills directory
+ln -s /path/to/wa-mcp-gateway/skills/wa-mcp-gateway ~/.agents/skills/wa-mcp-gateway
+```
