@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -250,6 +250,52 @@ afterEach(() => {
 });
 
 describe('audit-public-release', () => {
+  it('reports PII locations and rules without logging the matched text', () => {
+    const repoDir = createCleanFixtureRepo();
+    const personalPath = ['/Users', 'fixture', 'private'].join('/');
+    writeRepoFile(repoDir, 'notes.txt', `line one\n${personalPath}\n`);
+    const result = spawnSync(process.execPath, [resolve(REPO_ROOT, 'scripts/check-pii.mjs')], {
+      cwd: repoDir,
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('notes.txt:2 [personal-home-path]');
+    expect(result.stdout + result.stderr).not.toContain('fixture');
+  });
+
+  it('flags npm registry credentials without returning their values', async () => {
+    const { runPublicReleaseAudit } = await loadAuditModule();
+    const repoDir = createCleanFixtureRepo();
+    const config = ['_authToken', '_password', '_auth']
+      .map((key) => `//registry.example.invalid/npm/:${key} = private-value`);
+    writeRepoFile(repoDir, '.npmrc', config.join('\n'));
+    const { findings } = runPublicReleaseAudit(repoDir).history;
+    expect(findings.map((f) => f.ruleId)).toEqual(Array(3).fill('npm-registry-auth'));
+    expect(JSON.stringify(findings)).not.toContain('private-value');
+  });
+
+  it('requires full SHA pins for external actions and reusable workflows only', async () => {
+    const { auditWorkflowPermissions } = await loadAuditModule();
+    const repoDir = createCleanFixtureRepo();
+    const workflow = [
+      VALID_WORKFLOW_YML,
+      '      - uses: ./local',
+      `      - uses: "org/action@${'a'.repeat(40)}" # v1`,
+      `      - { uses: org/action@${'b'.repeat(40)} }`,
+    ].join('\n');
+    writeRepoFile(repoDir, '.github/workflows/ci.yml', workflow);
+    expect(auditWorkflowPermissions(repoDir).ok).toBe(true);
+    const unpinned = [
+      workflow,
+      "      - uses: 'org/action@v1'",
+      '      - { name: Checkout, uses: org/action@main }',
+      '  check:',
+      '    uses: org/repo/.github/workflows/check.yml@abcdef0',
+    ].join('\n');
+    writeRepoFile(repoDir, '.github/workflows/ci.yml', unpinned);
+    expect(auditWorkflowPermissions(repoDir).errors).toHaveLength(3);
+  });
+
   it('passes on a clean repository with valid governance, least-privilege workflows, and pinned Dockerfile', async () => {
     const { runPublicReleaseAudit } = await loadAuditModule();
     const repoDir = createCleanFixtureRepo();

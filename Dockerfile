@@ -103,7 +103,8 @@ RUN rm -f \
       /app/node_modules/@wa-mcp-gateway/owner-cli \
     && mkdir -p /var/lib/wa-gateway/data /var/lib/wa-gateway/blobs /var/lib/wa-gateway/backups /run/wa-gateway \
     && chown -R 10001:10001 /var/lib/wa-gateway /run/wa-gateway \
-    && chmod 1777 /var/lib/wa-gateway/data /var/lib/wa-gateway/blobs /var/lib/wa-gateway/backups /run/wa-gateway
+    && chmod 0700 /run/wa-gateway \
+    && chmod 1777 /var/lib/wa-gateway/data /var/lib/wa-gateway/blobs /var/lib/wa-gateway/backups
 
 USER 10001:10001
 
@@ -171,6 +172,8 @@ CMD ["node", "/app/apps/egress-proxy/dist/main.js"]
 # Target 4: mcp-server (zero-trust stateless Streamable HTTP MCP server)
 # ---------------------------------------------------------------------------
 FROM base AS mcp-server
+
+ENV MCP_LISTEN_HOST=0.0.0.0
 
 COPY --from=deps-mcp-server /app/package.json ./package.json
 COPY --from=deps-mcp-server /app/node_modules ./node_modules
