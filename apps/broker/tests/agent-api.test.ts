@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import {
   AGENT_API_V1_PATHS,
   GATEWAY_CAPABILITIES,
+  MAX_AGENT_AUDIO_DOWNLOAD_BYTES,
+  MAX_AGENT_MEDIA_BYTES,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
@@ -11,6 +13,7 @@ import {
   createTestBroker,
   createValidPngBytes,
   ownerUnixRequest,
+  type FakeSlotHandlers,
   type FakeSlotRpcClient,
   type TestBrokerHarness,
 } from './helpers.js';
@@ -75,18 +78,18 @@ async function agentFetch(
 describe('Broker Agent HTTP API v1', () => {
   const harnesses: TestBrokerHarness[] = [];
 
-  async function setupAgentWorld(): Promise<AgentSetup> {
+  async function setupAgentWorld(onDownloadMedia?: FakeSlotHandlers['onDownloadMedia']): Promise<AgentSetup> {
     const h = await createTestBroker();
     harnesses.push(h);
     await h.initPassphrase();
 
     const pngBytes = createValidPngBytes(1_024);
     const slot1 = await h.connectSlot('slot-1', {
-      onDownloadMedia: () => ({
+      onDownloadMedia: onDownloadMedia ?? (() => ({
         bytes: pngBytes,
         mimeType: 'image/png',
         fileName: 'photo.png',
-      }),
+      })),
     });
     await h.connectSlot('slot-2');
 
@@ -201,6 +204,40 @@ describe('Broker Agent HTTP API v1', () => {
       pngBytes,
     };
   }
+
+  it('streams large inbound Ogg notes over slot RPC and rechecks the returned MIME', async () => {
+    const limits = new Map<string, number>();
+    const { harness: h, slot1, fullToken } = await setupAgentWorld(({ messageId, maxBytes }) => {
+      limits.set(messageId, maxBytes);
+      const spoof = messageId === 'spoof';
+      const bytes = Buffer.alloc(Math.min(maxBytes, MAX_AGENT_MEDIA_BYTES + 1));
+      bytes.write(spoof ? '%PDF-' : 'OggS');
+      return { bytes, mimeType: spoof ? 'application/pdf' : 'audio/ogg', fileName: 'clip.ogg' };
+    });
+    for (const messageId of ['voice', 'spoof', 'outbound', 'other']) {
+      slot1.emitEvent({
+        type: 'event', slotId: 'slot-1', event: 'inboundMessage', timestamp: new Date().toISOString(),
+        payload: {
+          messageId, remoteJid: '15552223333@s.whatsapp.net', fromMe: messageId === 'outbound',
+          timestamp: new Date().toISOString(), fields: sanitizeUntrustedInboundFields({}),
+          hasMedia: true, mediaMimeType: messageId === 'other' ? 'image/png' : 'audio/ogg; codecs=opus',
+          mediaSizeBytes: MAX_AGENT_MEDIA_BYTES + 1,
+        },
+      });
+      await waitFor(() => h.broker.store.messages.getByMessageId('acct-1', messageId) !== null, messageId);
+      const dl = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.mediaDownload, fullToken, {
+        accountId: 'acct-1', messageId,
+      });
+      const extended = messageId === 'voice' || messageId === 'spoof';
+      expect(limits.get(messageId)).toBe(extended ? MAX_AGENT_AUDIO_DOWNLOAD_BYTES : MAX_AGENT_MEDIA_BYTES);
+      if (messageId === 'voice') {
+        expect(dl.status).toBe(200);
+        expect(dl.body).toMatchObject({ mimeType: 'audio/ogg', sizeBytes: MAX_AGENT_MEDIA_BYTES + 1 });
+      } else if (messageId === 'spoof') {
+        expect(dl.body).toMatchObject({ code: 'ERR_MEDIA_TOO_LARGE' });
+      }
+    }
+  });
 
   afterEach(async () => {
     while (harnesses.length > 0) {

@@ -10,6 +10,7 @@ import {
   ErrorEnvelopeSchema,
   GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
+  MAX_AGENT_AUDIO_DOWNLOAD_BYTES,
   MAX_AGENT_MEDIA_BYTES,
   MAX_MCP_RAW_BODY_BYTES,
   MCP_TOOL_NAMES,
@@ -782,6 +783,31 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
   });
 
   describe('wa_media_download and remaining canonical tools', () => {
+    it('downloads a 16 MiB Ogg note through MCP and rejects one byte over', async () => {
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      const bytes = Buffer.alloc(MAX_AGENT_AUDIO_DOWNLOAD_BYTES + 1);
+      bytes.write('OggS');
+      const download = (size: number) => {
+        fakeBroker.inboundMedia.set('voice', {
+          messageId: 'voice', accountId: 'acct-a', mimeType: 'audio/ogg',
+          fileName: 'voice.ogg', bytes: bytes.subarray(0, size),
+        });
+        return client.callTool({
+          name: 'wa_media_download', arguments: { accountId: 'acct-a', messageId: 'voice' },
+        });
+      };
+      try {
+        const ok = await download(MAX_AGENT_AUDIO_DOWNLOAD_BYTES);
+        expect(ok.isError).not.toBe(true);
+        const body = ok.structuredContent as { contentBase64: string };
+        expect(Buffer.from(body.contentBase64, 'base64').equals(bytes.subarray(0, -1))).toBe(true);
+        const over = await download(MAX_AGENT_AUDIO_DOWNLOAD_BYTES + 1);
+        expect(parseToolErrorEnvelope(over as never).code).toBe('ERR_MEDIA_TOO_LARGE');
+      } finally {
+        await client.close();
+      }
+    });
+
     it('supports policy-gated wa_media_download with durable taint, denies unauthorized scope, and rejects > 4 MiB', async () => {
       const pdfBytes = makePdfBuffer(1024);
       const pdfSha = createHash('sha256').update(pdfBytes).digest('hex');

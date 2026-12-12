@@ -332,18 +332,37 @@ export function isSelfChatJid(candidateJid: string, selfIdentities: SelfChatIden
   return false;
 }
 
+export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 export const ALLOWED_MEDIA_MIME_TYPES = [
   'application/pdf',
   'image/png',
   'image/jpeg',
   'image/webp',
   'audio/ogg',
+  'video/mp4',
+  DOCX_MIME,
+  XLSX_MIME,
 ] as const;
 
 export const AllowedMediaMimeTypeSchema = z.enum(ALLOWED_MEDIA_MIME_TYPES);
 export type AllowedMediaMimeType = z.infer<typeof AllowedMediaMimeTypeSchema>;
 
 export const MAX_AGENT_MEDIA_BYTES = 4 * 1024 * 1024;
+export const MAX_AGENT_AUDIO_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+
+export function normalizeDownloadMime(mime: string): string {
+  return /^audio\/ogg(?:[ \t]*;[ \t]*codecs[ \t]*=[ \t]*opus)?$/i.test(mime.trim())
+    ? 'audio/ogg'
+    : mime;
+}
+
+export function agentDownloadByteCap(mime: string): number {
+  return normalizeDownloadMime(mime) === 'audio/ogg'
+    ? MAX_AGENT_AUDIO_DOWNLOAD_BYTES
+    : MAX_AGENT_MEDIA_BYTES;
+}
+
 export const MAX_OWNER_MEDIA_BYTES = 64 * 1024 * 1024;
 export const MAX_MCP_RAW_BODY_BYTES = 6 * 1024 * 1024;
 export const MAX_WAIT_TIMEOUT_SECONDS = 45;

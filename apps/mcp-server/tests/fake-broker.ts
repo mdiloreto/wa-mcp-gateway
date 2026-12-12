@@ -5,6 +5,7 @@ import {
   AGENT_API_V1_PATHS,
   GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
+  agentDownloadByteCap,
   hasScopeForTool,
   MAX_AGENT_MEDIA_BYTES,
   resolveRequestedAliasFilter,
@@ -765,12 +766,13 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
           writeError(res, new GatewayError('ERR_NOT_FOUND', 'Inbound media not found'));
           return;
         }
-        if (item.bytes.byteLength > MAX_AGENT_MEDIA_BYTES) {
+        const maxBytes = agentDownloadByteCap(item.mimeType);
+        if (item.bytes.byteLength > maxBytes) {
           writeError(
             res,
             new GatewayError(
               'ERR_MEDIA_TOO_LARGE',
-              `Inbound media exceeds ${MAX_AGENT_MEDIA_BYTES} bytes`,
+              `Inbound media exceeds ${maxBytes} bytes`,
             ),
           );
           return;

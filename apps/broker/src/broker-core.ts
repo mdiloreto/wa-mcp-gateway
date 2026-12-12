@@ -25,6 +25,8 @@ import {
   PERMISSION_TIER_RANK,
   QUOTED_MESSAGE_ID_REGEX,
   TokenScopeSchema,
+  agentDownloadByteCap,
+  normalizeDownloadMime,
   canonicalSha256Hex,
   computeMandateExpiringSoon,
   computeMandateLowBudget,
@@ -5977,15 +5979,19 @@ export class BrokerCore {
       throw new GatewayError('ERR_SLOT_OFFLINE', `Slot '${account.slotId}' is offline`);
     }
 
+    const maxBytes = message.direction === 'inbound'
+      ? agentDownloadByteCap(message.media.mimeType)
+      : MAX_AGENT_MEDIA_BYTES;
     const downloaded = await this.slotRpc.downloadMedia(account.slotId, {
       messageId: input.messageId,
       remoteJid: alias.jid,
-      maxBytes: MAX_AGENT_MEDIA_BYTES,
+      maxBytes,
     });
 
     const validated = validateMediaBytes({
       bytes: downloaded.bytes,
-      declaredMimeType: downloaded.mimeType,
+      declaredMimeType: normalizeDownloadMime(downloaded.mimeType),
+      maxBytes: Math.min(maxBytes, agentDownloadByteCap(downloaded.mimeType)),
       actor: 'agent',
     });
 

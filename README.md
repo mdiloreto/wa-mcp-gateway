@@ -120,8 +120,8 @@ Every tool input and output schema is built with pure Zod v4 `z.strictObject` (`
 | `wa_send_text` | `send:text` | `accountId`, `aliasId`, `text`, `idempotencyKey`, `quotedMessageId?`, `mandateId?` | Submits an idempotent text message (`<= 4096` chars) through policy, rolling rate limit, secret tripwire, and durable outbox; returns canonical `messageId` once claimed/dispatched. |
 | `wa_send_media` | `send:media` | `accountId`, `aliasId`, `mediaRef`, `idempotencyKey`, `caption?`, `mandateId?` | Submits an idempotent media message referencing a caller-owned `mediaRef` (returns canonical `messageId` once claimed/dispatched). Defaults to `pending_approval`. |
 | `wa_menu_reply` | `send:menu` | `accountId`, `aliasId`, `targetMessageId`, `selectedOptionId`, `idempotencyKey`, `selectedText?`, `mandateId?` | Best-effort reply to an interactive menu message (`ERR_UNSUPPORTED_OPERATION` fallback if unsupported; returns canonical `messageId` once claimed/dispatched). |
-| `wa_media_stage` | `media:stage` | `accountId`, `mimeType`, `fileName`, `contentBase64` | Stages outbound media (`<= 4 MiB` decoded, safe MIME + magic-byte check, JPEG/WebP EXIF strip) into an opaque content-addressed `mediaRef`. |
-| `wa_media_download` | `media:download` | `accountId`, `messageId` | Downloads policy- and `readAliasIds`-authorized inbound media (`<= 4 MiB` decoded, magic-byte verified, oracle-free `ERR_FORBIDDEN`). Durably taints the caller token. |
+| `wa_media_stage` | `media:stage` | `accountId`, `mimeType`, `fileName`, `contentBase64` | Stages outbound media (`<= 4 MiB` decoded, verified PDF, PNG, JPEG, WebP, Ogg audio, MP4 video, DOCX or XLSX, JPEG/WebP EXIF strip) into an opaque content-addressed `mediaRef`. |
+| `wa_media_download` | `media:download` | `accountId`, `messageId` | Downloads policy- and `readAliasIds`-authorized inbound media (`16 MiB` for Ogg audio and `4 MiB` otherwise, content verified, oracle-free `ERR_FORBIDDEN`). Durably taints the caller token. |
 | `wa_outbox_cancel` | `outbox:cancel` | `accountId`, `outboxId` | Atomically cancels an outbox item if it is still `pending_approval` or `queued` (refunding mandate budget). |
 
 ---

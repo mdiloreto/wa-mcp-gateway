@@ -92,7 +92,26 @@ Outbound text, captions, and filenames SHALL be scanned for high-signal secret p
 - **THEN** evaluation blocks the send with `ERR_SECRET_TRIPWIRE` and logs the matched rule ID without storing the secret value
 
 ### Requirement: Strict media magic-byte, MIME allowlist, and size validation
-Media staging MUST validate magic bytes against `application/pdf`, `image/png`, `image/jpeg`, `image/webp`, and `audio/ogg`, MUST reject `text/plain` (`ERR_MEDIA_INVALID`), MUST enforce decoded caps (≤ 4 MiB agent inline, ≤ 64 MiB owner → `ERR_MEDIA_TOO_LARGE`), and MUST default media sends to `pending_approval`.
+Staging and downloads MUST match the declared MIME to PDF, PNG, JPEG, WebP or Ogg audio signatures or MP4 video, DOCX or XLSX container structure. Unsupported or mismatched media MUST fail with `ERR_MEDIA_INVALID`. Staging MUST enforce decoded limits of 4 MiB for agents and 64 MiB for owners (`ERR_MEDIA_TOO_LARGE`), including Ogg audio. Media sends MUST default to `pending_approval`.
+
+#### Scenario: File signatures match the declared MIME
+- **WHEN** the declared type is `application/pdf`, `image/png`, `image/jpeg`, `image/webp` or `audio/ogg`
+- **THEN** the corresponding file signature is required
+
+#### Scenario: MP4 validation requires a video track and media data
+- **WHEN** a file declared as `video/mp4` has a supported MP4 brand in its initial `ftyp` box, a `vide` handler under `moov/trak/mdia/hdlr`, and a nonempty `mdat` box
+- **THEN** the file passes container validation
+- **AND** an audio-only track, a standalone `ftyp` header or a truncated box fails with `ERR_MEDIA_INVALID`
+
+#### Scenario: DOCX and XLSX require matching non-macro Office packages
+- **WHEN** a standard ZIP package contains `_rels/.rels` and a matching main part (`word/document.xml` for DOCX or `xl/workbook.xml` for XLSX) with the corresponding non-macro override in `[Content_Types].xml`
+- **AND** the declared MIME matches DOCX (`application/vnd.openxmlformats-officedocument.wordprocessingml.document`) or XLSX (`application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`) respectively
+- **THEN** it passes container validation within the limits of 4,096 entries, 128 MiB declared expanded size and 256 KiB expanded manifest size
+- **AND** a generic ZIP, mismatched main part, VBA project, macro-enabled declaration, encrypted entry or unsafe path fails with `ERR_MEDIA_INVALID`
+
+#### Scenario: The inbound voice note exception leaves staging limits unchanged
+- **WHEN** an agent stages an Ogg audio file containing 4,194,305 decoded bytes
+- **THEN** staging fails with `ERR_MEDIA_TOO_LARGE`
 
 #### Scenario: Spoofed MIME or text/plain fails magic-byte validation
 - **WHEN** an agent or owner stages `text/plain` or plaintext bytes claiming `application/pdf`
