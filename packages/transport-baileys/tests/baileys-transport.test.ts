@@ -3050,6 +3050,62 @@ describe('BaileysAccountTransport', () => {
         transport.downloadMedia({ messageId: 'V-CONFLICT', remoteJid: PN, maxBytes: 1024 }),
       ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
     });
+
+    it('keeps decoded media when a null replay alternate differs only by a device suffix', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-DEVICE', remoteJid: LID, remoteJidAlt: '15550101001:4@s.whatsapp.net', fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-DEVICE', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: null,
+      });
+      const downloadedViaLid = await transport.downloadMedia({
+        messageId: 'V-DEVICE',
+        remoteJid: LID,
+        maxBytes: 1024,
+      });
+      expect(downloadedViaLid.sha256).toBe(sha256Hex(bytes));
+      const downloadedViaPn = await transport.downloadMedia({
+        messageId: 'V-DEVICE',
+        remoteJid: PN,
+        maxBytes: 1024,
+      });
+      expect(downloadedViaPn.sha256).toBe(sha256Hex(bytes));
+    });
+
+    it('does not keep decoded media after a swapped-identifier revoke replay', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      for (const [messageId, messageStubType] of [
+        ['V-SWAP-REVOKE', proto.WebMessageInfo.StubType.REVOKE],
+        ['V-SWAP-ADMIN-REVOKE', proto.WebMessageInfo.StubType.ADMIN_REVOKE],
+      ] as const) {
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: audio,
+        });
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: PN, remoteJidAlt: LID, fromMe: false },
+          message: null,
+          messageStubType,
+        });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: LID, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: PN, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      }
+    });
   });
 
   it('resolves a history fetch with received 0 when no ON_DEMAND batch arrives before the overall timeout', async () => {

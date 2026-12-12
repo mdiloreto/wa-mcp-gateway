@@ -1595,16 +1595,27 @@ export class BaileysAccountTransport implements AccountTransport {
     // undefined replay must not erase a decoded payload, unless it is a revoke or its alternates
     // conflict with the cached key. A replay (for example from backfill) can also lack the
     // alternate JIDs the earlier copy had, and media lookup by the paired JID depends on them:
-    // carry over only what the new key lacks, and only when there is no such conflict.
+    // carry over only what the new key lacks, and only when there is no such conflict. Alternates
+    // are compared normalized (device suffixes and hosted forms canonicalized) so equivalent
+    // identities are not flagged as conflicting.
     const existingRemoteAlt = existing?.key.remoteJidAlt;
     const existingParticipantAlt = existing?.key.participantAlt;
+    const altValuesConflict = (
+      newAlt: string | null | undefined,
+      existingAlt: string | null | undefined,
+    ): boolean => {
+      if (!hasText(newAlt) || !hasText(existingAlt)) {
+        return false;
+      }
+      const normalizedNew = normalizeForPairing(newAlt);
+      const normalizedExisting = normalizeForPairing(existingAlt);
+      return normalizedNew !== undefined && normalizedExisting !== undefined
+        ? normalizedNew !== normalizedExisting
+        : newAlt !== existingAlt;
+    };
     const altConflict =
-      (hasText(msg.key.remoteJidAlt) &&
-        hasText(existingRemoteAlt) &&
-        msg.key.remoteJidAlt !== existingRemoteAlt) ||
-      (hasText(msg.key.participantAlt) &&
-        hasText(existingParticipantAlt) &&
-        msg.key.participantAlt !== existingParticipantAlt);
+      altValuesConflict(msg.key.remoteJidAlt, existingRemoteAlt) ||
+      altValuesConflict(msg.key.participantAlt, existingParticipantAlt);
     const isRevoke =
       msg.messageStubType === proto.WebMessageInfo.StubType.REVOKE ||
       msg.messageStubType === proto.WebMessageInfo.StubType.ADMIN_REVOKE;
@@ -1633,6 +1644,10 @@ export class BaileysAccountTransport implements AccountTransport {
         : msg;
     if (existing !== undefined) {
       this.inboundMessageCache.delete(key);
+    }
+    if (isRevoke && hasText(msg.key.remoteJidAlt)) {
+      // A revoke may arrive under the other identifier of the pair; drop that entry too.
+      this.inboundMessageCache.delete(makeCacheKey(msg.key.remoteJidAlt, messageId));
     }
     this.inboundMessageCache.set(key, toStore);
     while (this.inboundMessageCache.size > this.maxInboundCacheSize) {
