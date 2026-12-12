@@ -6,6 +6,7 @@ import {
   type AllowedMediaMimeType,
 } from '@wa-mcp-gateway/core-contracts';
 import { createHash } from 'node:crypto';
+import { detectOfficeMime, isMp4Video } from './media-containers.js';
 
 export { ALLOWED_MEDIA_MIME_TYPES, MAX_AGENT_MEDIA_BYTES, MAX_OWNER_MEDIA_BYTES };
 
@@ -32,7 +33,7 @@ const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const; // RIFF
 const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const; // WEBP at offset 8
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const; // OggS
 
-const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_ALPHABET = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function matchesBytesAt(bytes: Uint8Array, offset: number, signature: readonly number[]): boolean {
   if (bytes.byteLength < offset + signature.length) {
@@ -74,6 +75,13 @@ export function detectMediaMimeFromBytes(bytes: Uint8Array): AllowedMediaMimeTyp
   if (matchesBytesAt(bytes, 0, OGG_MAGIC)) {
     return 'audio/ogg';
   }
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (data.toString('latin1', 4, 8) === 'ftyp' && isMp4Video(data)) {
+    return 'video/mp4';
+  }
+  if (data.toString('latin1', 0, 4) === 'PK\x03\x04') {
+    return detectOfficeMime(data);
+  }
   return null;
 }
 
@@ -82,8 +90,7 @@ export function getMediaByteCapForActor(actor: MediaStagingActor): number {
 }
 
 /**
- * Strictly validates media bytes against the V1 MIME allowlist
- * (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`),
+ * Strictly validates media bytes against the MIME allowlist,
  * decoded size caps (4 MiB agent / 64 MiB owner -> `ERR_MEDIA_TOO_LARGE`),
  * and exact magic-byte matching (rejecting `text/plain` and spoofed headers
  * with `ERR_MEDIA_INVALID`).
@@ -151,7 +158,7 @@ export function decodeAndValidateBase64Media(input: {
   }
 
   const cleaned = input.contentBase64.replace(/\s+/g, '');
-  if (cleaned.length === 0 || !STRICT_BASE64_REGEX.test(cleaned)) {
+  if (cleaned.length % 4 !== 0 || !BASE64_ALPHABET.test(cleaned)) {
     throw new GatewayError('ERR_MEDIA_INVALID', 'Invalid base64 media encoding');
   }
 

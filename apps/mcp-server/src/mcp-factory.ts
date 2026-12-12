@@ -7,6 +7,7 @@ import {
 import type { z } from 'zod';
 import {
   GatewayError,
+  agentDownloadByteCap,
   isGatewayError,
   MAX_AGENT_MEDIA_BYTES,
   MAX_WAIT_MESSAGES,
@@ -106,7 +107,7 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_media_download: {
     title: 'Download Inbound Media',
     description:
-      'Download policy-authorized inbound media (requires media:download scope, up to 4 MiB decoded, magic-byte verified, durably taints token).',
+      'Download policy-authorized inbound media (requires media:download scope, up to 16 MiB decoded for Ogg audio or 4 MiB otherwise, content verified, durably taints token).',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_outbox_cancel: {
@@ -413,14 +414,15 @@ async function executeCanonicalTool(
         throw formatZodValidationError(toolName, parsed.error);
       }
       const output = await brokerClient.downloadMedia(bearerToken, parsed.data, reqOpts);
+      const maxBytes = agentDownloadByteCap(output.mimeType);
       if (
-        output.sizeBytes > MAX_AGENT_MEDIA_BYTES ||
-        estimateDecodedBase64Bytes(output.contentBase64) > MAX_AGENT_MEDIA_BYTES
+        output.sizeBytes > maxBytes ||
+        estimateDecodedBase64Bytes(output.contentBase64) > maxBytes
       ) {
         throw new GatewayError(
           'ERR_MEDIA_TOO_LARGE',
-          `Downloaded media size exceeds ${MAX_AGENT_MEDIA_BYTES} bytes`,
-          { maxBytes: MAX_AGENT_MEDIA_BYTES },
+          `Downloaded media size exceeds ${maxBytes} bytes`,
+          { maxBytes },
         );
       }
       return output;

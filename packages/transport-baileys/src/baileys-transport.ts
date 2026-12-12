@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
+  DOCX_MIME,
   GatewayError,
   MAX_GROUP_SUBJECT_LENGTH,
   MAX_KNOWN_CHATS_EVENT_BATCH,
@@ -18,9 +19,11 @@ import {
   TransportSendMediaPayloadSchema,
   TransportSendMenuReplyInputSchema,
   TransportSendTextInputSchema,
+  XLSX_MIME,
   classifyDisconnectCode,
   getJidKind,
   isGatewayError,
+  normalizeDownloadMime,
   normalizeE164Digits,
   normalizeJid,
   type AccountTransport,
@@ -365,6 +368,12 @@ function defaultExtensionForMime(mimeType: string): string {
       return 'webp';
     case 'audio/ogg':
       return 'ogg';
+    case 'video/mp4':
+      return 'mp4';
+    case DOCX_MIME:
+      return 'docx';
+    case XLSX_MIME:
+      return 'xlsx';
     default:
       return 'bin';
   }
@@ -868,9 +877,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
     const combined = Buffer.concat(chunks, totalBytes);
     const declared = descriptor.mimeType ?? 'application/octet-stream';
-    const mimeType = /^audio\/ogg[ \t]*;[ \t]*codecs[ \t]*=[ \t]*opus$/i.test(declared.trim())
-      ? 'audio/ogg'
-      : declared;
+    const mimeType = normalizeDownloadMime(declared);
     const fileName = descriptor.fileName ?? `media.${defaultExtensionForMime(mimeType)}`;
 
     return {
@@ -1218,6 +1225,15 @@ export class BaileysAccountTransport implements AccountTransport {
           mimetype: input.mimeType,
           seconds: 0,
         };
+      case 'video/mp4':
+        return {
+          video: { url: tmpFilePath },
+          mimetype: input.mimeType,
+          jpegThumbnail: input.jpegThumbnailBase64 ?? '',
+          ...captionProps,
+        };
+      case DOCX_MIME:
+      case XLSX_MIME:
       case 'application/pdf':
         return {
           document: { url: tmpFilePath },

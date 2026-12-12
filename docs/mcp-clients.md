@@ -6,7 +6,7 @@
 
 - **Zero super-credentials**: `mcp-server` holds no broker service credential and never imports `durable-store`, `policy-guard`, `transport-baileys`, or `baileys`. Every JSON-RPC call—including `initialize` and `tools/list`—must carry a valid `Authorization: Bearer <token>` verified by the broker via `POST /v1/token/introspect`.
 - **Loopback-only ingress**: Pre-SDK middleware rejects any request carrying an `Origin` header (`HTTP 403`) and any `Host` header outside `127.0.0.1:<port>` / `localhost:<port>` (`HTTP 403`). The `stdio` bridge likewise refuses any `WA_MCP_URL` outside `http://127.0.0.1:...` and `http://localhost:...`.
-- **6 MiB framing for 4 MiB media**: Both the Streamable HTTP endpoint and the `stdio` bridge enforce a `6 MiB` (`6,291,456` bytes) raw JSON-RPC message cap (`ERR_PAYLOAD_TOO_LARGE` / `HTTP 413`), allowing `wa_media_stage` to carry up to `4 MiB` decoded base64 media (~5.6 MB JSON) while rejecting `4 MiB + 1 byte` decoded payloads with `ERR_MEDIA_TOO_LARGE` (`HTTP 422`).
+- **6 MiB framing for 4 MiB media**: Both the Streamable HTTP endpoint and the `stdio` bridge enforce a `6 MiB` (`6,291,456` bytes) raw JSON-RPC request cap (`ERR_PAYLOAD_TOO_LARGE` / `HTTP 413`), allowing `wa_media_stage` to carry up to `4 MiB` decoded base64 media (~5.6 MB JSON) while rejecting `4 MiB + 1 byte` decoded payloads with `ERR_MEDIA_TOO_LARGE` (`HTTP 422`).
 - **Curated 12-tool strict allowlist**: All 12 tools enforce `z.strictObject` (`additionalProperties: false`). Undeclared parameters (such as `rawJid`) fail closed with `ERR_VALIDATION` rather than being stripped.
 
 > **WARNING — Shared-OS-User Config-File Token Exposure**
@@ -211,6 +211,6 @@ mcp_servers:
 | `wa_send_text` | `send:text` | Requires `idempotencyKey` (principal-scoped across `--replaces` rotation); returns canonical `messageId` once claimed/dispatched; rejects extra fields (e.g. `rawJid`) with `ERR_VALIDATION`. |
 | `wa_send_media` | `send:media` | Requires `idempotencyKey` and a caller-owned `mediaRef`; returns canonical `messageId` once claimed/dispatched; defaults to `pending_approval`. |
 | `wa_menu_reply` | `send:menu` | Requires `idempotencyKey`; returns canonical `messageId` once claimed/dispatched; best-effort with `ERR_UNSUPPORTED_OPERATION` fallback. |
-| `wa_media_stage` | `media:stage` | Max `4 MiB` decoded (`ERR_MEDIA_TOO_LARGE` / `HTTP 422`); safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`). |
-| `wa_media_download` | `media:download` | Policy- and `readAliasIds`-gated (oracle-free `ERR_FORBIDDEN`); magic-byte verified; max `4 MiB` decoded; durably taints token. |
+| `wa_media_stage` | `media:stage` | Max `4 MiB` decoded (`ERR_MEDIA_TOO_LARGE` / `HTTP 422`); safe MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`, `video/mp4`, `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`). |
+| `wa_media_download` | `media:download` | Policy- and `readAliasIds`-gated (oracle-free `ERR_FORBIDDEN`); content verified, up to `16 MiB` for inbound Ogg audio (including WhatsApp Opus notes) and `4 MiB` otherwise, durably taints token. |
 | `wa_outbox_cancel` | `outbox:cancel` | Atomically cancels only `pending_approval` or `queued` outbox items. |

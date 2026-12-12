@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import {
+  DOCX_MIME,
   GatewayError,
   MAX_KNOWN_CHATS_EVENT_BATCH,
   MAX_MENU_OPTIONS_COUNT,
@@ -12,6 +13,7 @@ import {
   TransportInboundMessageEventPayloadSchema,
   TransportKnownChatsEventPayloadSchema,
   UntrustedMenuOptionsSchema,
+  XLSX_MIME,
   type TransportPushEvent,
   type TransportSendMediaInput,
 } from '@wa-mcp-gateway/core-contracts';
@@ -1119,6 +1121,24 @@ describe('BaileysAccountTransport', () => {
       caption: 'nice photo',
       jpegThumbnail: '',
     });
+
+    for (const [mimeType, fileName, field] of [
+      ['video/mp4', 'movie.mp4', 'video'],
+      [DOCX_MIME, 'report.docx', 'document'],
+      [XLSX_MIME, 'sheet.xlsx', 'document'],
+    ] as const) {
+      const result = await transport.sendMedia({
+        outboxId: 'out-' + fileName, messageId: 'msg-' + fileName,
+        recipientJid: '15551234567@s.whatsapp.net', mimeType, fileName,
+        blobStream: streamFromChunks([imageBytes]), sha256: sha256Hex(imageBytes),
+        sizeBytes: imageBytes.length, caption: 'attachment',
+      });
+      expect(result).toEqual({ outcome: 'written' });
+      expect(fakeGen.calls.at(-1)?.content).toMatchObject({
+        [field]: { url: expect.any(String) }, mimetype: mimeType, caption: 'attachment',
+        ...(field === 'video' ? { jpegThumbnail: '' } : { fileName }),
+      });
+    }
 
     // 2. Mismatched SHA-256 aborts BEFORE generateWAMessage / CDN upload / relayMessage
     const genCountBefore = fakeGen.calls.length;
