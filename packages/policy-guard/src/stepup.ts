@@ -77,6 +77,7 @@ export const STEP_UP_GATED_OPS = [
   'token:update_tier',
   'account:identity',
   'chat:backfill',
+  'token:update_ceiling',
 ] as const;
 
 export type StepUpGatedOp = (typeof STEP_UP_GATED_OPS)[number];

@@ -9,7 +9,7 @@ This document explains the internal design, container and network topology, work
 `wa-mcp-gateway` is built around four non-negotiable engineering principles:
 
 1. **Three Strict Trust Planes + OS User Separation**
-   - **Owner Plane** (`wa-owner` CLI on the host -> `/run/wa-gateway/owner.sock`, mode `0600`, or opt-in loopback `OwnerHttpBridge` `127.0.0.1:8790`): Human administration only. All **23** sensitive mutations (`STEP_UP_GATED_OPS`) require operation-bound step-up confirmation (`ACR-3` WebAuthn Passkey whenever a passkey is enrolled).
+   - **Owner Plane** (`wa-owner` CLI on the host -> `/run/wa-gateway/owner.sock`, mode `0600`, or opt-in loopback `OwnerHttpBridge` `127.0.0.1:8790`): Human administration only. All **25** sensitive mutations (`STEP_UP_GATED_OPS`) require operation-bound step-up confirmation (`ACR-3` WebAuthn Passkey whenever a passkey is enrolled).
    - **Agent Plane** (AI CLIs under a dedicated OS user -> `mcp-server` -> `broker`): Curated 12-tool `z.strictObject` surface, opaque aliases (zero raw JIDs), zero owner endpoints, and zero broker super-credentials. Host-installed `wa-owner doctor` enforces that the agent OS user has a distinct UID, cannot connect to `/run/wa-gateway/owner.sock`, cannot access `docker`/`sbx`, and runs under `kernel.yama.ptrace_scope >= 1`.
    - **Transport Plane** (`transport-slot-1..N` -> `egress-proxy` -> WhatsApp Web): External WhatsApp Web protocol and media parsing represent the highest-risk attack surface. Each account runs in its own isolated container with its own volume, networks, and HMAC-SHA256 RPC secret.
 2. **Zero-Egress `broker` and `mcp-server` (Zero Super-Credentials)**
@@ -387,7 +387,7 @@ sequenceDiagram
   BR-->>Owner: "Account unlinked and slot-1 free"
 ```
 
-The **23** step-up-gated owner operations (`STEP_UP_GATED_OPS`) are: `mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`.
+The **25** step-up-gated owner operations (`STEP_UP_GATED_OPS`) are: `mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, `account:identity`, `chat:backfill`, and `token:update_ceiling`.
 
 ---
 

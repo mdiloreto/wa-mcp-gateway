@@ -41,6 +41,10 @@ export const OUTBOX_ACTIONS = ['send:text', 'send:media', 'send:menu'] as const;
 export const OutboxActionSchema = z.enum(OUTBOX_ACTIONS);
 export type OutboxAction = z.infer<typeof OutboxActionSchema>;
 
+export const OUTBOX_AUTH_PATHS = ['mandate', 'elevation', 'open', 'policy'] as const;
+export const OutboxAuthPathSchema = z.enum(OUTBOX_AUTH_PATHS);
+export type OutboxAuthPath = z.infer<typeof OutboxAuthPathSchema>;
+
 export const CANCELLABLE_OUTBOX_STATUSES: readonly OutboxStatus[] = Object.freeze([
   'pending_approval',
   'queued',

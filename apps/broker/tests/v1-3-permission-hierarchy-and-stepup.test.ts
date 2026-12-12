@@ -3016,7 +3016,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
     }
   });
 
-  it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 24 STEP_UP_GATED_OPS (#17)', async () => {
+  it('enforces table-driven R1 per-op per-field opHash tamper rejection across ALL 25 STEP_UP_GATED_OPS (#17)', async () => {
     const h = await setup({ factorChallengeRateLimitMax: 500 });
     await h.initPassphrase();
 
@@ -3103,6 +3103,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
           accountIds: ['acct1'],
           scopes: ['read'],
           permissionTier: 'L1',
+          writeCeiling: 'mandate',
           revealTokens: false,
           readAliasIds: ['als_1'],
           identityAliasIds: ['als_1'],
@@ -3114,6 +3115,7 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
           { field: 'accountIds', value: ['acct1', 'acct2'] },
           { field: 'scopes', value: ['read', 'send:text'] },
           { field: 'permissionTier', value: 'L4' },
+          { field: 'writeCeiling', value: 'known_chats' },
           { field: 'revealTokens', value: true },
           { field: 'readAliasIds', value: null },
           { field: 'identityAliasIds', value: null },
@@ -3276,6 +3278,10 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
           accountId: 'acct1',
           role: 'bot',
           readMode: 'whitelist',
+          writeScope: 'mandate',
+          openApproval: 'required',
+          mediaApproval: 'required',
+          sendQuota: { perHour: 30 },
           allowUnresolvedLidAutoAlias: false,
           purgeAutoAliases: false,
           displayName: 'Work',
@@ -3284,6 +3290,10 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
           { field: 'accountId', value: 'acct2' },
           { field: 'role', value: 'personal' },
           { field: 'readMode', value: 'all_except_blacklist' },
+          { field: 'writeScope', value: 'known_chats' },
+          { field: 'openApproval', value: 'auto' },
+          { field: 'mediaApproval', value: 'auto' },
+          { field: 'sendQuota', value: { perHour: 3000 } },
           { field: 'allowUnresolvedLidAutoAlias', value: true },
           { field: 'purgeAutoAliases', value: true },
           { field: 'displayName', value: 'Personal' },
@@ -3387,6 +3397,14 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
         ],
       },
       {
+        op: 'token:update_ceiling',
+        baseParams: { tokenId: 'tok_1', writeCeiling: 'known_chats' },
+        mutations: [
+          { field: 'tokenId', value: 'tok_2' },
+          { field: 'writeCeiling', value: 'mandate' },
+        ],
+      },
+      {
         op: 'account:identity',
         baseParams: {
           accountId: 'acct1',
@@ -3412,9 +3430,9 @@ describe('V1.3 Permission Hierarchy, Blacklists, Passkey ACR-3 Step-Up, Batch & 
       },
     ];
 
-    // Assert complete coverage of ALL 24 STEP_UP_GATED_OPS!
+    // Assert complete coverage of ALL 25 STEP_UP_GATED_OPS!
     expect(cases.map((c) => c.op).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
-    expect(STEP_UP_GATED_OPS).toHaveLength(24);
+    expect(STEP_UP_GATED_OPS).toHaveLength(25);
 
     for (const tc of cases) {
       const baseHash = computeStepUpOpHash(tc.op, tc.baseParams);

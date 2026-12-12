@@ -172,6 +172,7 @@ describe('V1.3 C1: Lethal Trifecta Prevention on Elevation Grants & Auto-Aliases
       approvalReason: 'lethal_trifecta',
       mandateId: null,
       elevationGrantId: 'elv_1',
+      authPath: 'elevation',
       tainted: true,
     });
 
@@ -192,6 +193,7 @@ describe('V1.3 C1: Lethal Trifecta Prevention on Elevation Grants & Auto-Aliases
       approvalReason: 'media_send',
       mandateId: null,
       elevationGrantId: 'elv_1',
+      authPath: 'elevation',
       tainted: false,
     });
 
@@ -211,6 +213,7 @@ describe('V1.3 C1: Lethal Trifecta Prevention on Elevation Grants & Auto-Aliases
       initialStatus: 'queued',
       mandateId: null,
       elevationGrantId: 'elv_1',
+      authPath: 'elevation',
       tainted: false,
     });
 
@@ -505,6 +508,7 @@ describe('V1.3 M4 / M7 / R7: Permission Tiers (L0-L4), Null Tier Rank & Oracle-F
       initialStatus: 'pending_approval',
       approvalReason: 'default_policy',
       mandateId: 'mnd_1',
+      authPath: 'mandate',
       tainted: false,
     });
 
@@ -1372,5 +1376,75 @@ describe('V1.3 R11: Batch Step-Up ACR Constraints', () => {
       allowed: false,
       errorCode: 'ERR_ELEVATION_EXPIRED',
     });
+  });
+});
+
+describe('open-permission-axes: elevation grants covering auto aliases', () => {
+  it('grant covers an auto alias only when the account allows known chats', () => {
+    const autoAlias = makeAlias({ id: 'al_auto_1', alias: 'auto_deadbeef1234', source: 'auto' });
+    const l4Token = makeToken({ permissionTier: 'L4', scopes: ['send:text'], tainted: false });
+    const allExceptGrant = makeElevationGrant({
+      targetMode: 'all_except_blacklist',
+      aliasIds: [],
+      approvalMode: 'required',
+    });
+
+    const knownAccount = makeAccount({ writeScope: 'known_chats' });
+    const decision = evaluateSendPolicy({
+      token: l4Token,
+      accountId: knownAccount.id,
+      account: knownAccount,
+      alias: autoAlias,
+      action: 'send:text',
+      mandates: [],
+      elevationGrants: [allExceptGrant],
+      now: NOW,
+    });
+    expect(decision.allowed).toBe(true);
+    expect(decision.authPath).toBe('elevation');
+    expect(decision.elevationGrantId).toBe('elv_1');
+    expect(decision.initialStatus).toBe('pending_approval');
+
+    const mandateAccount = makeAccount({ writeScope: 'mandate' });
+    expectGatewayError(
+      () =>
+        evaluateSendPolicy({
+          token: l4Token,
+          accountId: mandateAccount.id,
+          account: mandateAccount,
+          alias: autoAlias,
+          action: 'send:text',
+          mandates: [],
+          elevationGrants: [allExceptGrant],
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+
+    // Re-evaluation follows the same coverage rule.
+    const row = {
+      id: 'obx_auto_grant',
+      accountId: 'acc_1',
+      aliasId: autoAlias.id,
+      tokenId: l4Token.id,
+      mandateId: null,
+      elevationGrantId: allExceptGrant.id,
+      authPath: 'elevation' as const,
+      ownerApprovedAt: NOW,
+      action: 'send:text' as const,
+      budgetDebited: true,
+    };
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: row, token: l4Token, account: knownAccount,
+        alias: autoAlias, elevationGrant: allExceptGrant, now: NOW,
+      }),
+    ).toEqual({ allowed: true });
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: row, token: l4Token, account: mandateAccount,
+        alias: autoAlias, elevationGrant: allExceptGrant, now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
   });
 });

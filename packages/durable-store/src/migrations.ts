@@ -744,6 +744,21 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       );
     },
   },
+  {
+    version: 6,
+    name: 'v6_open_permission_axes',
+    upSql: `
+      ALTER TABLE accounts ADD COLUMN write_scope TEXT NOT NULL DEFAULT 'mandate' CHECK (write_scope IN ('none', 'mandate', 'known_chats'));
+      ALTER TABLE accounts ADD COLUMN open_approval TEXT NOT NULL DEFAULT 'required' CHECK (open_approval IN ('required', 'elevation', 'auto'));
+      ALTER TABLE accounts ADD COLUMN media_approval TEXT NOT NULL DEFAULT 'required' CHECK (media_approval IN ('required', 'auto'));
+      ALTER TABLE accounts ADD COLUMN send_quota_json TEXT NOT NULL DEFAULT '{}';
+
+      ALTER TABLE tokens ADD COLUMN write_ceiling TEXT NOT NULL DEFAULT 'mandate' CHECK (write_ceiling IN ('mandate', 'known_chats'));
+
+      ALTER TABLE outbox ADD COLUMN auth_path TEXT NULL CHECK (auth_path IS NULL OR auth_path IN ('mandate', 'elevation', 'open', 'policy'));
+      CREATE INDEX idx_outbox_account_window ON outbox (account_id, COALESCE(claimed_at, created_at));
+    `,
+  },
 ]);
 
 export function applyMigrations(

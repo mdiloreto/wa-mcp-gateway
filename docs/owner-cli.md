@@ -60,9 +60,9 @@ Once consumed, the bootstrap secret hash is invalidated in SQLite and the secret
 
 ## 3. Operation-Bound Step-Up Confirmation & Two-Phase Passkey Approval
 
-All **23** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, and `account:identity`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
+All **25** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, `account:identity`, `chat:backfill`, and `token:update_ceiling`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
 
-Once at least one active WebAuthn **passkey** factor is enrolled, **all** 23 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
+Once at least one active WebAuthn **passkey** factor is enrolled, **all** 25 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
 
 > **Companion Control Center UI Requirement for Browser Passkeys**: `wa-mcp-gateway` implements the complete Passkey WebAuthn backend verification protocol and `wa-owner` two-phase hand-off, while browser WebAuthn enrollment and approval UI pages are hosted by the companion `control-center` Web UI (or another explicitly configured origin). `wa-mcp-gateway` does **not** serve port `8795` itself and trusts **zero** implicit passkey origins by default — explicitly allowlist your UI origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (e.g. `http://localhost:8795` or `https://<machine>.<tailnet>.ts.net`) before enrolling or verifying passkeys.
 
@@ -148,6 +148,41 @@ wa-owner account link --account work --pairing-code +15551234567 --stepup-code 1
 wa-owner account unlink --account work --stepup-code 123456 --json
 ```
 
+#### Account write axes & presets
+
+Accounts also carry outbound write axes, shown by `account list` (human and `--json`): `writeScope` (`none|mandate|known_chats`, default `mandate`), `openApproval` (`required|elevation|auto`, default `required`), `mediaApproval` (`required|auto`, default `required`), and `sendQuota` (default `{}` — no account limit). Set them with `account update`; widening any axis (or removing/raising a quota limit) is step-up gated, while narrowing or keeping a value is ungated. `--clear-send-quota` removes every limit and therefore counts as widening. Invalid values, unknown quota keys, and combining `--send-quota` with `--clear-send-quota` fail with `ERR_VALIDATION` before any broker request.
+
+```bash
+# Widen the write axes (step-up gated; the CLI compares against the stored account)
+wa-owner account update work \
+  --write-scope known_chats --open-approval required \
+  --stepup-code 123456 --json
+
+# Set / clear the account-wide send quota
+wa-owner account update work --send-quota '{"perHour":30}' --json
+wa-owner account update work --clear-send-quota --stepup-code 123456 --json
+```
+
+`wa-owner account preset <accountId> <name>` applies a named axis bundle in a single `account update` (the preset name itself is never stored, and presets never change policy profiles). It prints which axes widen compared with the stored account — setting a quota where none existed is narrowing, so `sendQuota` is not listed for widening. The `open` and `open-supervised` presets additionally require `--confirm-open`; without it the command fails with `ERR_VALIDATION` and changes nothing. An unknown preset name also fails with `ERR_VALIDATION`.
+
+| Preset | `readMode` | `writeScope` | `openApproval` | `mediaApproval` | `sendQuota` |
+| --- | --- | --- | --- | --- | --- |
+| `read-only` | unchanged | `none` | `required` | `required` | unchanged |
+| `allowlist` | `whitelist` | `mandate` | `required` | `required` | unchanged |
+| `elevated` | `all_except_blacklist` | `known_chats` | `elevation` | `required` | `{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }` |
+| `open-supervised` | `all_except_blacklist` | `known_chats` | `required` | `required` | `{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }` |
+| `open` | `all_except_blacklist` | `known_chats` | `auto` | `required` | `{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }` |
+
+```bash
+# Apply a preset (open/open-supervised need --confirm-open)
+wa-owner account preset work open-supervised --confirm-open --stepup-code 123456 --json
+
+# Narrow everything back off (UNGATED)
+wa-owner account preset work read-only --json
+```
+
+The open path only operates inside the `mandate-scoped` policy profile. When an `account update` or `account preset` leaves `writeScope: 'known_chats'` on an account whose policy profiles do not include `mandate-scoped`, the CLI prints a warning naming the fix — run `wa-owner policy set --account <accountId> --profiles mandate-scoped` (see below) — because the axes alone authorize nothing on a `read-only` account. The `open` preset lets agents send to any known chat without per-message approval, so treat it as exposed to prompt injection; see [Security Model](security-model.md).
+
 ### Explicit Multi-JID Blacklists (`blacklist add | list | remove`)
 
 Explicit blacklists sit at **Layer 1** and override whitelists, `readMode: 'all_except_blacklist'`, mandates, and elevation grants:
@@ -218,6 +253,16 @@ wa-owner token tier <tokenId> --tier L0 --json
 
 # Tier upgrade (step-up gated: token:update_tier)
 wa-owner token tier <tokenId> --tier L4 --stepup-code 123456 --json
+
+# Token write ceiling: caps the account writeScope a token may use (shown by token list).
+# Issue with an open ceiling, raise it (step-up gated: token:update_ceiling), or lower it (UNGATED).
+# A known_chats ceiling requires the read or media:download scope, at issue and on raise.
+wa-owner token issue \
+  --name support-agent --account work --scope read,send:text \
+  --write-ceiling known_chats \
+  --stepup-code 123456 --json
+wa-owner token ceiling <tokenId> --write-ceiling known_chats --stepup-code 123456 --json
+wa-owner token ceiling <tokenId> --write-ceiling mandate --json
 
 # Rotate an existing token while preserving principalId idempotency lineage
 wa-owner token issue \
@@ -305,11 +350,16 @@ wa-owner batch status setup_2026_12_10 --json
 | `account update` | `--read-mode <whitelist\|all_except_blacklist>` | Switch account read mode (widening gated; narrowing to `whitelist` ungated). |
 | `account update` | `--allow-unresolved-lid-auto-alias <true\|false>` | Allow auto-aliasing unresolved `@lid` chats without paired PN (enabling gated; disabling ungated). |
 | `account update` | `--purge-auto-aliases` | Atomically delete all `source=auto` aliases and their stored messages (step-up gated). |
+| `account update` | `--write-scope <none\|mandate\|known_chats>`, `--open-approval <required\|elevation\|auto>`, `--media-approval <required\|auto>` | Account write axes (widening step-up gated against the stored account; narrowing ungated). |
+| `account update` | `--send-quota <json>`, `--clear-send-quota` | Account send quota object with optional positive-integer `perMinute`/`perHour`/`perDay`/`distinctRecipientsPerDay` (no unknown keys), or clear every limit (removing/raising a limit step-up gated; the two flags cannot combine). |
+| `account preset` | `<accountId> <name>`, `--confirm-open` | Apply a preset bundle (`read-only`, `allowlist`, `elevated`, `open-supervised`, `open`) in one `account update`; prints widening axes; `--confirm-open` required for `open`/`open-supervised`. |
 | `blacklist add` | `--jid <jid>` / `--alias <aliasId>`, `--scope`, `--token`, `--reason`, `--purge` | Add account-wide or token-specific hard-deny blacklist (`--purge` hard-deletes chat & participant group messages under `blacklist:purge` step-up and cannot be combined with `--token`). |
 | `alias add` / `alias update` | `--alt-jid <jid>` | Secondary DM JID(s), repeatable or comma-separated (`dm` aliases only; rejected on `group` aliases; normalized via `normalizeJid`; bound into step-up). |
 | `token issue` | `--tier <L0\|L1\|L2\|L3\|L4>`, `--reveal-tokens` | Assign declarative permission ceiling tier; `--reveal-tokens` reveals plaintext token over `OwnerHttpBridge` (bound in `opHash`). |
 | `token issue` | `--read-aliases <id1,id2>`, `--identity-aliases <id1,id2>`, `--replaces <tokenId>` | Alias-scoped read/identity grants and token rotation preserving `principalId` idempotency lineage and token-scoped blacklists. |
 | `token tier` | `--tier <L0\|L1\|L2\|L3\|L4>` | Adjust token permission ceiling (downgrades ungated; upgrades step-up gated). |
+| `token issue` | `--write-ceiling <mandate\|known_chats>` | Initial write ceiling (default `mandate`; `known_chats` requires `read` or `media:download`). |
+| `token ceiling` | `--write-ceiling <mandate\|known_chats>` | Change a token's write ceiling (raising step-up gated as `token:update_ceiling`; lowering ungated). |
 | `mandate create` / `mandate renew` | `--rate-count <n>`, `--rate-period-seconds <s>`, `--clear-rate-limit` | Rolling rate limit (`1..10000` / `60..7776000s`); `--clear-rate-limit` on renew removes inherited rate limit. |
 | `mandate list` | `--active-only`, `--expiring-within-days <n>` | Exclude inactive mandates or filter active mandates expiring within `N` days. |
 | `elevation grant` | `--actions`, `--ttl` / `--expires-at`, `--budget`, `--reason`, `--target-mode`, `--aliases`, `--approval`, `--rate-limit` | Grant short-lived (`5m..60m`), bounded (`1..100`) elevation to an `L4` token (`--rate-limit <count>/<period>` or `none`). Manual two-phase passkey flows print `--expires-at <iso>` and automatically reuse the challenge's bound `expiresAt` when `--stepup-challenge-id` is supplied. |

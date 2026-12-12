@@ -1,8 +1,12 @@
 import type {
   Account,
+  AccountMediaApproval,
+  AccountOpenApproval,
   AccountReadMode,
   AccountRole,
+  AccountSendQuota,
   AccountStatus,
+  AccountWriteScope,
   AgentMessage,
   AgentMessageMediaMetaSchema,
   Alias,
@@ -23,6 +27,7 @@ import type {
   MessageOrigin,
   OutboxAction,
   OutboxApprovalReason,
+  OutboxAuthPath,
   OutboxCancelReason,
   OutboxItem,
   OutboxStatus,
@@ -32,6 +37,7 @@ import type {
   StepUpAcr,
   StepUpFactorType,
   TokenScope,
+  TokenWriteCeiling,
   TransportOutboxSeenResult,
   TransportReceiptStatus,
   TransportTombstoneResult,
@@ -47,6 +53,10 @@ export type AgentMessageMediaMeta = z.infer<typeof AgentMessageMediaMetaSchema>;
 export interface AccountRecord extends Account {
   readonly role: AccountRole;
   readonly readMode: AccountReadMode;
+  readonly writeScope: AccountWriteScope;
+  readonly openApproval: AccountOpenApproval;
+  readonly mediaApproval: AccountMediaApproval;
+  readonly sendQuota: AccountSendQuota;
   readonly allowUnresolvedLidAutoAlias: boolean;
   readonly disconnectReason: string | null;
 }
@@ -56,6 +66,10 @@ export interface CreateAccountInput {
   readonly displayName: string;
   readonly role?: AccountRole;
   readonly readMode?: AccountReadMode;
+  readonly writeScope?: AccountWriteScope;
+  readonly openApproval?: AccountOpenApproval;
+  readonly mediaApproval?: AccountMediaApproval;
+  readonly sendQuota?: AccountSendQuota;
   readonly allowUnresolvedLidAutoAlias?: boolean;
   readonly slotId?: string | null;
   readonly status?: AccountStatus;
@@ -71,6 +85,10 @@ export interface UpdateAccountInput {
   readonly displayName?: string;
   readonly role?: AccountRole;
   readonly readMode?: AccountReadMode;
+  readonly writeScope?: AccountWriteScope;
+  readonly openApproval?: AccountOpenApproval;
+  readonly mediaApproval?: AccountMediaApproval;
+  readonly sendQuota?: AccountSendQuota;
   readonly allowUnresolvedLidAutoAlias?: boolean;
   readonly status?: AccountStatus;
   readonly pnJid?: string | null;
@@ -207,6 +225,7 @@ export interface TokenRecord {
   readonly identityAliasIds: readonly string[] | null;
   readonly principalId: string;
   readonly permissionTier: PermissionTier | null;
+  readonly writeCeiling: TokenWriteCeiling;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
@@ -225,6 +244,7 @@ export interface CreateTokenInput {
   readonly principalId?: string;
   readonly replacesTokenId?: string;
   readonly permissionTier?: PermissionTier | null;
+  readonly writeCeiling?: TokenWriteCeiling;
   readonly expiresAt?: string | null;
   readonly now?: string;
 }
@@ -494,6 +514,7 @@ export type OutboxActionPayload =
 
 export interface OutboxRecord extends OutboxItem {
   readonly elevationGrantId: string | null;
+  readonly authPath: OutboxAuthPath | null;
   readonly ownerApprovedAt: string | null;
   readonly payload: OutboxActionPayload;
   readonly mediaRef: string | null;
@@ -524,6 +545,7 @@ export interface CreateOutboxInput {
   readonly tokenId: string;
   readonly mandateId?: string | null;
   readonly elevationGrantId?: string | null;
+  readonly authPath?: OutboxAuthPath | null;
   readonly action: OutboxAction;
   readonly initialStatus: 'pending_approval' | 'queued';
   readonly idempotencyKey: string;
@@ -614,6 +636,17 @@ export interface WaitForMessagesResult {
   readonly cursor: string | null;
   readonly timedOut: boolean;
   readonly cursorExpired: boolean;
+}
+
+export interface CountAccountUsageOptions {
+  readonly targetAliasId?: string;
+  readonly excludeOutboxId?: string;
+}
+
+export interface AccountUsageInWindow {
+  readonly count: number;
+  readonly distinctAliases: number;
+  readonly targetAliasAlreadyCounted: boolean;
 }
 
 export type OutboxReevalResult =

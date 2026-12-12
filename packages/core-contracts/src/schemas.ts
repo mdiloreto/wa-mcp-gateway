@@ -117,6 +117,180 @@ export function normalizeAccountReadMode(readMode?: AccountReadMode | null): Acc
   return parsed.data;
 }
 
+export const ACCOUNT_WRITE_SCOPES = ['none', 'mandate', 'known_chats'] as const;
+export const AccountWriteScopeSchema = z.enum(ACCOUNT_WRITE_SCOPES);
+export type AccountWriteScope = z.infer<typeof AccountWriteScopeSchema>;
+export const DEFAULT_ACCOUNT_WRITE_SCOPE: AccountWriteScope = 'mandate';
+
+export function normalizeAccountWriteScope(
+  writeScope?: AccountWriteScope | null,
+): AccountWriteScope {
+  if (writeScope === undefined || writeScope === null) {
+    return DEFAULT_ACCOUNT_WRITE_SCOPE;
+  }
+  const parsed = AccountWriteScopeSchema.safeParse(writeScope);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid account writeScope: expected 'none', 'mandate' or 'known_chats'`,
+      { field: 'writeScope' },
+    );
+  }
+  return parsed.data;
+}
+
+export const ACCOUNT_OPEN_APPROVALS = ['required', 'elevation', 'auto'] as const;
+export const AccountOpenApprovalSchema = z.enum(ACCOUNT_OPEN_APPROVALS);
+export type AccountOpenApproval = z.infer<typeof AccountOpenApprovalSchema>;
+export const DEFAULT_ACCOUNT_OPEN_APPROVAL: AccountOpenApproval = 'required';
+
+export function normalizeAccountOpenApproval(
+  openApproval?: AccountOpenApproval | null,
+): AccountOpenApproval {
+  if (openApproval === undefined || openApproval === null) {
+    return DEFAULT_ACCOUNT_OPEN_APPROVAL;
+  }
+  const parsed = AccountOpenApprovalSchema.safeParse(openApproval);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid account openApproval: expected 'required', 'elevation' or 'auto'`,
+      { field: 'openApproval' },
+    );
+  }
+  return parsed.data;
+}
+
+export const ACCOUNT_MEDIA_APPROVALS = ['required', 'auto'] as const;
+export const AccountMediaApprovalSchema = z.enum(ACCOUNT_MEDIA_APPROVALS);
+export type AccountMediaApproval = z.infer<typeof AccountMediaApprovalSchema>;
+export const DEFAULT_ACCOUNT_MEDIA_APPROVAL: AccountMediaApproval = 'required';
+
+export function normalizeAccountMediaApproval(
+  mediaApproval?: AccountMediaApproval | null,
+): AccountMediaApproval {
+  if (mediaApproval === undefined || mediaApproval === null) {
+    return DEFAULT_ACCOUNT_MEDIA_APPROVAL;
+  }
+  const parsed = AccountMediaApprovalSchema.safeParse(mediaApproval);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid account mediaApproval: expected 'required' or 'auto'`,
+      { field: 'mediaApproval' },
+    );
+  }
+  return parsed.data;
+}
+
+export const TOKEN_WRITE_CEILINGS = ['mandate', 'known_chats'] as const;
+export const TokenWriteCeilingSchema = z.enum(TOKEN_WRITE_CEILINGS);
+export type TokenWriteCeiling = z.infer<typeof TokenWriteCeilingSchema>;
+export const DEFAULT_TOKEN_WRITE_CEILING: TokenWriteCeiling = 'mandate';
+
+export function normalizeTokenWriteCeiling(
+  writeCeiling?: TokenWriteCeiling | null,
+): TokenWriteCeiling {
+  if (writeCeiling === undefined || writeCeiling === null) {
+    return DEFAULT_TOKEN_WRITE_CEILING;
+  }
+  const parsed = TokenWriteCeilingSchema.safeParse(writeCeiling);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `Invalid token writeCeiling: expected 'mandate' or 'known_chats'`,
+      { field: 'writeCeiling' },
+    );
+  }
+  return parsed.data;
+}
+
+export const AccountSendQuotaSchema = z.strictObject({
+  perMinute: z.number().int().min(1).optional(),
+  perHour: z.number().int().min(1).optional(),
+  perDay: z.number().int().min(1).optional(),
+  distinctRecipientsPerDay: z.number().int().min(1).optional(),
+});
+export type AccountSendQuota = z.infer<typeof AccountSendQuotaSchema>;
+export const DEFAULT_ACCOUNT_SEND_QUOTA: AccountSendQuota = Object.freeze({});
+
+export function normalizeAccountSendQuota(
+  sendQuota?: AccountSendQuota | null,
+): AccountSendQuota {
+  if (sendQuota === undefined || sendQuota === null) {
+    return DEFAULT_ACCOUNT_SEND_QUOTA;
+  }
+  const parsed = AccountSendQuotaSchema.safeParse(sendQuota);
+  if (!parsed.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Invalid account sendQuota: limits must be positive integers (perMinute, perHour, perDay, distinctRecipientsPerDay) with no unknown keys',
+      { field: 'sendQuota' },
+    );
+  }
+  return parsed.data;
+}
+
+export const PRESET_DEFAULT_SEND_QUOTA: Required<AccountSendQuota> = Object.freeze({
+  perMinute: 5,
+  perHour: 30,
+  perDay: 150,
+  distinctRecipientsPerDay: 20,
+});
+
+export const ACCOUNT_PRESET_NAMES = [
+  'read-only',
+  'allowlist',
+  'elevated',
+  'open-supervised',
+  'open',
+] as const;
+export type AccountPresetName = (typeof ACCOUNT_PRESET_NAMES)[number];
+
+export interface AccountPresetAxes {
+  readonly readMode?: AccountReadMode;
+  readonly writeScope: AccountWriteScope;
+  readonly openApproval: AccountOpenApproval;
+  readonly mediaApproval: AccountMediaApproval;
+  readonly sendQuota?: AccountSendQuota;
+}
+
+export const ACCOUNT_PRESETS: Readonly<Record<AccountPresetName, AccountPresetAxes>> =
+  Object.freeze({
+    'read-only': Object.freeze({
+      writeScope: 'none',
+      openApproval: 'required',
+      mediaApproval: 'required',
+    }),
+    allowlist: Object.freeze({
+      readMode: 'whitelist',
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+    }),
+    elevated: Object.freeze({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'elevation',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    }),
+    'open-supervised': Object.freeze({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    }),
+    open: Object.freeze({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    }),
+  });
+
 export const ALIAS_SOURCES = ['owner', 'auto'] as const;
 export const AliasSourceSchema = z.enum(ALIAS_SOURCES);
 export type AliasSource = z.infer<typeof AliasSourceSchema>;
@@ -391,6 +565,10 @@ export const AccountSchema = z.strictObject({
   displayName: z.string().min(1).max(128),
   role: AccountRoleSchema.optional(),
   readMode: AccountReadModeSchema.optional(),
+  writeScope: AccountWriteScopeSchema.optional(),
+  openApproval: AccountOpenApprovalSchema.optional(),
+  mediaApproval: AccountMediaApprovalSchema.optional(),
+  sendQuota: AccountSendQuotaSchema.optional(),
   allowUnresolvedLidAutoAlias: z.boolean().optional(),
   autoAliasState: AutoAliasStateSchema.optional(),
   status: AccountStatusSchema,
@@ -953,6 +1131,10 @@ export const OwnerAccountUpdateBodySchema = z.strictObject({
   displayName: z.string().min(1).max(128).optional(),
   role: AccountRoleSchema.optional(),
   readMode: AccountReadModeSchema.optional(),
+  writeScope: AccountWriteScopeSchema.optional(),
+  openApproval: AccountOpenApprovalSchema.optional(),
+  mediaApproval: AccountMediaApprovalSchema.optional(),
+  sendQuota: AccountSendQuotaSchema.optional(),
   allowUnresolvedLidAutoAlias: z.boolean().optional(),
   purgeAutoAliases: z.boolean().optional(),
   stepUp: OwnerStepUpCredentialSchema.optional(),

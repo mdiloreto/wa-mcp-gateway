@@ -3,9 +3,13 @@ import {
   ErrorEnvelopeSchema,
   GatewayError,
   type Account,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
   type AccountReadMode,
   type AccountRole,
+  type AccountSendQuota,
   type AccountStatus,
+  type AccountWriteScope,
   type BatchStepUpOperation,
   type BlacklistScope,
   type ChatBlacklistEntry,
@@ -21,6 +25,7 @@ import {
   type StepUpAcr,
   type StepUpFactorType,
   type TokenScope,
+  type TokenWriteCeiling,
   type WebAuthnAssertion,
   type WebAuthnCoseAlgorithm,
   type WebAuthnPopAssertion,
@@ -643,6 +648,10 @@ export class OwnerSocketClient {
       readonly displayName?: string;
       readonly role?: AccountRole;
       readonly readMode?: AccountReadMode;
+      readonly writeScope?: AccountWriteScope;
+      readonly openApproval?: AccountOpenApproval;
+      readonly mediaApproval?: AccountMediaApproval;
+      readonly sendQuota?: AccountSendQuota;
       readonly allowUnresolvedLidAutoAlias?: boolean;
       readonly purgeAutoAliases?: boolean;
       readonly stepUp?: OwnerStepUpCredential;
@@ -678,6 +687,7 @@ export class OwnerSocketClient {
     readonly identityAliasIds?: readonly string[] | null;
     readonly replacesTokenId?: string;
     readonly permissionTier?: PermissionTier | null;
+    readonly writeCeiling?: TokenWriteCeiling;
     readonly revealTokens?: boolean;
     readonly stepUp?: OwnerStepUpCredential;
   }): Promise<Record<string, unknown>> {
@@ -695,6 +705,19 @@ export class OwnerSocketClient {
   }> {
     return this.post(`/owner/tokens/${encodeURIComponent(tokenId)}/tier`, {
       permissionTier,
+      ...(stepUp !== undefined ? { stepUp } : {}),
+    });
+  }
+
+  public updateTokenCeiling(
+    tokenId: string,
+    writeCeiling: TokenWriteCeiling,
+    stepUp?: OwnerStepUpCredential,
+  ): Promise<{
+    readonly token: Record<string, unknown>;
+  }> {
+    return this.post(`/owner/tokens/${encodeURIComponent(tokenId)}/ceiling`, {
+      writeCeiling,
       ...(stepUp !== undefined ? { stepUp } : {}),
     });
   }

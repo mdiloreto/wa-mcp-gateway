@@ -1752,7 +1752,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       '--bridge-url',
       '--bridge-secret',
       '--bridge-secret-file',
-      'account add|update|list|link|unlink',
+      'account add|update|preset|list|link|unlink',
       'group create',
       'chats list',
       'chats backfill',
@@ -2470,7 +2470,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     for (const token of [
       'blacklist add|list|remove',
       'elevation grant|list|revoke',
-      'token issue|tier|list|revoke',
+      'token issue|tier|ceiling|list|revoke',
       'stepup challenge|factors|enroll|revoke',
       '--read-mode',
       '--allow-unresolved-lid-auto-alias',
@@ -4175,5 +4175,544 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(
       (sfRun2.data as { totpProvisioning: { secretBase32: string } }).totpProvisioning.secretBase32,
     ).toBe(userSecret);
+  });
+
+  it('rejects invalid write-axis and ceiling values locally with ERR_VALIDATION before any broker request', async () => {
+    const dummySocket = '/tmp/wa-cli-never-connected.sock';
+
+    const helpRun = await execCli(dummySocket, ['--help']);
+    expect(helpRun.result.exitCode).toBe(0);
+    for (const token of [
+      '--write-scope',
+      '--open-approval',
+      '--media-approval',
+      '--send-quota',
+      '--clear-send-quota',
+      '--confirm-open',
+      '--write-ceiling',
+      'account preset',
+      'token issue|tier|ceiling',
+    ]) {
+      expect(helpRun.stdout, `help should document ${token}`).toContain(token);
+    }
+
+    const invalidCases: readonly { readonly desc: string; readonly args: readonly string[] }[] = [
+      {
+        desc: 'invalid --write-scope value',
+        args: ['account', 'update', 'bot', '--write-scope', 'any_number', '--json'],
+      },
+      {
+        desc: 'invalid --open-approval value',
+        args: ['account', 'update', 'bot', '--open-approval', 'sometimes', '--json'],
+      },
+      {
+        desc: 'invalid --media-approval value',
+        args: ['account', 'update', 'bot', '--media-approval', 'elevation', '--json'],
+      },
+      {
+        desc: 'send-quota with unknown key',
+        args: ['account', 'update', 'bot', '--send-quota', '{"bogus":1}', '--json'],
+      },
+      {
+        desc: 'send-quota with zero limit',
+        args: ['account', 'update', 'bot', '--send-quota', '{"perHour":0}', '--json'],
+      },
+      {
+        desc: 'send-quota with non-JSON value',
+        args: ['account', 'update', 'bot', '--send-quota', 'not-json', '--json'],
+      },
+      {
+        desc: '--send-quota combined with --clear-send-quota',
+        args: [
+          'account',
+          'update',
+          'bot',
+          '--send-quota',
+          '{"perHour":30}',
+          '--clear-send-quota',
+          '--json',
+        ],
+      },
+      {
+        desc: 'open preset without --confirm-open',
+        args: ['account', 'preset', 'bot', 'open', '--json'],
+      },
+      {
+        desc: 'open-supervised preset without --confirm-open',
+        args: ['account', 'preset', 'bot', 'open-supervised', '--json'],
+      },
+      {
+        desc: 'unknown preset name',
+        args: ['account', 'preset', 'bot', 'everything', '--json'],
+      },
+      {
+        desc: 'invalid --write-ceiling on token issue',
+        args: [
+          'token',
+          'issue',
+          '--name',
+          't1',
+          '--account',
+          'bot',
+          '--scope',
+          'read',
+          '--write-ceiling',
+          'any_number',
+          '--json',
+        ],
+      },
+      {
+        desc: 'invalid --write-ceiling on token ceiling',
+        args: ['token', 'ceiling', 'tok_a', '--write-ceiling', 'any_number', '--json'],
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const res = await execCli(dummySocket, tc.args);
+      expect(res.result.exitCode, tc.desc).toBe(1);
+      expect((res.json as { error: { code: string } }).error.code, tc.desc).toBe('ERR_VALIDATION');
+    }
+  });
+
+  it('supports account write axes, presets, profile warning, and token write ceilings end-to-end', async () => {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-axes-'));
+    const dbPath = path.join(rootDir, 'broker.db');
+    const blobsDir = path.join(rootDir, 'blobs');
+    const backupsDir = path.join(rootDir, 'backups');
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
+    const slotSecret = 'cli-axes-slot-secret-0123456789abcdef';
+
+    const broker = new BrokerDaemon({
+      dbPath,
+      blobsDir,
+      backupsDir,
+      ownerSocketPath: socketPath,
+      bootstrapSecretFilePath: bootstrapSecretFile,
+      agentHttpHost: '127.0.0.1',
+      agentHttpPort: 0,
+      slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
+      mountGuard: { allowUnsafeMount: true },
+      dispatchPollIntervalMs: 0,
+      gcIntervalMs: 0,
+      runStartupRecovery: false,
+      logLevel: 'silent',
+    });
+    await broker.start();
+
+    const ep = broker.slotRpc.getSlotEndpoint('slot-1');
+    if (ep === null) {
+      throw new Error('slot-1 endpoint missing');
+    }
+    const slot = await connectFakeSlot(ep.host, ep.port, 'slot-1', slotSecret);
+
+    cleanups.push(async () => {
+      await slot.close();
+      await broker.stop();
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'axes-primary',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--name',
+      'Work Axes',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550009999@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+
+    interface AxisView {
+      readonly id: string;
+      readonly readMode?: string;
+      readonly writeScope?: string;
+      readonly openApproval?: string;
+      readonly mediaApproval?: string;
+      readonly sendQuota?: Record<string, number>;
+    }
+    const getAccount = async (id: string): Promise<AxisView> => {
+      const res = await execCli(socketPath, ['account', 'list', '--json']);
+      expect(res.result.exitCode).toBe(0);
+      const found = (res.json as { accounts: AxisView[] }).accounts.find((a) => a.id === id);
+      if (found === undefined) {
+        throw new Error(`account '${id}' missing from account list`);
+      }
+      return found;
+    };
+
+    // Narrow defaults are shown for an account that never set the axes.
+    expect(await getAccount('work')).toMatchObject({
+      readMode: 'whitelist',
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: {},
+    });
+
+    // Update sets the write axes (step-up supplied); the profile warning fires
+    // because no mandate-scoped profile is set yet.
+    const setAxes = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--write-scope',
+      'known_chats',
+      '--open-approval',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(setAxes.result.exitCode).toBe(0);
+    expect(setAxes.stderr).toContain('wa-owner policy set');
+    expect(setAxes.stderr).toContain('mandate-scoped');
+    expect(await getAccount('work')).toMatchObject({
+      writeScope: 'known_chats',
+      openApproval: 'required',
+    });
+
+    // Widening an axis without step-up is rejected and changes nothing.
+    const widenDenied = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--open-approval',
+      'auto',
+      '--json',
+    ]);
+    expect(widenDenied.result.exitCode).toBe(1);
+    expect((widenDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+    expect((await getAccount('work')).openApproval).toBe('required');
+
+    // One widening field gates the whole update.
+    const autoOk = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--open-approval',
+      'auto',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(autoOk.result.exitCode).toBe(0);
+    const mixedDenied = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--open-approval',
+      'required',
+      '--media-approval',
+      'auto',
+      '--json',
+    ]);
+    expect(mixedDenied.result.exitCode).toBe(1);
+    expect((mixedDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+    expect(await getAccount('work')).toMatchObject({
+      openApproval: 'auto',
+      mediaApproval: 'required',
+    });
+
+    // Setting a quota on an account with none is narrowing (ungated); lowering
+    // every axis in one update is also ungated.
+    const quotaSet = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--send-quota',
+      '{"perHour":100}',
+      '--json',
+    ]);
+    expect(quotaSet.result.exitCode).toBe(0);
+    const narrowAll = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--write-scope',
+      'mandate',
+      '--open-approval',
+      'required',
+      '--send-quota',
+      '{"perHour":30}',
+      '--json',
+    ]);
+    expect(narrowAll.result.exitCode).toBe(0);
+    expect(await getAccount('work')).toMatchObject({
+      writeScope: 'mandate',
+      openApproval: 'required',
+      sendQuota: { perHour: 30 },
+    });
+
+    // Clearing the quota removes a limit (widening): gated, then succeeds with step-up.
+    const clearDenied = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--clear-send-quota',
+      '--json',
+    ]);
+    expect(clearDenied.result.exitCode).toBe(1);
+    expect((clearDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+    const clearOk = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--clear-send-quota',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(clearOk.result.exitCode).toBe(0);
+    expect((await getAccount('work')).sendQuota).toEqual({});
+
+    // Existing gated cases stay gated: displayName, purge-auto-aliases, unknown id.
+    for (const args of [
+      ['account', 'update', 'work', '--display-name', 'Renamed', '--json'],
+      ['account', 'update', 'work', '--purge-auto-aliases', '--json'],
+      ['account', 'update', 'ghost', '--write-scope', 'known_chats', '--json'],
+    ] as const) {
+      const denied = await execCli(socketPath, [...args]);
+      expect(denied.result.exitCode).toBe(1);
+      expect((denied.json as { error: { code: string } }).error.code).toBe(
+        'ERR_STEP_UP_REQUIRED',
+      );
+    }
+
+    // Open preset without --confirm-open fails and changes nothing.
+    const unconfirmed = await execCli(socketPath, [
+      'account',
+      'preset',
+      'work',
+      'open',
+      '--json',
+    ]);
+    expect(unconfirmed.result.exitCode).toBe(1);
+    expect((unconfirmed.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+    expect((await getAccount('work')).writeScope).toBe('mandate');
+
+    // Preset prints the widening axes; a newly set quota is narrowing, not widening.
+    const supervised = await execCli(socketPath, [
+      'account',
+      'preset',
+      'work',
+      'open-supervised',
+      '--confirm-open',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(supervised.result.exitCode).toBe(0);
+    expect(supervised.stderr).toContain('Widening axes: readMode, writeScope');
+    expect(supervised.stderr).toContain('wa-owner policy set');
+    expect(await getAccount('work')).toMatchObject({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: { perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 },
+    });
+
+    // The open preset widens openApproval from the open-supervised state.
+    const openPreset = await execCli(socketPath, [
+      'account',
+      'preset',
+      'work',
+      'open',
+      '--confirm-open',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(openPreset.result.exitCode).toBe(0);
+    expect(openPreset.stderr).toContain('Widening axes: openApproval');
+    expect((await getAccount('work')).openApproval).toBe('auto');
+
+    // A narrowing preset is ungated.
+    const readOnlyPreset = await execCli(socketPath, [
+      'account',
+      'preset',
+      'work',
+      'read-only',
+      '--json',
+    ]);
+    expect(readOnlyPreset.result.exitCode).toBe(0);
+    expect(await getAccount('work')).toMatchObject({
+      writeScope: 'none',
+      openApproval: 'required',
+    });
+
+    // Token issue: default ceiling is mandate; --write-ceiling known_chats sticks.
+    const defaultTok = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'axes-default',
+      '--account',
+      'work',
+      '--scope',
+      'read,send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(defaultTok.result.exitCode).toBe(0);
+    const defaultTokId = (defaultTok.json as { record: { id: string } }).record.id;
+
+    const openTok = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'axes-open',
+      '--account',
+      'work',
+      '--scope',
+      'read,send:text',
+      '--write-ceiling',
+      'known_chats',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(openTok.result.exitCode).toBe(0);
+    const openTokId = (openTok.json as { record: { id: string } }).record.id;
+
+    const tokList = await execCli(socketPath, ['token', 'list', '--json']);
+    expect(tokList.result.exitCode).toBe(0);
+    const tokViews = (tokList.json as { tokens: { id: string; writeCeiling?: string }[] }).tokens;
+    expect(tokViews.find((t) => t.id === defaultTokId)?.writeCeiling).toBe('mandate');
+    expect(tokViews.find((t) => t.id === openTokId)?.writeCeiling).toBe('known_chats');
+
+    // Raising the ceiling needs step-up; lowering it does not.
+    const raiseDenied = await execCli(socketPath, [
+      'token',
+      'ceiling',
+      defaultTokId,
+      '--write-ceiling',
+      'known_chats',
+      '--json',
+    ]);
+    expect(raiseDenied.result.exitCode).toBe(1);
+    expect((raiseDenied.json as { error: { code: string } }).error.code).toBe(
+      'ERR_STEP_UP_REQUIRED',
+    );
+    const raiseOk = await execCli(socketPath, [
+      'token',
+      'ceiling',
+      defaultTokId,
+      '--write-ceiling',
+      'known_chats',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(raiseOk.result.exitCode).toBe(0);
+    expect(
+      (raiseOk.json as { token: { writeCeiling: string } }).token.writeCeiling,
+    ).toBe('known_chats');
+    const lowerOk = await execCli(socketPath, [
+      'token',
+      'ceiling',
+      defaultTokId,
+      '--write-ceiling',
+      'mandate',
+      '--json',
+    ]);
+    expect(lowerOk.result.exitCode).toBe(0);
+    expect((lowerOk.json as { token: { writeCeiling: string } }).token.writeCeiling).toBe(
+      'mandate',
+    );
+
+    // Raising the ceiling of a send-only token is rejected with ERR_VALIDATION.
+    const sendOnlyTok = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'axes-send-only',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(sendOnlyTok.result.exitCode).toBe(0);
+    const sendOnlyTokId = (sendOnlyTok.json as { record: { id: string } }).record.id;
+    const raiseSendOnly = await execCli(socketPath, [
+      'token',
+      'ceiling',
+      sendOnlyTokId,
+      '--write-ceiling',
+      'known_chats',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(raiseSendOnly.result.exitCode).toBe(1);
+    expect((raiseSendOnly.json as { error: { code: string } }).error.code).toBe('ERR_VALIDATION');
+
+    // Human (non-JSON) list output also shows the axes and the ceiling.
+    const humanTokens = await execCli(socketPath, ['token', 'list']);
+    expect(humanTokens.result.exitCode).toBe(0);
+    expect(humanTokens.stdout).toContain('writeCeiling');
+    const humanAccounts = await execCli(socketPath, ['account', 'list']);
+    expect(humanAccounts.result.exitCode).toBe(0);
+    for (const field of ['writeScope', 'openApproval', 'mediaApproval', 'sendQuota']) {
+      expect(humanAccounts.stdout).toContain(field);
+    }
+
+    // Once the mandate-scoped profile is set, the profile warning no longer fires.
+    const polSet = await execCli(socketPath, [
+      'policy',
+      'set',
+      '--account',
+      'work',
+      '--profiles',
+      'mandate-scoped',
+      '--approval-default',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(polSet.result.exitCode).toBe(0);
+    const reopenOk = await execCli(socketPath, [
+      'account',
+      'update',
+      'work',
+      '--write-scope',
+      'known_chats',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(reopenOk.result.exitCode).toBe(0);
+    expect(reopenOk.stderr).not.toContain('do not include');
+    expect((await getAccount('work')).writeScope).toBe('known_chats');
   });
 });

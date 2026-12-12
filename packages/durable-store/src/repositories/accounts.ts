@@ -1,15 +1,27 @@
 import {
+  AccountMediaApprovalSchema,
+  AccountOpenApprovalSchema,
   AccountReadModeSchema,
   AccountRoleSchema,
+  AccountSendQuotaSchema,
   AccountStatusSchema,
+  AccountWriteScopeSchema,
   GatewayError,
   PolicyProfileSchema,
+  normalizeAccountMediaApproval,
+  normalizeAccountOpenApproval,
   normalizeAccountReadMode,
   normalizeAccountRole,
+  normalizeAccountSendQuota,
+  normalizeAccountWriteScope,
   normalizeJid,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
   type AccountReadMode,
   type AccountRole,
+  type AccountSendQuota,
   type AccountStatus,
+  type AccountWriteScope,
   type PolicyProfile,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
@@ -28,6 +40,10 @@ interface AccountRow {
   readonly display_name: string;
   readonly role: string;
   readonly read_mode: string;
+  readonly write_scope: string;
+  readonly open_approval: string;
+  readonly media_approval: string;
+  readonly send_quota_json: string;
   readonly allow_unresolved_lid_auto_alias: number;
   readonly status: string;
   readonly self_pn_jid: string | null;
@@ -54,12 +70,24 @@ function mapRowToAccount(row: AccountRow): AccountRecord {
   const status: AccountStatus = AccountStatusSchema.parse(row.status);
   const role: AccountRole = AccountRoleSchema.parse(row.role);
   const readMode: AccountReadMode = AccountReadModeSchema.parse(row.read_mode);
+  const writeScope: AccountWriteScope = AccountWriteScopeSchema.parse(row.write_scope);
+  const openApproval: AccountOpenApproval = AccountOpenApprovalSchema.parse(row.open_approval);
+  const mediaApproval: AccountMediaApproval = AccountMediaApprovalSchema.parse(
+    row.media_approval,
+  );
+  const sendQuota: AccountSendQuota = AccountSendQuotaSchema.parse(
+    JSON.parse(row.send_quota_json) as unknown,
+  );
   return {
     id: row.id,
     slotId: row.slot_id,
     displayName: row.display_name,
     role,
     readMode,
+    writeScope,
+    openApproval,
+    mediaApproval,
+    sendQuota,
     allowUnresolvedLidAutoAlias: row.allow_unresolved_lid_auto_alias === 1,
     status,
     policyProfiles: parsePolicyProfiles(row.profiles_json),
@@ -79,6 +107,10 @@ const SELECT_ACCOUNT_BASE = `
     a.display_name,
     a.role,
     a.read_mode,
+    a.write_scope,
+    a.open_approval,
+    a.media_approval,
+    a.send_quota_json,
     a.allow_unresolved_lid_auto_alias,
     a.status,
     a.self_pn_jid,
@@ -100,6 +132,12 @@ export class AccountsRepository {
     const now = input.now ?? new Date().toISOString();
     const role: AccountRole = normalizeAccountRole(input.role);
     const readMode: AccountReadMode = normalizeAccountReadMode(input.readMode);
+    const writeScope: AccountWriteScope = normalizeAccountWriteScope(input.writeScope);
+    const openApproval: AccountOpenApproval = normalizeAccountOpenApproval(input.openApproval);
+    const mediaApproval: AccountMediaApproval = normalizeAccountMediaApproval(
+      input.mediaApproval,
+    );
+    const sendQuota: AccountSendQuota = normalizeAccountSendQuota(input.sendQuota);
     const allowUnresolvedLidAutoAlias = input.allowUnresolvedLidAutoAlias === true ? 1 : 0;
     const status: AccountStatus = AccountStatusSchema.parse(
       input.status ?? (input.slotId ? 'disconnected' : 'unbound'),
@@ -138,10 +176,10 @@ export class AccountsRepository {
       this.database.db
         .prepare(
           `INSERT INTO accounts (
-            id, slot_id, display_name, role, read_mode, allow_unresolved_lid_auto_alias,
+            id, slot_id, display_name, role, read_mode, write_scope, open_approval, media_approval, send_quota_json, allow_unresolved_lid_auto_alias,
             status, self_pn_jid, self_lid_jid,
             disconnect_reason, linked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
         )
         .run(
           input.id,
@@ -149,6 +187,10 @@ export class AccountsRepository {
           input.displayName,
           role,
           readMode,
+          writeScope,
+          openApproval,
+          mediaApproval,
+          JSON.stringify(sendQuota),
           allowUnresolvedLidAutoAlias,
           status,
           pnJid,
@@ -309,6 +351,22 @@ export class AccountsRepository {
         input.role !== undefined ? normalizeAccountRole(input.role) : current.role;
       const nextReadMode =
         input.readMode !== undefined ? normalizeAccountReadMode(input.readMode) : current.readMode;
+      const nextWriteScope =
+        input.writeScope !== undefined
+          ? normalizeAccountWriteScope(input.writeScope)
+          : current.writeScope;
+      const nextOpenApproval =
+        input.openApproval !== undefined
+          ? normalizeAccountOpenApproval(input.openApproval)
+          : current.openApproval;
+      const nextMediaApproval =
+        input.mediaApproval !== undefined
+          ? normalizeAccountMediaApproval(input.mediaApproval)
+          : current.mediaApproval;
+      const nextSendQuota =
+        input.sendQuota !== undefined
+          ? normalizeAccountSendQuota(input.sendQuota)
+          : current.sendQuota;
       const nextAllowUnresolvedLidAutoAlias =
         input.allowUnresolvedLidAutoAlias ?? current.allowUnresolvedLidAutoAlias;
       const nextStatus =
@@ -351,6 +409,10 @@ export class AccountsRepository {
             display_name = ?,
             role = ?,
             read_mode = ?,
+            write_scope = ?,
+            open_approval = ?,
+            media_approval = ?,
+            send_quota_json = ?,
             allow_unresolved_lid_auto_alias = ?,
             status = ?,
             self_pn_jid = ?,
@@ -365,6 +427,10 @@ export class AccountsRepository {
           input.displayName ?? current.displayName,
           nextRole,
           nextReadMode,
+          nextWriteScope,
+          nextOpenApproval,
+          nextMediaApproval,
+          JSON.stringify(nextSendQuota),
           nextAllowUnresolvedLidAutoAlias ? 1 : 0,
           nextStatus,
           nextPnJid,
