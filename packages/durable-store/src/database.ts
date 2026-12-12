@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
@@ -56,6 +56,17 @@ export function validateBackupFilename(filename: string): string {
   return filename;
 }
 
+function restrictFilePermissions(filePath: string): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {
+    // Some mounted volumes do not support POSIX permission changes.
+  }
+}
+
 export class DurableSqliteDatabase {
   public readonly dbPath: string;
   public readonly timeoutMs: number;
@@ -84,7 +95,7 @@ export class DurableSqliteDatabase {
     if (options.dbPath !== ':memory:') {
       const parentDir = path.dirname(path.resolve(options.dbPath));
       if (!existsSync(parentDir)) {
-        mkdirSync(parentDir, { recursive: true });
+        mkdirSync(parentDir, { recursive: true, mode: 0o700 });
       }
     }
 
@@ -94,8 +105,18 @@ export class DurableSqliteDatabase {
     });
 
     try {
+      if (this.dbPath !== ':memory:') {
+        restrictFilePermissions(this.dbPath);
+      }
       this.configurePragmas();
       applyMigrations(this.db, options.migrations ?? MIGRATIONS);
+      if (this.dbPath !== ':memory:') {
+        for (const sidecar of [`${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
+          if (existsSync(sidecar)) {
+            restrictFilePermissions(sidecar);
+          }
+        }
+      }
     } catch (err) {
       if (this.db.isOpen) {
         this.db.close();
@@ -198,7 +219,7 @@ export class DurableSqliteDatabase {
     const safeName = validateBackupFilename(filename);
     const resolvedDir = path.resolve(backupsDir);
     if (!existsSync(resolvedDir)) {
-      mkdirSync(resolvedDir, { recursive: true });
+      mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
     }
 
     const targetPath = path.resolve(resolvedDir, safeName);
@@ -219,6 +240,7 @@ export class DurableSqliteDatabase {
     }
 
     this.db.prepare('VACUUM INTO ?').run(targetPath);
+    restrictFilePermissions(targetPath);
 
     // Verify self-contained snapshot integrity in read-only mode.
     const verifyDb = new DatabaseSync(targetPath, { readOnly: true });

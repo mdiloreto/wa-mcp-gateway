@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -18,8 +19,10 @@ import {
 } from '@wa-mcp-gateway/core-contracts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
+  buildMcpServerOptionsFromEnv,
   createBrokerAgentClient,
   createMcpHttpServer,
+  DEFAULT_LISTEN_HOST,
   type McpHttpServer,
 } from '../src/index.js';
 import { startFakeBrokerServer, type FakeBrokerServer } from './fake-broker.js';
@@ -527,6 +530,50 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
     });
   });
 
+  it('defaults to loopback and 256 connections, allowing an explicit bind override', () => {
+    expect(DEFAULT_LISTEN_HOST).toBe('127.0.0.1');
+    expect(buildMcpServerOptionsFromEnv({}).listenHost).toBe('127.0.0.1');
+    expect(buildMcpServerOptionsFromEnv({ MCP_LISTEN_HOST: '0.0.0.0' }).listenHost).toBe('0.0.0.0');
+    expect(mcpServer.server.maxConnections).toBe(256);
+  });
+
+  async function sendUnfinishedBody(body: string): Promise<string> {
+    const server = createMcpHttpServer({
+      listenPort: 0,
+      brokerBaseUrl: fakeBroker.baseUrl,
+      maxBodyBytes: 4,
+      bodyReadTimeoutMs: 50,
+    });
+    const { port } = await server.start();
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+    try {
+      socket.write(
+        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n` +
+          `Authorization: Bearer ${TOKEN_A}\r\nTransfer-Encoding: chunked\r\n\r\n` +
+          `${body.length.toString(16)}\r\n${body}\r\n`,
+      );
+      await once(socket, 'close', { signal: AbortSignal.timeout(3000) });
+      return Buffer.concat(chunks).toString('utf8');
+    } finally {
+      socket.destroy();
+      await server.stop();
+    }
+  }
+
+  it('disconnects a stalled body after token introspection', async () => {
+    expect(await sendUnfinishedBody('{')).toBe('');
+    expect(fakeBroker.stats.introspectCalls).toBe(1);
+  });
+
+  it('finishes the 413 response and closes an oversized unfinished chunked request', async () => {
+    const response = await sendUnfinishedBody('12345');
+    expect(response).toMatch(/^HTTP\/1\.1 413 /);
+    expect(response).toMatch(/\r\nConnection: close\r\n/i);
+    expect(response).toContain('ERR_PAYLOAD_TOO_LARGE');
+  });
+
   describe('custom 6 MiB body parser and 4 MiB decoded media staging', () => {
     it('accepts 4 MiB decoded PDF, returns ERR_MEDIA_TOO_LARGE for 4 MiB + 1 byte, and HTTP 413 ERR_PAYLOAD_TOO_LARGE for > 6 MiB raw body', async () => {
       const client = await connectMcpClient(mcpUrl, TOKEN_A);
@@ -599,6 +646,7 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
           body: oversizedBody,
         });
         expect(res413.status).toBe(413);
+        expect(res413.headers.connection).toBe('close');
         expect(ErrorEnvelopeSchema.parse(JSON.parse(res413.text)).code).toBe(
           'ERR_PAYLOAD_TOO_LARGE',
         );

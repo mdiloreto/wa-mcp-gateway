@@ -205,6 +205,37 @@ describe('Egress Proxy end-to-end TCP server', () => {
     return { proxy, port: addr.port, logs, rawLogChunks };
   }
 
+  it('drops connections beyond maxConnections before processing headers', async () => {
+    const { port, logs } = await startProxy({ maxConnections: 1 });
+    const first = await connectLocalSocket(port);
+    try {
+      const second = await connectLocalSocket(port);
+      await waitForClose(second);
+      expect(logs).toEqual([]);
+      expect(first.destroyed).toBe(false);
+    } finally {
+      first.destroy();
+    }
+  });
+
+  it('denies excess sockets per IP before reading bytes and releases capacity on close', async () => {
+    const { port, logs } = await startProxy({ maxSocketsPerIp: 1 });
+    const first = await connectLocalSocket(port);
+    const second = await connectLocalSocket(port);
+    await waitForClose(second);
+    expect(logs).toMatchObject([{
+      slot: '127.0.0.1',
+      decision: 'deny',
+      status: 503,
+      bytesTransferred: 0,
+      reason: 'socket_limit_per_ip_exceeded',
+    }]);
+    first.end();
+    await waitForClose(first);
+    const response = await sendRawRequestAndReadResponse(port, 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');
+    expect(response).toContain('405 Method Not Allowed');
+  });
+
   it('rejects non-CONNECT methods with exact HTTP 405 and zero DNS/dial calls', async () => {
     let dnsCalled = false;
     let dialCalled = false;
