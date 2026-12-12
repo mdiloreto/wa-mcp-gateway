@@ -140,7 +140,11 @@ Running on a personal macOS, Windows (WSL2 / Docker Desktop), or Linux workstati
 ```bash
 # 1. Install standalone CLIs (Node.js 26.x) or run via `npx @wa-mcp-gateway/owner-cli`
 npm install -g @wa-mcp-gateway/owner-cli @wa-mcp-gateway/mcp-stdio
+```
 
+If npm Trusted Publishing is not yet active, install the checksummed `.tgz` tarballs attached to the [GitHub Release](https://github.com/mdiloreto/wa-mcp-gateway/releases/latest) or run the CLIs from a local build as shown below.
+
+```bash
 # 2. Download digest-pinned compose.desktop.yaml into a fresh folder & generate 0400 slot secrets
 mkdir -p wa-mcp-gateway && cd wa-mcp-gateway
 curl -fsSLO https://github.com/mdiloreto/wa-mcp-gateway/releases/latest/download/compose.desktop.yaml
@@ -158,6 +162,14 @@ docker compose -f deploy/desktop/compose.desktop.yaml -f deploy/desktop/compose.
 ```
 
 See **[`docs/desktop-setup.md`](docs/desktop-setup.md)** for full macOS/Windows/Linux setup, tarball checksum verification, security tradeoffs, and Owner HTTP Bridge pairing instructions.
+
+### Verify published container image provenance
+
+Use GitHub CLI to verify each image's build attestation against this repository. Replace `<role>` with `broker`, `transport-worker`, `egress-proxy`, or `mcp-server` and select your release version:
+
+```bash
+gh attestation verify 'oci://ghcr.io/mdiloreto/wa-mcp-gateway/<role>:1.3.0' -R mdiloreto/wa-mcp-gateway
+```
 
 ### Prerequisites (Hardened Linux Profile)
 

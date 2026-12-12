@@ -54,6 +54,14 @@ Both deployment profiles enforce the same container, network, storage, and polic
 | **Host OS-user isolation** | Dedicated non-privileged agent OS user (`wa-agent`), enforced fail-hard by `wa-owner doctor --profile hardened` | **Shared desktop OS user** (explicitly surfaced as `shared_desktop_os_user` warning by `wa-owner doctor --profile desktop`) |
 | **Process memory inspection protection** | `kernel.yama.ptrace_scope >= 1` enforced fail-hard | **Not enforced on single-user desktop hosts** (explicitly surfaced as `ptrace_scope_unverified_on_desktop` warning) |
 
+### DNS and host connectivity
+
+In our Docker tests, external DNS lookups failed closed (`ESERVFAIL`) in `broker` and `transport-slot-*`, which attach only to `internal: true` networks. `mcp-server` also joins the `mcp-host` bridge so Docker can forward traffic from `127.0.0.1:8788`. It can resolve external names through Docker's embedded resolver. Treat it as a stateless, bearer-authenticated endpoint with no WhatsApp credentials, not as DNS-isolated.
+
+### Autonomous sends
+
+A Passkey-approved mandate with `approvalMode: "auto"` lets an agent send without a human approving each message. Keep the permitted aliases, send budget, and rate limits narrow. L4 Elevation Grants have a different boundary: sends with tainted tokens and all `send:media` operations under those grants always require human approval.
+
 ### Explicit Out-of-Scope & Known Limitations
 
 - **Host root, owner OS user, or Docker daemon compromise:** On a single-user Docker Desktop machine, any process running under your OS user account can access the Docker daemon or local files owned by that user. Use the Hardened Linux profile (or a dedicated VM/microVM) when running untrusted agent code that requires OS-user isolation from the owner.
