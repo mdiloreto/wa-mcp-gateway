@@ -340,7 +340,7 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 #### Limitations
 
 - `received` counts messages the transport emitted for the requested chat. The broker may still drop or dedupe some (for example unregistered or duplicate messages), so it is an upper bound on what was stored.
-- Group history messages whose sender is known only by a LID, with no resolvable phone number, are skipped and not counted in `received`: without the phone number a phone-number blacklist could not be applied to the sender.
+- Group history messages whose sender is not a phone number and cannot be resolved to one (for example a LID with no stored mapping) are skipped and not counted in `received`: without the phone number a phone-number blacklist could not be applied to the sender.
 - Backfilled messages get new message sequence numbers. An agent that follows the message cursor (`wa_messages_wait`) sees them as new events, out of chronological order. Only backfill chats whose agents can handle old messages.
 - Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
 - Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
