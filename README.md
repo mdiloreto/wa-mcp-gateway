@@ -12,7 +12,10 @@
 
 `wa-mcp-gateway` lets coding and automation agents—**Claude Code**, **Codex CLI**, **OpenCode**, **Hermes**, **Cursor**, or any MCP client—read and send WhatsApp messages through a **curated, fail-closed 12-tool surface**. It keeps WhatsApp session keys, raw JIDs, unrestricted outbound sending, internet egress, and host credentials strictly out of the agent's reach.
 
-`Node.js 26.x` · `Docker Engine >= 28` · `12 Curated MCP Tools` · `MIT License`
+`Status: Public Beta` · `Node.js 26.x` · `Docker Engine >= 28` · `12 Curated MCP Tools` · `MIT License`
+
+> [!NOTE]
+> **Public Beta:** The security architecture, multi-arch GHCR container images (with SBOM and SLSA provenance attestations), and Docker Compose profiles are hardened and ready to test. Cross-platform Docker Desktop UX (macOS / Windows WSL2) and npm Trusted Publishing are still stabilizing — we recommend starting with a dedicated or secondary WhatsApp account and tracking GA progress or sharing feedback in [#38](https://github.com/mdiloreto/wa-mcp-gateway/issues/38).
 
 ---
 
