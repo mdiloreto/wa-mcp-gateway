@@ -11,7 +11,10 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ACCOUNT_PRESET_NAMES,
+  ACCOUNT_PRESETS,
   ALLOWED_MEDIA_MIME_TYPES,
+  AccountSendQuotaSchema,
   AccountStatusSchema,
   BlacklistScopeSchema,
   DEFAULT_CHAT_BACKFILL_COUNT,
@@ -37,16 +40,27 @@ import {
   PN_JID_DOMAIN,
   PermissionTierSchema,
   TokenScopeSchema,
+  TokenWriteCeilingSchema,
   isGatewayError,
+  normalizeAccountMediaApproval,
+  normalizeAccountOpenApproval,
   normalizeAccountReadMode,
   normalizeAccountRole,
+  normalizeAccountSendQuota,
+  normalizeAccountWriteScope,
   normalizeE164Digits,
   normalizeJid,
+  normalizeTokenWriteCeiling,
   resolvePermissionTierRank,
   sanitizeUntrustedText,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
+  type AccountPresetName,
   type AccountReadMode,
   type AccountRole,
+  type AccountSendQuota,
   type AccountStatus,
+  type AccountWriteScope,
   type BatchStepUpOperation,
   type BlacklistScope,
   type ElevationAction,
@@ -61,6 +75,7 @@ import {
   type OwnerStepUpCredential,
   type PermissionTier,
   type TokenScope,
+  type TokenWriteCeiling,
 } from '@wa-mcp-gateway/core-contracts';
 import qrcodeTerminal from 'qrcode-terminal';
 import {
@@ -140,6 +155,8 @@ const BOOLEAN_FLAGS = new Set([
   'revoke-previous',
   'active-only',
   'clear-rate-limit',
+  'clear-send-quota',
+  'confirm-open',
   'allow-multi-alias-personal',
   'allow-unthrottled-personal',
   'stepup-passkey',
@@ -184,6 +201,11 @@ const VALUE_FLAGS = new Set([
   'display-name',
   'role',
   'read-mode',
+  'write-scope',
+  'open-approval',
+  'media-approval',
+  'send-quota',
+  'write-ceiling',
   'slot',
   'pn-jid',
   'lid-jid',
@@ -270,9 +292,15 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'display-name',
     'role',
     'read-mode',
+    'write-scope',
+    'open-approval',
+    'media-approval',
+    'send-quota',
+    'clear-send-quota',
     'allow-unresolved-lid-auto-alias',
     'purge-auto-aliases',
   ]),
+  'account preset': new Set([...STEPUP_FLAGS, 'account', 'confirm-open']),
   'account identity': new Set([...STEPUP_FLAGS, 'account', 'pn-jid', 'lid-jid', 'status']),
   'account list': new Set<string>(),
   'account link': new Set([...STEPUP_FLAGS, 'account', 'pairing-code', 'max-events', 'timeout-ms']),
@@ -392,8 +420,10 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'identity-aliases',
     'replaces',
     'reveal-tokens',
+    'write-ceiling',
   ]),
   'token tier': new Set([...STEPUP_FLAGS, 'id', 'tier']),
+  'token ceiling': new Set([...STEPUP_FLAGS, 'id', 'write-ceiling']),
   'token list': new Set<string>(),
   'token revoke': new Set(['id']),
   batch: new Set([...STEPUP_FLAGS, 'file', 'ops-json', 'batch-id', 'reveal-tokens']),
@@ -1599,6 +1629,176 @@ function formatHumanMandateList(data: {
   return `${lines.join('\n')}\n`;
 }
 
+// --------------------------------------------------------------------------
+// Account write axes helpers (open-permission-axes). The CLI compares against
+// the stored account from GET /owner/accounts to decide whether to request a
+// step-up credential; the broker stays authoritative for the actual gating.
+// --------------------------------------------------------------------------
+
+interface StoredAccountAxesView {
+  readonly id: string;
+  readonly readMode?: AccountReadMode | null;
+  readonly writeScope?: AccountWriteScope | null;
+  readonly openApproval?: AccountOpenApproval | null;
+  readonly mediaApproval?: AccountMediaApproval | null;
+  readonly sendQuota?: AccountSendQuota | null;
+}
+
+interface NormalizedAccountAxes {
+  readonly readMode: AccountReadMode;
+  readonly writeScope: AccountWriteScope;
+  readonly openApproval: AccountOpenApproval;
+  readonly mediaApproval: AccountMediaApproval;
+  readonly sendQuota: AccountSendQuota;
+}
+
+const WRITE_SCOPE_RANK: Readonly<Record<AccountWriteScope, number>> = {
+  none: 0,
+  mandate: 1,
+  known_chats: 2,
+};
+const OPEN_APPROVAL_RANK: Readonly<Record<AccountOpenApproval, number>> = {
+  required: 0,
+  elevation: 1,
+  auto: 2,
+};
+const MEDIA_APPROVAL_RANK: Readonly<Record<AccountMediaApproval, number>> = {
+  required: 0,
+  auto: 1,
+};
+const READ_MODE_RANK: Readonly<Record<AccountReadMode, number>> = {
+  whitelist: 0,
+  all_except_blacklist: 1,
+};
+const SEND_QUOTA_LIMIT_KEYS = [
+  'perMinute',
+  'perHour',
+  'perDay',
+  'distinctRecipientsPerDay',
+] as const;
+
+function normalizeStoredAccountAxes(
+  view: StoredAccountAxesView | undefined,
+): NormalizedAccountAxes {
+  return {
+    readMode: normalizeAccountReadMode(view?.readMode),
+    writeScope: normalizeAccountWriteScope(view?.writeScope),
+    openApproval: normalizeAccountOpenApproval(view?.openApproval),
+    mediaApproval: normalizeAccountMediaApproval(view?.mediaApproval),
+    sendQuota: normalizeAccountSendQuota(view?.sendQuota),
+  };
+}
+
+function isSendQuotaWider(previous: AccountSendQuota, next: AccountSendQuota): boolean {
+  return SEND_QUOTA_LIMIT_KEYS.some((key) => {
+    const before = previous[key];
+    const after = next[key];
+    return before !== undefined && (after === undefined || after > before);
+  });
+}
+
+function listWideningAccountAxes(
+  stored: NormalizedAccountAxes,
+  next: {
+    readonly readMode?: AccountReadMode;
+    readonly writeScope?: AccountWriteScope;
+    readonly openApproval?: AccountOpenApproval;
+    readonly mediaApproval?: AccountMediaApproval;
+    readonly sendQuota?: AccountSendQuota;
+  },
+): string[] {
+  const widening: string[] = [];
+  if (
+    next.readMode !== undefined &&
+    READ_MODE_RANK[next.readMode] > READ_MODE_RANK[stored.readMode]
+  ) {
+    widening.push('readMode');
+  }
+  if (
+    next.writeScope !== undefined &&
+    WRITE_SCOPE_RANK[next.writeScope] > WRITE_SCOPE_RANK[stored.writeScope]
+  ) {
+    widening.push('writeScope');
+  }
+  if (
+    next.openApproval !== undefined &&
+    OPEN_APPROVAL_RANK[next.openApproval] > OPEN_APPROVAL_RANK[stored.openApproval]
+  ) {
+    widening.push('openApproval');
+  }
+  if (
+    next.mediaApproval !== undefined &&
+    MEDIA_APPROVAL_RANK[next.mediaApproval] > MEDIA_APPROVAL_RANK[stored.mediaApproval]
+  ) {
+    widening.push('mediaApproval');
+  }
+  if (next.sendQuota !== undefined && isSendQuotaWider(stored.sendQuota, next.sendQuota)) {
+    widening.push('sendQuota');
+  }
+  return widening;
+}
+
+async function fetchStoredAccountAxes(
+  client: OwnerSocketClient,
+  accountId: string,
+): Promise<NormalizedAccountAxes | undefined> {
+  try {
+    const listed = await client.get<{
+      readonly accounts: readonly StoredAccountAxesView[];
+    }>('/owner/accounts');
+    const existing = listed.accounts.find((a) => a.id === accountId);
+    return existing !== undefined ? normalizeStoredAccountAxes(existing) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseSendQuotaFlag(raw: string): AccountSendQuota {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Flag --send-quota must be a JSON object (e.g. \'{"perHour":30}\')',
+      { field: 'send-quota' },
+    );
+  }
+  const validated = AccountSendQuotaSchema.safeParse(parsed);
+  if (!validated.success) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'Invalid --send-quota: limits must be positive integers (perMinute, perHour, perDay, distinctRecipientsPerDay) with no unknown keys',
+      { field: 'send-quota' },
+    );
+  }
+  return validated.data;
+}
+
+async function warnIfOpenPathBlockedByProfiles(
+  client: OwnerSocketClient,
+  accountId: string,
+  resultingWriteScope: AccountWriteScope,
+  stderr: (text: string) => void,
+): Promise<void> {
+  if (resultingWriteScope !== 'known_chats') {
+    return;
+  }
+  try {
+    const policyData = await client.get<{
+      readonly accountPolicy: { readonly profiles: readonly string[] } | null;
+    }>(`/owner/policies/${encodeURIComponent(accountId)}`);
+    const profiles = policyData.accountPolicy?.profiles ?? [];
+    if (!profiles.includes('mandate-scoped')) {
+      stderr(
+        `Warning: account '${accountId}' now has writeScope 'known_chats', but its policy profiles do not include 'mandate-scoped', so the open path will not authorize sends. Fix: wa-owner policy set --account ${accountId} --profiles mandate-scoped\n`,
+      );
+    }
+  } catch {
+    // The update already succeeded; a failed profile lookup must not fail it.
+  }
+}
+
 /**
  * Executes the host `wa-owner` CLI against `/run/wa-gateway/owner.sock`.
  * Every subcommand supports `--json` structured output.
@@ -1702,7 +1902,7 @@ export async function runOwnerCli(
         'Commands:',
         '  init                                   Bootstrap initial step-up factor (TOTP or passphrase)',
         '  stepup challenge|factors|enroll|revoke Manage step-up challenges and enrolled factors',
-        '  account add|update|list|link|unlink|identity Manage accounts, roles, readMode, identity, and transport slots',
+        '  account add|update|preset|list|link|unlink|identity Manage accounts, roles, readMode, write axes, presets, identity, and transport slots',
         '  blacklist add|list|remove              Manage account-wide and token-specific hard-deny chat blacklists',
         '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
         '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
@@ -1711,7 +1911,7 @@ export async function runOwnerCli(
         '  policy set|get                         Configure account/alias policy profiles',
         '  mandate create|renew|revoke|list       Manage token-bound outbound mandates',
         '  elevation grant|list|revoke            Manage scoped short-lived JIT elevation grants (L4 tokens)',
-        '  token issue|tier|list|revoke           Issue, adjust permission tier (L0-L4), list, and revoke tokens',
+        '  token issue|tier|ceiling|list|revoke     Issue, adjust permission tier (L0-L4) and write ceiling, list, and revoke tokens',
         '  batch [--file <ops.json>] | status     Execute atomic step-up batch setup or inspect batch status',
         '  outbox list|approve|reject|resolve     Inspect and manage outbox approvals & uncertain rows',
         '  media stage                            Stage owner media (<= 64 MiB)',
@@ -1735,8 +1935,16 @@ export async function runOwnerCli(
         '    --role <bot|personal>                Account role (default: bot on add; step-up gated on update)',
         '    --display-name <name>                (update) Updated account display name',
         '    --read-mode <whitelist|all_except_blacklist> (update) Account inbound read mode (widening step-up gated)',
+        '    --write-scope <none|mandate|known_chats> (update) Account outbound write scope (widening step-up gated)',
+        '    --open-approval <required|elevation|auto> (update) Open-path approval mode (widening step-up gated)',
+        '    --media-approval <required|auto>     (update) Media open-path approval mode (widening step-up gated)',
+        '    --send-quota <json>                  (update) Account send quota JSON object, e.g. \'{"perHour":30}\' (raising/removing a limit step-up gated)',
+        '    --clear-send-quota                   (update) Remove every account send limit (step-up gated: removing limits widens)',
         '    --allow-unresolved-lid-auto-alias <true|false> (update) Permit unresolved-LID auto-aliases (enabling step-up gated)',
         '    --purge-auto-aliases                 (update) Atomically delete all source=auto aliases and their messages (step-up gated)',
+        '  account preset:',
+        '    <accountId> <name>                   Preset name: read-only, allowlist, elevated, open-supervised, or open',
+        '    --confirm-open                       Required to apply the open and open-supervised presets',
         '  blacklist add|list|remove:',
         '    --account <id>                       Target account ID',
         '    --jid <jid> / --alias <aliasId>      Target JID(s) (repeatable/csv) or registered alias ID',
@@ -1781,8 +1989,9 @@ export async function runOwnerCli(
         '    --approval <required|auto>           Approval mode (default: required; auto forbidden with all_except_blacklist)',
         '    --rate-limit <count/period>          Rolling rate limit (e.g. 5/3600, 5/60m, or none)',
         '    --include-inactive                   (list) Include revoked/expired elevation grants',
-        '  token issue|tier:',
+        '  token issue|tier|ceiling:',
         '    --tier <L0|L1|L2|L3|L4>              Declarative permission ceiling tier',
+        '    --write-ceiling <mandate|known_chats> (issue|ceiling) Token write ceiling (raising step-up gated: token:update_ceiling)',
         '    --reveal-tokens                      Reveal plaintext token over Owner HTTP Bridge (bound into step-up opHash)',
         '    --read-aliases <id1,id2>             Restrict read/media:download to specific alias IDs (repeatable/comma-separated)',
         '    --identity-aliases <id1,id2>         Restrict group participantAliasId projection to specific alias IDs',
@@ -2223,17 +2432,51 @@ export async function runOwnerCli(
           'allow-unresolved-lid-auto-alias',
         );
         const purgeAutoAliases = parsed.booleans.has('purge-auto-aliases') ? true : undefined;
+        const writeScopeRaw = getFlag(parsed, 'write-scope');
+        const writeScope =
+          writeScopeRaw !== undefined
+            ? normalizeAccountWriteScope(writeScopeRaw.trim() as AccountWriteScope)
+            : undefined;
+        const openApprovalRaw = getFlag(parsed, 'open-approval');
+        const openApproval =
+          openApprovalRaw !== undefined
+            ? normalizeAccountOpenApproval(openApprovalRaw.trim() as AccountOpenApproval)
+            : undefined;
+        const mediaApprovalRaw = getFlag(parsed, 'media-approval');
+        const mediaApproval =
+          mediaApprovalRaw !== undefined
+            ? normalizeAccountMediaApproval(mediaApprovalRaw.trim() as AccountMediaApproval)
+            : undefined;
+        const clearSendQuota = parsed.booleans.has('clear-send-quota') ? true : undefined;
+        const sendQuotaRaw = getFlag(parsed, 'send-quota');
+        if (clearSendQuota !== undefined && sendQuotaRaw !== undefined) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Cannot combine --clear-send-quota with --send-quota',
+            { fields: ['clear-send-quota', 'send-quota'] },
+          );
+        }
+        const sendQuota: AccountSendQuota | undefined =
+          clearSendQuota !== undefined
+            ? {}
+            : sendQuotaRaw !== undefined
+              ? parseSendQuotaFlag(sendQuotaRaw)
+              : undefined;
 
         if (
           displayName === undefined &&
           role === undefined &&
           readMode === undefined &&
+          writeScope === undefined &&
+          openApproval === undefined &&
+          mediaApproval === undefined &&
+          sendQuota === undefined &&
           allowUnresolvedLidAutoAlias === undefined &&
           purgeAutoAliases === undefined
         ) {
           throw new GatewayError(
             'ERR_VALIDATION',
-            'account update requires at least one of --display-name, --role, --read-mode, --allow-unresolved-lid-auto-alias, or --purge-auto-aliases',
+            'account update requires at least one of --display-name, --role, --read-mode, --write-scope, --open-approval, --media-approval, --send-quota, --clear-send-quota, --allow-unresolved-lid-auto-alias, or --purge-auto-aliases',
           );
         }
 
@@ -2248,6 +2491,37 @@ export async function runOwnerCli(
           displayName === undefined &&
           (readMode === 'whitelist' || allowUnresolvedLidAutoAlias === false);
 
+        // Axis fields compare against the stored account; an unknown account has
+        // nothing to compare against and stays gated. Legacy fields keep today's
+        // rules, and the broker makes the authoritative decision either way.
+        const hasAxisFields =
+          writeScope !== undefined ||
+          openApproval !== undefined ||
+          mediaApproval !== undefined ||
+          sendQuota !== undefined;
+        const hasLegacyFields =
+          displayName !== undefined ||
+          role !== undefined ||
+          readMode !== undefined ||
+          allowUnresolvedLidAutoAlias !== undefined ||
+          purgeAutoAliases !== undefined;
+        let axesWiden = false;
+        if (hasAxisFields) {
+          const storedAxes = await fetchStoredAccountAxes(client, accountId);
+          axesWiden =
+            storedAxes === undefined
+              ? true
+              : listWideningAccountAxes(storedAxes, {
+                  ...(writeScope !== undefined ? { writeScope } : {}),
+                  ...(openApproval !== undefined ? { openApproval } : {}),
+                  ...(mediaApproval !== undefined ? { mediaApproval } : {}),
+                  ...(sendQuota !== undefined ? { sendQuota } : {}),
+                }).length > 0;
+        }
+        const requiresStepUp = hasAxisFields
+          ? axesWiden || (hasLegacyFields && !isStrictlyNarrowing)
+          : !isStrictlyNarrowing;
+
         const canonicalParams: Record<string, unknown> = { accountId };
         if (displayName !== undefined) {
           canonicalParams.displayName = displayName;
@@ -2258,6 +2532,18 @@ export async function runOwnerCli(
         if (readMode !== undefined) {
           canonicalParams.readMode = readMode;
         }
+        if (writeScope !== undefined) {
+          canonicalParams.writeScope = writeScope;
+        }
+        if (openApproval !== undefined) {
+          canonicalParams.openApproval = openApproval;
+        }
+        if (mediaApproval !== undefined) {
+          canonicalParams.mediaApproval = mediaApproval;
+        }
+        if (sendQuota !== undefined) {
+          canonicalParams.sendQuota = sendQuota;
+        }
         if (allowUnresolvedLidAutoAlias !== undefined) {
           canonicalParams.allowUnresolvedLidAutoAlias = allowUnresolvedLidAutoAlias;
         }
@@ -2266,7 +2552,7 @@ export async function runOwnerCli(
         }
 
         let stepUp: OwnerStepUpCredential | undefined;
-        if (!isStrictlyNarrowing) {
+        if (requiresStepUp) {
           const stepUpRes = await resolveStepUpCredential(
             client,
             parsed,
@@ -2284,12 +2570,129 @@ export async function runOwnerCli(
           ...(displayName !== undefined ? { displayName } : {}),
           ...(role !== undefined ? { role } : {}),
           ...(readMode !== undefined ? { readMode } : {}),
+          ...(writeScope !== undefined ? { writeScope } : {}),
+          ...(openApproval !== undefined ? { openApproval } : {}),
+          ...(mediaApproval !== undefined ? { mediaApproval } : {}),
+          ...(sendQuota !== undefined ? { sendQuota } : {}),
           ...(allowUnresolvedLidAutoAlias !== undefined
             ? { allowUnresolvedLidAutoAlias }
             : {}),
           ...(purgeAutoAliases !== undefined ? { purgeAutoAliases } : {}),
           ...(stepUp !== undefined ? { stepUp } : {}),
         });
+        await warnIfOpenPathBlockedByProfiles(
+          client,
+          accountId,
+          normalizeAccountWriteScope(data.account.writeScope),
+          stderr,
+        );
+        return emitSuccess(data);
+      }
+
+      if (action === 'preset') {
+        assertAllowedFlags(parsed, 'account preset');
+        const accountId = requireTargetId(parsed, ['account'], 2, 'accountId');
+        const presetNameRaw = parsed.positionals[3]?.trim();
+        if (presetNameRaw === undefined || presetNameRaw.length === 0) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            'Missing required preset name (expected read-only, allowlist, elevated, open-supervised, or open)',
+            { field: 'preset' },
+          );
+        }
+        if (!(ACCOUNT_PRESET_NAMES as readonly string[]).includes(presetNameRaw)) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Unknown account preset '${presetNameRaw}': expected read-only, allowlist, elevated, open-supervised, or open`,
+            { field: 'preset' },
+          );
+        }
+        const presetName = presetNameRaw as AccountPresetName;
+        if (
+          (presetName === 'open' || presetName === 'open-supervised') &&
+          !parsed.booleans.has('confirm-open')
+        ) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Preset '${presetName}' requires --confirm-open`,
+            { field: 'confirm-open' },
+          );
+        }
+        const preset = ACCOUNT_PRESETS[presetName];
+        const presetSendQuota =
+          preset.sendQuota !== undefined ? { ...preset.sendQuota } : undefined;
+        const storedAxes = await fetchStoredAccountAxes(client, accountId);
+        const wideningAxes = listWideningAccountAxes(
+          storedAxes ?? normalizeStoredAccountAxes(undefined),
+          {
+            ...(preset.readMode !== undefined ? { readMode: preset.readMode } : {}),
+            writeScope: preset.writeScope,
+            openApproval: preset.openApproval,
+            mediaApproval: preset.mediaApproval,
+            ...(presetSendQuota !== undefined ? { sendQuota: presetSendQuota } : {}),
+          },
+        );
+        stderr(
+          `Widening axes: ${wideningAxes.length > 0 ? wideningAxes.join(', ') : 'none'}\n`,
+        );
+
+        const canonicalParams: Record<string, unknown> = { accountId };
+        if (preset.readMode !== undefined) {
+          canonicalParams.readMode = preset.readMode;
+        }
+        canonicalParams.writeScope = preset.writeScope;
+        canonicalParams.openApproval = preset.openApproval;
+        canonicalParams.mediaApproval = preset.mediaApproval;
+        if (presetSendQuota !== undefined) {
+          canonicalParams.sendQuota = presetSendQuota;
+        }
+
+        // Same asymmetric rule as account update: axes compare against the stored
+        // account (unknown stays gated); a preset readMode follows the legacy rule.
+        const axesWiden =
+          storedAxes === undefined
+            ? true
+            : listWideningAccountAxes(storedAxes, {
+                writeScope: preset.writeScope,
+                openApproval: preset.openApproval,
+                mediaApproval: preset.mediaApproval,
+                ...(presetSendQuota !== undefined ? { sendQuota: presetSendQuota } : {}),
+              }).length > 0;
+        const presetLegacyWidens = preset.readMode === 'all_except_blacklist';
+        const presetLegacyNarrowing =
+          !presetLegacyWidens && preset.readMode === 'whitelist';
+        const requiresStepUp =
+          axesWiden || (preset.readMode !== undefined && !presetLegacyNarrowing);
+
+        let stepUp: OwnerStepUpCredential | undefined;
+        if (requiresStepUp) {
+          const stepUpRes = await resolveStepUpCredential(
+            client,
+            parsed,
+            'account:update',
+            canonicalParams,
+            stepUpCtx,
+          );
+          if (stepUpRes.kind !== 'credential') {
+            return emitStepUpPending(stepUpRes);
+          }
+          stepUp = stepUpRes.stepUp;
+        }
+
+        const data = await client.updateAccount(accountId, {
+          ...(preset.readMode !== undefined ? { readMode: preset.readMode } : {}),
+          writeScope: preset.writeScope,
+          openApproval: preset.openApproval,
+          mediaApproval: preset.mediaApproval,
+          ...(presetSendQuota !== undefined ? { sendQuota: presetSendQuota } : {}),
+          ...(stepUp !== undefined ? { stepUp } : {}),
+        });
+        await warnIfOpenPathBlockedByProfiles(
+          client,
+          accountId,
+          normalizeAccountWriteScope(data.account.writeScope),
+          stderr,
+        );
         return emitSuccess(data);
       }
 
@@ -3428,6 +3831,19 @@ export async function runOwnerCli(
           }
           permissionTier = parsedTier.data;
         }
+        const writeCeilingRaw = getFlag(parsed, 'write-ceiling');
+        let writeCeiling: TokenWriteCeiling | undefined;
+        if (writeCeilingRaw !== undefined) {
+          const parsedCeiling = TokenWriteCeilingSchema.safeParse(writeCeilingRaw.trim());
+          if (!parsedCeiling.success) {
+            throw new GatewayError(
+              'ERR_VALIDATION',
+              `Invalid --write-ceiling '${writeCeilingRaw}': expected mandate or known_chats`,
+              { field: 'write-ceiling' },
+            );
+          }
+          writeCeiling = parsedCeiling.data;
+        }
         const revealTokens = parsed.booleans.has('reveal-tokens') ? true : undefined;
 
         const canonicalParams: Record<string, unknown> = { name, accountIds, scopes, expiresAt };
@@ -3442,6 +3858,9 @@ export async function runOwnerCli(
         }
         if (permissionTier !== undefined) {
           canonicalParams.permissionTier = permissionTier;
+        }
+        if (writeCeiling !== undefined) {
+          canonicalParams.writeCeiling = writeCeiling;
         }
         if (revealTokens !== undefined) {
           canonicalParams.revealTokens = revealTokens;
@@ -3466,6 +3885,7 @@ export async function runOwnerCli(
           ...(identityAliasIds !== undefined ? { identityAliasIds } : {}),
           ...(replacesTokenId !== undefined ? { replacesTokenId } : {}),
           ...(permissionTier !== undefined ? { permissionTier } : {}),
+          ...(writeCeiling !== undefined ? { writeCeiling } : {}),
           ...(revealTokens !== undefined ? { revealTokens } : {}),
           ...(stepUpRes.stepUp !== undefined ? { stepUp: stepUpRes.stepUp } : {}),
         });
@@ -3527,6 +3947,58 @@ export async function runOwnerCli(
         }
 
         const data = await client.updateTokenTier(tokenId, permissionTier, stepUp);
+        return emitSuccess(data);
+      }
+
+      if (action === 'ceiling') {
+        assertAllowedFlags(parsed, 'token ceiling');
+        const tokenId = requireTargetId(parsed, ['id'], 2, 'tokenId');
+        const ceilingRaw = requireFlag(parsed, 'write-ceiling');
+        const parsedCeiling = TokenWriteCeilingSchema.safeParse(ceilingRaw);
+        if (!parsedCeiling.success) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `Invalid --write-ceiling '${ceilingRaw}': expected mandate or known_chats`,
+            { field: 'write-ceiling' },
+          );
+        }
+        const writeCeiling = parsedCeiling.data;
+
+        let stepUp: OwnerStepUpCredential | undefined;
+        if (hasAnyStepUpFlags(parsed)) {
+          let needsStepUp = true;
+          try {
+            const listed = await client.get<{
+              readonly tokens: readonly {
+                readonly id: string;
+                readonly writeCeiling?: TokenWriteCeiling | null;
+              }[];
+            }>('/owner/tokens');
+            const existing = listed.tokens.find((t) => t.id === tokenId);
+            if (existing !== undefined) {
+              const previous = normalizeTokenWriteCeiling(existing.writeCeiling);
+              needsStepUp = previous === 'mandate' && writeCeiling === 'known_chats';
+            }
+          } catch {
+            // Fall through to step-up resolution; broker enforces exact rules.
+          }
+
+          if (needsStepUp) {
+            const stepUpRes = await resolveStepUpCredential(
+              client,
+              parsed,
+              'token:update_ceiling',
+              { tokenId, writeCeiling },
+              stepUpCtx,
+            );
+            if (stepUpRes.kind !== 'credential') {
+              return emitStepUpPending(stepUpRes);
+            }
+            stepUp = stepUpRes.stepUp;
+          }
+        }
+
+        const data = await client.updateTokenCeiling(tokenId, writeCeiling, stepUp);
         return emitSuccess(data);
       }
 
