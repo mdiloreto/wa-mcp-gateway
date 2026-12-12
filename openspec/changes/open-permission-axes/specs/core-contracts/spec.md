@@ -4,17 +4,34 @@
 
 ### Requirement: Account and token write axis schemas
 
-`core-contracts` MUST export strict enum schemas `AccountWriteScopeSchema` (`none | mandate | known_chats`), `AccountOpenApprovalSchema` (`required | elevation | auto`), `AccountMediaApprovalSchema` (`required | auto`) and `TokenWriteCeilingSchema` (`mandate | known_chats`), and a strict object schema `AccountSendQuotaSchema` with optional positive-integer fields `perMinute`, `perHour`, `perDay` and `distinctRecipientsPerDay` that rejects unknown keys, zero, negatives and non-integers. It MUST export normalizer functions that map a missing or null value to the narrow default (`mandate`, `required`, `required`, `{}` and `mandate` respectively) and throw `ERR_VALIDATION` on an invalid value. It MUST export a preset table constant that holds the axes of each owner preset (`read-only`, `allowlist`, `elevated`, `open-supervised`, `open`).
+`core-contracts` MUST export strict enum schemas `AccountWriteScopeSchema` (`none | mandate | known_chats`), `AccountOpenApprovalSchema` (`required | elevation | auto`), `AccountMediaApprovalSchema` (`required | auto`) and `TokenWriteCeilingSchema` (`mandate | known_chats`).
+
+#### Scenario: Strict schemas reject unknown values
+
+- **WHEN** `AccountWriteScopeSchema` parses `any_number`, `AccountSendQuotaSchema` parses `{ perHour: 0 }`, and `AccountSendQuotaSchema` parses `{ perWeek: 5 }`
+- **THEN** all three parses fail
+
+### Requirement: Account send quota schema
+
+`core-contracts` MUST export a strict object schema `AccountSendQuotaSchema` with optional positive-integer fields `perMinute`, `perHour`, `perDay` and `distinctRecipientsPerDay` that rejects unknown keys, zero, negatives and non-integers.
+
+#### Scenario: Quota schema rejects zero and unknown keys
+
+- **WHEN** `AccountSendQuotaSchema` parses `{ perHour: 0 }` and `{ perWeek: 5 }`
+- **THEN** both parses fail
+
+### Requirement: Write axis normalizers use narrow defaults
+
+`core-contracts` MUST export normalizer functions mapping a missing or null value to the narrow default (`mandate` for write scope, `required` for open approval, `required` for media approval, `{}` for send quota, `mandate` for write ceiling), and MUST throw `ERR_VALIDATION` on an invalid value.
 
 #### Scenario: Missing values normalize to the narrow defaults
 
 - **WHEN** the normalizers receive `undefined` or `null`
 - **THEN** they return `mandate` for write scope, `required` for open approval, `required` for media approval, `{}` for send quota and `mandate` for write ceiling
 
-#### Scenario: Strict schemas reject unknown values
+### Requirement: Write axis preset table constant
 
-- **WHEN** `AccountWriteScopeSchema` parses `any_number`, `AccountSendQuotaSchema` parses `{ perHour: 0 }`, and `AccountSendQuotaSchema` parses `{ perWeek: 5 }`
-- **THEN** all three parses fail
+`core-contracts` MUST export a preset table constant holding the axes of each owner preset (`read-only`, `allowlist`, `elevated`, `open-supervised`, `open`).
 
 #### Scenario: Preset table matches the documented axes
 
@@ -23,7 +40,7 @@
 
 ### Requirement: Account and token DTOs carry write axes
 
-`core-contracts` owns the account DTO, the owner account update body and the shared `TokenWriteCeilingSchema`. The account DTO and the owner account update body MUST carry optional `writeScope`, `openApproval`, `mediaApproval` and `sendQuota` using the schemas above. The broker's owner token issue body and token ceiling update body are defined in the broker and the token record is a durable-store type; they MUST reuse `TokenWriteCeilingSchema` and stay strict. All of these schemas MUST reject an unknown field or an out-of-enum value. A DTO that omits the fields MUST remain valid so earlier clients keep working.
+`core-contracts` owns the account DTO, the owner account update body and the shared `TokenWriteCeilingSchema`. The account DTO and owner account update body MUST carry optional `writeScope`, `openApproval`, `mediaApproval` and `sendQuota` using the schemas above, and MUST reject an unknown field or out-of-enum value. A DTO that omits these fields MUST remain valid so earlier clients keep working.
 
 #### Scenario: Update body accepts the new fields
 
@@ -39,6 +56,15 @@
 
 - **WHEN** the account DTO schema parses an account object that has no write axis fields
 - **THEN** the parse succeeds
+
+### Requirement: Broker token bodies reuse the write-ceiling schema
+
+The broker's owner token issue body and token ceiling update body are defined in the broker, and the token record is a durable-store type; they MUST reuse `TokenWriteCeilingSchema`, stay strict, and reject an unknown field or out-of-enum value. A DTO that omits the fields MUST remain valid so earlier clients keep working.
+
+#### Scenario: Token body rejects an out-of-enum ceiling
+
+- **WHEN** the broker owner token issue body schema parses `{ writeCeiling: "none" }`
+- **THEN** the parse fails
 
 ### Requirement: Agent-facing contracts do not change for write axes
 
