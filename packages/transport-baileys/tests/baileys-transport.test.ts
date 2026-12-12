@@ -1134,8 +1134,10 @@ describe('BaileysAccountTransport', () => {
         sizeBytes: imageBytes.length, caption: 'attachment',
       });
       expect(result).toEqual({ outcome: 'written' });
-      expect(fakeGen.calls.at(-1)?.content).toMatchObject({
-        [field]: { url: expect.any(String) }, mimetype: mimeType, caption: 'attachment',
+      const content = fakeGen.calls.at(-1)?.content;
+      expect(content).toHaveProperty([field, 'url'], expect.any(String));
+      expect(content).toMatchObject({
+        mimetype: mimeType, caption: 'attachment',
         ...(field === 'video' ? { jpegThumbnail: '' } : { fileName }),
       });
     }

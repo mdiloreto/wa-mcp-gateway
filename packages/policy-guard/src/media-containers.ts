@@ -5,8 +5,7 @@ import { SaxesParser } from 'saxes';
 const MP4_BRAND = /^(?:isom|iso[2-9]|mp4[12]|avc1|M4V |dash)$/;
 
 export function isMp4Video(data: Buffer): boolean {
-  let video = false;
-  let media = false;
+  const found = { video: false, media: false };
   let boxes = 0;
   const path = ['moov', 'trak', 'mdia', 'hdlr'];
   function inspect(start: number, end: number, depth: number): boolean {
@@ -28,17 +27,17 @@ export function isMp4Video(data: Buffer): boolean {
         }
         if (!supported) return false;
       } else if (depth === 0 && type === 'mdat' && body < next) {
-        media = true;
+        found.media = true;
       } else if (type === path[depth]) {
         if (type === 'hdlr') {
-          if (next - body >= 24 && data.toString('latin1', body + 8, body + 12) === 'vide') video = true;
+          if (next - body >= 24 && data.toString('latin1', body + 8, body + 12) === 'vide') found.video = true;
         } else if (!inspect(body, next, depth + 1)) return false;
       }
       pos = next;
     }
     return true;
   }
-  return inspect(0, data.length, 0) && video && media;
+  return inspect(0, data.length, 0) && found.video && found.media;
 }
 
 const WORD = 'word/document.xml';
