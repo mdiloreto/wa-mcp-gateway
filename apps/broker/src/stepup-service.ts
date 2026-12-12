@@ -407,6 +407,7 @@ const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
   'token:issue': [
     'permissionTier',
+    'writeCeiling',
     'revealTokens',
     'expiresAt',
     'name',
@@ -417,6 +418,7 @@ const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'identityAliasIds',
   ],
   'token:update_tier': ['permissionTier', 'tokenId'],
+  'token:update_ceiling': ['writeCeiling', 'tokenId'],
   'stepup:enroll': [
     'deactivateExisting',
     'factorType',
@@ -436,6 +438,10 @@ const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   'account:update': [
     'role',
     'readMode',
+    'writeScope',
+    'openApproval',
+    'mediaApproval',
+    'sendQuota',
     'purgeAutoAliases',
     'allowUnresolvedLidAutoAlias',
     'accountId',

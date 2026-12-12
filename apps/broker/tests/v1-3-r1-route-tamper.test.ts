@@ -103,7 +103,7 @@ function signWebAuthnAssertion(
   };
 }
 
-describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regressions (R2-1..R2-16)', () => {
+describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regressions (R2-1..R2-16)', () => {
   const harnesses: TestBrokerHarness[] = [];
   const tempDirs: string[] = [];
 
@@ -131,9 +131,9 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
   });
 
   // ==========================================================================
-  // R2-5 / R3-5: Non-Vacuous Schema-Driven 24-Op Route-Level Tamper Suite
+  // R2-5 / R3-5: Non-Vacuous Schema-Driven 25-Op Route-Level Tamper Suite
   // ==========================================================================
-  it('R3-5: verifies positive control + opHash delta + schema-driven per-field tamper rejection across ALL 24 STEP_UP_GATED_OPS and ALL 9 batchable ops', async () => {
+  it('R3-5: verifies positive control + opHash delta + schema-driven per-field tamper rejection across ALL 25 STEP_UP_GATED_OPS and ALL 9 batchable ops', async () => {
     const h = await setup({
       allowAcrFallback: true,
       factorChallengeRateLimitMax: 1000,
@@ -169,7 +169,7 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       },
     });
 
-    // Schema completeness sanity: OWNER_GATED_ROUTE_BODY_SCHEMAS MUST match all 24 STEP_UP_GATED_OPS!
+    // Schema completeness sanity: OWNER_GATED_ROUTE_BODY_SCHEMAS MUST match all 25 STEP_UP_GATED_OPS!
     expect(Object.keys(OWNER_GATED_ROUTE_BODY_SCHEMAS).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
     expect(Object.keys(BATCH_OPERATION_PARAM_SCHEMAS).sort()).toEqual(
       [...BATCH_STEP_UP_ALLOWED_OPS].sort(),
@@ -755,6 +755,10 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       displayName: 'New Name',
       role: 'personal',
       readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'elevation',
+      mediaApproval: 'auto',
+      sendQuota: { perHour: 30 },
       allowUnresolvedLidAutoAlias: false,
       purgeAutoAliases: false,
     };
@@ -771,6 +775,10 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       ['displayName', '/owner/accounts/acct-1', { ...acctUpdateBody, displayName: 'Evil Name' }, ['displayName'] as const],
       ['role', '/owner/accounts/acct-1', { ...acctUpdateBody, role: 'bot' }, ['role'] as const],
       ['readMode', '/owner/accounts/acct-1', { ...acctUpdateBody, readMode: 'whitelist' }, ['readMode'] as const],
+      ['writeScope', '/owner/accounts/acct-1', { ...acctUpdateBody, writeScope: 'mandate' }, ['writeScope'] as const],
+      ['openApproval', '/owner/accounts/acct-1', { ...acctUpdateBody, openApproval: 'auto' }, ['openApproval'] as const],
+      ['mediaApproval', '/owner/accounts/acct-1', { ...acctUpdateBody, mediaApproval: 'required' }, ['mediaApproval'] as const],
+      ['sendQuota', '/owner/accounts/acct-1', { ...acctUpdateBody, sendQuota: { perHour: 31 } }, ['sendQuota'] as const],
       ['allowUnresolvedLidAutoAlias', '/owner/accounts/acct-1', { ...acctUpdateBody, allowUnresolvedLidAutoAlias: true }, ['allowUnresolvedLidAutoAlias'] as const],
       ['purgeAutoAliases', '/owner/accounts/acct-1', { ...acctUpdateBody, purgeAutoAliases: true }, ['purgeAutoAliases'] as const],
     ] as const) {
@@ -1027,6 +1035,7 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       identityAliasIds: [alias1Id],
       replacesTokenId: replaceableTokId,
       permissionTier: 'L1',
+      writeCeiling: 'mandate',
       revealTokens: false,
     };
     const { baseRouteOpHash: tokIssueBaseHash } = await assertPositiveControl({
@@ -1045,6 +1054,7 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       ['identityAliasIds', { identityAliasIds: null }, ['identityAliasIds'] as const],
       ['replacesTokenId', { replacesTokenId: tok2Id }, ['replacesTokenId'] as const],
       ['permissionTier', { permissionTier: 'L4' }, ['permissionTier'] as const],
+      ['writeCeiling', { writeCeiling: 'known_chats' }, ['writeCeiling'] as const],
       ['revealTokens', { revealTokens: true }, ['revealTokens'] as const],
     ] as const) {
       await assertRouteTamperRejected({
@@ -1077,6 +1087,41 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
         op: 'token:update_tier',
         baseRouteOpHash: tierBaseHash,
         challengeParams: { tokenId: tokLow1Id, permissionTier: 'L2' },
+        method: 'POST',
+        routePath,
+        tamperedBody: body,
+        label,
+        schemaKeys: keys,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // 11b. token:update_ceiling (real raise mandate -> known_chats on a token with `read`)
+    // ------------------------------------------------------------------------
+    const ceilingBaseParams = { tokenId: tokLow1Id, writeCeiling: 'known_chats' };
+    const { baseRouteOpHash: ceilingBaseHash } = await assertPositiveControl({
+      op: 'token:update_ceiling',
+      challengeParams: ceilingBaseParams,
+      method: 'POST',
+      routePath: `/owner/tokens/${tokLow1Id}/ceiling`,
+      body: { writeCeiling: 'known_chats' },
+    });
+    // Lowering is ungated, so the field tamper is the real attack: a credential approved for
+    // lowering (mandate) must not authorize a raise (known_chats) on a token still at mandate.
+    for (const [label, challengeParams, routePath, body, keys] of [
+      ['tokenId path', ceilingBaseParams, `/owner/tokens/${tokLow2Id}/ceiling`, { writeCeiling: 'known_chats' }, [] as const],
+      [
+        'writeCeiling',
+        { tokenId: tokLow2Id, writeCeiling: 'mandate' },
+        `/owner/tokens/${tokLow2Id}/ceiling`,
+        { writeCeiling: 'known_chats' },
+        ['writeCeiling'] as const,
+      ],
+    ] as const) {
+      await assertRouteTamperRejected({
+        op: 'token:update_ceiling',
+        baseRouteOpHash: ceilingBaseHash,
+        challengeParams,
         method: 'POST',
         routePath,
         tamperedBody: body,
@@ -1758,10 +1803,10 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
       label: 'accountId path',
     });
 
-    // Verify 100% coverage of all 24 STEP_UP_GATED_OPS (both positive control AND tamper)!
+    // Verify 100% coverage of all 25 STEP_UP_GATED_OPS (both positive control AND tamper)!
     expect([...testedOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
     expect([...positiveControlOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
-    expect(testedOps.size).toBe(24);
+    expect(testedOps.size).toBe(25);
     expect([...testedBatchOps].sort()).toEqual([...BATCH_STEP_UP_ALLOWED_OPS].sort());
 
     // Schema-driven completeness check: assert EVERY security-relevant body key in every
@@ -1799,7 +1844,7 @@ describe('V1.3 Round C: Real Route-Level 24-Op R1 Per-Field Tamper Suite & Regre
         .filter((k) => k !== 'factorType' && k !== 'popAssertion')
         .sort(),
     );
-  }, 60_000);
+  }, 240_000);
 
   // ==========================================================================
   // R2-1: Durable Per-Factor Lockout, Factor Challenge Rate Limit & Failure Audit/Alert

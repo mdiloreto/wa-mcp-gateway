@@ -22,6 +22,7 @@ import {
   PermissionTierSchema,
   PolicyProfileSchema,
   TokenScopeSchema,
+  TokenWriteCeilingSchema,
   WebAuthnAssertionSchema,
   WebAuthnCoseAlgorithmSchema,
   WebAuthnPopAssertionSchema,
@@ -198,12 +199,18 @@ const OwnerTokenIssueBodySchema = z.strictObject({
   identityAliasIds: z.array(z.string().min(1)).min(1).nullable().optional(),
   replacesTokenId: z.string().min(1).optional(),
   permissionTier: PermissionTierSchema.nullable().optional(),
+  writeCeiling: TokenWriteCeilingSchema.optional(),
   revealTokens: z.boolean().optional(),
   stepUp: StepUpCredentialSchema.optional(),
 });
 
 const OwnerTokenTierUpdateBodySchema = z.strictObject({
   permissionTier: PermissionTierSchema,
+  stepUp: StepUpCredentialSchema.optional(),
+});
+
+const OwnerTokenCeilingUpdateBodySchema = z.strictObject({
+  writeCeiling: TokenWriteCeilingSchema,
   stepUp: StepUpCredentialSchema.optional(),
 });
 
@@ -280,6 +287,7 @@ export const OWNER_GATED_ROUTE_BODY_SCHEMAS = Object.freeze({
   'stepup:batch': OwnerBatchStepUpBodySchema,
   'stepup:revoke': OwnerStepUpOnlyBodySchema,
   'token:update_tier': OwnerTokenTierUpdateBodySchema,
+  'token:update_ceiling': OwnerTokenCeilingUpdateBodySchema,
   'account:identity': OwnerAccountIdentityBodySchema,
   'chat:backfill': OwnerChatBackfillBodySchema,
 });
@@ -302,6 +310,7 @@ const MANDATE_RENEW_REGEX = /^\/owner\/mandates\/([^/]+)\/renew$/;
 const MANDATE_REVOKE_REGEX = /^\/owner\/mandates\/([^/]+)\/revoke$/;
 const TOKEN_REVOKE_REGEX = /^\/owner\/tokens\/([^/]+)\/revoke$/;
 const TOKEN_TIER_REGEX = /^\/owner\/tokens\/([^/]+)\/tier$/;
+const TOKEN_CEILING_REGEX = /^\/owner\/tokens\/([^/]+)\/ceiling$/;
 const OUTBOX_APPROVE_REGEX = /^\/owner\/outbox\/([^/]+)\/approve$/;
 const OUTBOX_REJECT_REGEX = /^\/owner\/outbox\/([^/]+)\/reject$/;
 const OUTBOX_RESOLVE_REGEX = /^\/owner\/outbox\/([^/]+)\/resolve$/;
@@ -534,6 +543,10 @@ export class OwnerSocketServer {
             ...(body.displayName !== undefined ? { displayName: body.displayName } : {}),
             ...(body.role !== undefined ? { role: body.role } : {}),
             ...(body.readMode !== undefined ? { readMode: body.readMode } : {}),
+            ...(body.writeScope !== undefined ? { writeScope: body.writeScope } : {}),
+            ...(body.openApproval !== undefined ? { openApproval: body.openApproval } : {}),
+            ...(body.mediaApproval !== undefined ? { mediaApproval: body.mediaApproval } : {}),
+            ...(body.sendQuota !== undefined ? { sendQuota: body.sendQuota } : {}),
             ...(body.allowUnresolvedLidAutoAlias !== undefined
               ? { allowUnresolvedLidAutoAlias: body.allowUnresolvedLidAutoAlias }
               : {}),
@@ -861,6 +874,7 @@ export class OwnerSocketServer {
           ...(body.permissionTier !== undefined
             ? { permissionTier: body.permissionTier }
             : {}),
+          ...(body.writeCeiling !== undefined ? { writeCeiling: body.writeCeiling } : {}),
           ...(body.revealTokens !== undefined ? { revealTokens: body.revealTokens } : {}),
           viaOwnerHttpBridge: isOwnerHttpBridgeRequest(req),
           stepUp: body.stepUp,
@@ -886,6 +900,24 @@ export class OwnerSocketServer {
           const result = this.core.ownerUpdateTokenTier({
             tokenId,
             permissionTier: body.permissionTier,
+            stepUp: body.stepUp,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+
+      // POST /owner/tokens/:id/ceiling
+      if (method === 'POST') {
+        const ceilingMatch = TOKEN_CEILING_REGEX.exec(pathname);
+        if (ceilingMatch?.[1] !== undefined) {
+          const tokenId = decodeURIComponent(ceilingMatch[1]);
+          const body = OwnerTokenCeilingUpdateBodySchema.parse(
+            await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+          );
+          const result = this.core.ownerUpdateTokenCeiling({
+            tokenId,
+            writeCeiling: body.writeCeiling,
             stepUp: body.stepUp,
           });
           sendJson(res, 200, result);

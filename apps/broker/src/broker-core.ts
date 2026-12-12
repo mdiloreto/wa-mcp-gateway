@@ -36,16 +36,25 @@ import {
   computeMandateLowBudget,
   getJidKind,
   isGatewayError,
+  normalizeAccountMediaApproval,
+  normalizeAccountOpenApproval,
   normalizeAccountReadMode,
   normalizeAccountRole,
+  normalizeAccountSendQuota,
+  normalizeAccountWriteScope,
+  normalizeTokenWriteCeiling,
   normalizeE164Digits,
   normalizeJid,
   resolvePermissionTierRank,
   resolveRequestedAliasFilter,
   sanitizeUntrustedText,
   type Account,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
   type AccountReadMode,
   type AccountRole,
+  type AccountSendQuota,
+  type AccountWriteScope,
   type AgentAccountSummary,
   type AgentAlias,
   type AgentElevationSummary,
@@ -80,6 +89,7 @@ import {
   type StepUpAcr,
   type TokenIntrospectResponse,
   type TokenScope,
+  type TokenWriteCeiling,
   type TransportSendResult,
   type WaAccountsListOutput,
   type WaAliasesListOutput,
@@ -159,8 +169,10 @@ import {
   validateTokenAliasGrants,
   validateTokenScopesForTier,
   verifyCapabilityToken,
+  type AccountUsageWindowGetter,
   type PersonalAccountWarningCode,
   type ResolvedMandateRenewalContext,
+  type SendPolicyDecision,
   type StepUpChallengeMode,
   type StepUpGatedOp,
 } from '@wa-mcp-gateway/policy-guard';
@@ -219,6 +231,7 @@ export interface RedactedTokenView {
   readonly identityAliasIds: readonly string[] | null;
   readonly principalId: string;
   readonly permissionTier: PermissionTier | null;
+  readonly writeCeiling: TokenWriteCeiling;
   readonly tainted: boolean;
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
@@ -282,12 +295,99 @@ function toRedactedTokenView(record: TokenRecord): RedactedTokenView {
     identityAliasIds: record.identityAliasIds !== null ? [...record.identityAliasIds] : null,
     principalId: record.principalId,
     permissionTier: record.permissionTier,
+    writeCeiling: record.writeCeiling,
     tainted: record.tainted,
     expiresAt: record.expiresAt,
     revokedAt: record.revokedAt,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
+}
+
+/** `tainted` is recorded only on the open path, where taint no longer forces approval. */
+function sendAuthAuditMetadata(decision: SendPolicyDecision): {
+  readonly authPath: string;
+  readonly tainted?: boolean;
+} {
+  return {
+    authPath: decision.authPath,
+    ...(decision.authPath === 'open' ? { tainted: decision.tainted } : {}),
+  };
+}
+
+// Orders from design.md decision 1; a higher rank is a wider grant of agent write authority.
+const WRITE_SCOPE_RANK: Readonly<Record<AccountWriteScope, number>> = {
+  none: 0,
+  mandate: 1,
+  known_chats: 2,
+};
+const OPEN_APPROVAL_RANK: Readonly<Record<AccountOpenApproval, number>> = {
+  required: 0,
+  elevation: 1,
+  auto: 2,
+};
+const MEDIA_APPROVAL_RANK: Readonly<Record<AccountMediaApproval, number>> = {
+  required: 0,
+  auto: 1,
+};
+const SEND_QUOTA_LIMIT_KEYS = [
+  'perMinute',
+  'perHour',
+  'perDay',
+  'distinctRecipientsPerDay',
+] as const;
+
+/** A quota is wider when any stored limit is removed or raised; newly set limits are narrower. */
+function isSendQuotaWider(previous: AccountSendQuota, next: AccountSendQuota): boolean {
+  return SEND_QUOTA_LIMIT_KEYS.some((key) => {
+    const before = previous[key];
+    const after = next[key];
+    return before !== undefined && (after === undefined || after > before);
+  });
+}
+
+function isWriteCeilingRaised(previous: TokenWriteCeiling, next: TokenWriteCeiling): boolean {
+  return previous === 'mandate' && next === 'known_chats';
+}
+
+/** A ceiling above `mandate` is allowed only for tokens holding `read` or `media:download`. */
+function assertScopesAllowWriteCeiling(
+  scopes: readonly TokenScope[],
+  writeCeiling: TokenWriteCeiling,
+): void {
+  if (writeCeiling === 'mandate') {
+    return;
+  }
+  if (!scopes.includes('read') && !scopes.includes('media:download')) {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      `writeCeiling '${writeCeiling}' requires a token with 'read' or 'media:download' scope`,
+      { field: 'writeCeiling' },
+    );
+  }
+}
+
+interface AccountAxes {
+  readonly writeScope: AccountWriteScope;
+  readonly openApproval: AccountOpenApproval;
+  readonly mediaApproval: AccountMediaApproval;
+  readonly sendQuota: AccountSendQuota;
+}
+
+/**
+ * True when moving from `previous` to `next` widens any account write axis. Fields absent
+ * from `next` are unchanged and never widen.
+ */
+function doAccountAxesWiden(previous: AccountAxes, next: Partial<AccountAxes>): boolean {
+  return (
+    (next.writeScope !== undefined &&
+      WRITE_SCOPE_RANK[next.writeScope] > WRITE_SCOPE_RANK[previous.writeScope]) ||
+    (next.openApproval !== undefined &&
+      OPEN_APPROVAL_RANK[next.openApproval] > OPEN_APPROVAL_RANK[previous.openApproval]) ||
+    (next.mediaApproval !== undefined &&
+      MEDIA_APPROVAL_RANK[next.mediaApproval] > MEDIA_APPROVAL_RANK[previous.mediaApproval]) ||
+    (next.sendQuota !== undefined && isSendQuotaWider(previous.sendQuota, next.sendQuota))
+  );
 }
 
 function normalizeAltJidsForCanonicalParams(
@@ -1629,6 +1729,7 @@ export class BrokerCore {
       elevationGrant,
       ...(elevationRateUsedInWindow !== undefined ? { elevationRateUsedInWindow } : {}),
       writeBlacklisted,
+      getAccountUsageInWindow: this.buildAccountUsageGetter(item.accountId, nowMs, item.id),
       ...(now !== undefined ? { now } : {}),
     });
 
@@ -1749,6 +1850,7 @@ export class BrokerCore {
                 metadata: {
                   phase: 'claim',
                   errorCode: cancelled.errorCode ?? 'ERR_POLICY_DENIED',
+                  ...(cancelled.authPath !== null ? { authPath: cancelled.authPath } : {}),
                 },
               });
             }
@@ -2191,6 +2293,10 @@ export class BrokerCore {
     readonly displayName?: string;
     readonly role?: AccountRole;
     readonly readMode?: AccountReadMode;
+    readonly writeScope?: AccountWriteScope;
+    readonly openApproval?: AccountOpenApproval;
+    readonly mediaApproval?: AccountMediaApproval;
+    readonly sendQuota?: AccountSendQuota;
     readonly allowUnresolvedLidAutoAlias?: boolean;
     readonly purgeAutoAliases?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
@@ -2204,11 +2310,29 @@ export class BrokerCore {
     const normalizedRole = input.role !== undefined ? normalizeAccountRole(input.role) : undefined;
     const normalizedReadMode =
       input.readMode !== undefined ? normalizeAccountReadMode(input.readMode) : undefined;
+    const normalizedWriteScope =
+      input.writeScope !== undefined ? normalizeAccountWriteScope(input.writeScope) : undefined;
+    const normalizedOpenApproval =
+      input.openApproval !== undefined
+        ? normalizeAccountOpenApproval(input.openApproval)
+        : undefined;
+    const normalizedMediaApproval =
+      input.mediaApproval !== undefined
+        ? normalizeAccountMediaApproval(input.mediaApproval)
+        : undefined;
+    const normalizedSendQuota =
+      input.sendQuota !== undefined ? normalizeAccountSendQuota(input.sendQuota) : undefined;
+    const hasAxisFields =
+      normalizedWriteScope !== undefined ||
+      normalizedOpenApproval !== undefined ||
+      normalizedMediaApproval !== undefined ||
+      normalizedSendQuota !== undefined;
 
     if (
       normalizedDisplayName === undefined &&
       normalizedRole === undefined &&
       normalizedReadMode === undefined &&
+      !hasAxisFields &&
       input.allowUnresolvedLidAutoAlias === undefined &&
       input.purgeAutoAliases === undefined
     ) {
@@ -2232,7 +2356,32 @@ export class BrokerCore {
       normalizedRole === undefined &&
       (normalizedReadMode === 'whitelist' || input.allowUnresolvedLidAutoAlias === false);
 
-    if (!isStrictlyNarrowing) {
+    // Axis fields are compared against the stored account (never the client's claim). With no
+    // axis field present the decision is exactly the pre-existing one. With axis fields, the
+    // pre-existing fields (if any) must still be strictly narrowing, and an unknown account
+    // has nothing to compare against, so it stays gated.
+    const hasLegacyFields =
+      normalizedDisplayName !== undefined ||
+      normalizedRole !== undefined ||
+      normalizedReadMode !== undefined ||
+      input.allowUnresolvedLidAutoAlias !== undefined ||
+      input.purgeAutoAliases !== undefined;
+    const axesWiden =
+      hasAxisFields &&
+      (existingBeforeStepUp === null ||
+        doAccountAxesWiden(existingBeforeStepUp, {
+          ...(normalizedWriteScope !== undefined ? { writeScope: normalizedWriteScope } : {}),
+          ...(normalizedOpenApproval !== undefined ? { openApproval: normalizedOpenApproval } : {}),
+          ...(normalizedMediaApproval !== undefined
+            ? { mediaApproval: normalizedMediaApproval }
+            : {}),
+          ...(normalizedSendQuota !== undefined ? { sendQuota: normalizedSendQuota } : {}),
+        }));
+    const requiresStepUp = hasAxisFields
+      ? axesWiden || (hasLegacyFields && !isStrictlyNarrowing)
+      : !isStrictlyNarrowing;
+
+    if (requiresStepUp) {
       const canonicalParams: Record<string, unknown> = { accountId: input.accountId };
       if (normalizedDisplayName !== undefined) {
         canonicalParams.displayName = normalizedDisplayName;
@@ -2242,6 +2391,18 @@ export class BrokerCore {
       }
       if (normalizedReadMode !== undefined) {
         canonicalParams.readMode = normalizedReadMode;
+      }
+      if (normalizedWriteScope !== undefined) {
+        canonicalParams.writeScope = normalizedWriteScope;
+      }
+      if (normalizedOpenApproval !== undefined) {
+        canonicalParams.openApproval = normalizedOpenApproval;
+      }
+      if (normalizedMediaApproval !== undefined) {
+        canonicalParams.mediaApproval = normalizedMediaApproval;
+      }
+      if (normalizedSendQuota !== undefined) {
+        canonicalParams.sendQuota = normalizedSendQuota;
       }
       if (input.allowUnresolvedLidAutoAlias !== undefined) {
         canonicalParams.allowUnresolvedLidAutoAlias = input.allowUnresolvedLidAutoAlias;
@@ -2268,6 +2429,12 @@ export class BrokerCore {
           ...(normalizedDisplayName !== undefined ? { displayName: normalizedDisplayName } : {}),
           ...(normalizedRole !== undefined ? { role: normalizedRole } : {}),
           ...(normalizedReadMode !== undefined ? { readMode: normalizedReadMode } : {}),
+          ...(normalizedWriteScope !== undefined ? { writeScope: normalizedWriteScope } : {}),
+          ...(normalizedOpenApproval !== undefined ? { openApproval: normalizedOpenApproval } : {}),
+          ...(normalizedMediaApproval !== undefined
+            ? { mediaApproval: normalizedMediaApproval }
+            : {}),
+          ...(normalizedSendQuota !== undefined ? { sendQuota: normalizedSendQuota } : {}),
           ...(input.allowUnresolvedLidAutoAlias !== undefined
             ? { allowUnresolvedLidAutoAlias: input.allowUnresolvedLidAutoAlias }
             : {}),
@@ -2290,6 +2457,7 @@ export class BrokerCore {
       severity:
         existing.role !== updated.role ||
         existing.readMode !== updated.readMode ||
+        doAccountAxesWiden(existing, updated) ||
         input.purgeAutoAliases === true
           ? 'warn'
           : 'info',
@@ -2302,6 +2470,14 @@ export class BrokerCore {
         role: updated.role,
         previousReadMode: existing.readMode,
         readMode: updated.readMode,
+        previousWriteScope: existing.writeScope,
+        writeScope: updated.writeScope,
+        previousOpenApproval: existing.openApproval,
+        openApproval: updated.openApproval,
+        previousMediaApproval: existing.mediaApproval,
+        mediaApproval: updated.mediaApproval,
+        previousSendQuota: existing.sendQuota,
+        sendQuota: updated.sendQuota,
         allowUnresolvedLidAutoAlias: updated.allowUnresolvedLidAutoAlias,
         displayNameChanged: existing.displayName !== updated.displayName,
         ...(input.purgeAutoAliases === true
@@ -3476,11 +3652,17 @@ export class BrokerCore {
     readonly identityAliasIds?: readonly string[] | null;
     readonly replacesTokenId?: string;
     readonly permissionTier?: PermissionTier | null;
+    readonly writeCeiling?: TokenWriteCeiling;
     readonly revealTokens?: boolean;
     readonly viaOwnerHttpBridge?: boolean;
     readonly stepUp: StepUpCredentialInput | undefined;
   }): { readonly token: string | null; readonly tokenRedacted?: boolean; readonly record: RedactedTokenView } {
     validateTokenScopesForTier(input.scopes, input.permissionTier);
+    const writeCeiling =
+      input.writeCeiling !== undefined ? normalizeTokenWriteCeiling(input.writeCeiling) : undefined;
+    if (writeCeiling !== undefined) {
+      assertScopesAllowWriteCeiling(input.scopes, writeCeiling);
+    }
     const grants = validateTokenAliasGrants(input.readAliasIds, input.identityAliasIds);
     const canonicalParams: Record<string, unknown> = {
       name: input.name,
@@ -3505,6 +3687,9 @@ export class BrokerCore {
     if (input.permissionTier !== undefined) {
       canonicalParams.permissionTier = input.permissionTier;
     }
+    if (writeCeiling !== undefined) {
+      canonicalParams.writeCeiling = writeCeiling;
+    }
     if (input.revealTokens !== undefined) {
       canonicalParams.revealTokens = input.revealTokens;
     }
@@ -3527,6 +3712,7 @@ export class BrokerCore {
         : {}),
       ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
       ...(input.permissionTier !== undefined ? { permissionTier: input.permissionTier } : {}),
+      ...(writeCeiling !== undefined ? { writeCeiling } : {}),
     });
 
     // R10: Redact plaintext tokens over OwnerHttpBridge unless revealTokens === true.
@@ -3551,6 +3737,7 @@ export class BrokerCore {
     readonly identityAliasIds?: readonly string[] | null;
     readonly replacesTokenId?: string;
     readonly permissionTier?: PermissionTier | null;
+    readonly writeCeiling?: TokenWriteCeiling;
   }): { readonly token: string; readonly record: RedactedTokenView } {
     const grants = validateTokenAliasGrants(input.readAliasIds, input.identityAliasIds);
 
@@ -3587,6 +3774,7 @@ export class BrokerCore {
         : {}),
       ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
       ...(input.permissionTier !== undefined ? { permissionTier: input.permissionTier } : {}),
+      ...(input.writeCeiling !== undefined ? { writeCeiling: input.writeCeiling } : {}),
       expiresAt: input.expiresAt ?? null,
     });
 
@@ -3624,6 +3812,7 @@ export class BrokerCore {
         identityAliasIds: created.identityAliasIds,
         principalId: created.principalId,
         permissionTier: created.permissionTier,
+        writeCeiling: created.writeCeiling,
         ...(input.replacesTokenId !== undefined ? { replacesTokenId: input.replacesTokenId } : {}),
         tainted: created.tainted,
       },
@@ -3709,6 +3898,46 @@ export class BrokerCore {
       cancelledOutboxCount,
       abortedWaiters,
     };
+  }
+
+  public ownerUpdateTokenCeiling(input: {
+    readonly tokenId: string;
+    readonly writeCeiling: TokenWriteCeiling;
+    readonly stepUp: StepUpCredentialInput | undefined;
+  }): { readonly token: RedactedTokenView } {
+    const writeCeiling = normalizeTokenWriteCeiling(input.writeCeiling);
+    const existing = this.store.tokens.getById(input.tokenId);
+    if (existing === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${input.tokenId}' not found`);
+    }
+
+    // Only raising is gated; lowering or keeping the ceiling is ungated and never needs a scope check.
+    const raising = isWriteCeilingRaised(existing.writeCeiling, writeCeiling);
+    if (raising) {
+      assertScopesAllowWriteCeiling(existing.scopes, writeCeiling);
+      this.stepUp.verifyOperationStepUp({
+        operation: 'token:update_ceiling',
+        params: { tokenId: input.tokenId, writeCeiling },
+        stepUp: input.stepUp,
+      });
+    }
+
+    const updated = this.store.tokens.updateWriteCeiling(input.tokenId, writeCeiling);
+
+    this.store.audit.append({
+      severity: raising ? 'warn' : 'info',
+      eventType: 'token_ceiling_updated',
+      actorType: 'owner',
+      actorId: 'owner',
+      metadata: {
+        tokenId: updated.id,
+        previousWriteCeiling: existing.writeCeiling,
+        writeCeiling: updated.writeCeiling,
+        raised: raising,
+      },
+    });
+
+    return { token: toRedactedTokenView(updated) };
   }
 
   public ownerRevokeToken(tokenId: string): RedactedTokenView {
@@ -4234,6 +4463,7 @@ export class BrokerCore {
       mandateId: updated.mandateId,
       metadata: {
         status: updated.status,
+        ...(updated.authPath !== null ? { authPath: updated.authPath } : {}),
         ...(updated.elevationGrantId !== null ? { elevationGrantId: updated.elevationGrantId } : {}),
         ...(updated.cancelReason !== undefined ? { cancelReason: updated.cancelReason } : {}),
         ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
@@ -5393,6 +5623,7 @@ export class BrokerCore {
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
       getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
+      getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
@@ -5410,6 +5641,7 @@ export class BrokerCore {
           tokenId: token.id,
           mandateId: decision.mandateId,
           elevationGrantId: decision.elevationGrantId ?? null,
+          authPath: decision.authPath,
           action: 'send:text',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -5452,6 +5684,7 @@ export class BrokerCore {
           ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
             ? { elevationGrantId: decision.elevationGrantId }
             : {}),
+          ...sendAuthAuditMetadata(decision),
           ...(executed.response.approvalReason !== undefined
             ? { approvalReason: executed.response.approvalReason }
             : {}),
@@ -5547,6 +5780,7 @@ export class BrokerCore {
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
       getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
+      getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaSendMediaOutput>({
@@ -5564,6 +5798,7 @@ export class BrokerCore {
           tokenId: token.id,
           mandateId: decision.mandateId,
           elevationGrantId: decision.elevationGrantId ?? null,
+          authPath: decision.authPath,
           action: 'send:media',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -5610,6 +5845,7 @@ export class BrokerCore {
           ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
             ? { elevationGrantId: decision.elevationGrantId }
             : {}),
+          ...sendAuthAuditMetadata(decision),
         },
       });
       if (executed.response.status === 'queued') {
@@ -5687,6 +5923,7 @@ export class BrokerCore {
       ...(input.mandateId !== undefined ? { requestedMandateId: input.mandateId } : {}),
       getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
       getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
+      getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
 
     const executed = this.store.idempotency.execute<WaMenuReplyOutput>({
@@ -5704,6 +5941,7 @@ export class BrokerCore {
           tokenId: token.id,
           mandateId: decision.mandateId,
           elevationGrantId: decision.elevationGrantId ?? null,
+          authPath: decision.authPath,
           action: 'send:menu',
           initialStatus: decision.initialStatus,
           idempotencyKey: input.idempotencyKey,
@@ -5745,6 +5983,7 @@ export class BrokerCore {
           ...(decision.elevationGrantId !== undefined && decision.elevationGrantId !== null
             ? { elevationGrantId: decision.elevationGrantId }
             : {}),
+          ...sendAuthAuditMetadata(decision),
         },
       });
       if (executed.response.status === 'queued') {
@@ -6269,6 +6508,29 @@ export class BrokerCore {
     }
     const windowStartIso = new Date(nowMs - rateLimit.periodSeconds * 1000).toISOString();
     return this.store.outbox.countElevationUsageInWindow(grant.id, windowStartIso);
+  }
+
+  /**
+   * Usage getter for the account send quota. `evaluateSendPolicy` and the claim re-evaluation
+   * own the quota decision; the broker only supplies counts (all tokens, all authorization
+   * paths). `defaultExcludeOutboxId` keeps the row being re-evaluated out of its own count.
+   */
+  private buildAccountUsageGetter(
+    accountId: string,
+    nowMs: number,
+    defaultExcludeOutboxId?: string,
+  ): AccountUsageWindowGetter {
+    return (windowSeconds, opts) => {
+      const excludeOutboxId = opts?.excludeOutboxId ?? defaultExcludeOutboxId;
+      return this.store.outbox.countAccountUsageInWindow(
+        accountId,
+        new Date(nowMs - windowSeconds * 1000).toISOString(),
+        {
+          ...(opts?.targetAliasId !== undefined ? { targetAliasId: opts.targetAliasId } : {}),
+          ...(excludeOutboxId !== undefined ? { excludeOutboxId } : {}),
+        },
+      );
+    };
   }
 
   private enrichMandateLifecycle(mandate: Mandate, nowMs: number = Date.now()): Mandate {

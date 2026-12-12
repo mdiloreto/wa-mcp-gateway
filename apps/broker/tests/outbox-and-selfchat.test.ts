@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createStepUpCred,
   createTestBroker,
+  createValidPngBytes,
   ownerUnixRequest,
   waitUntil,
   type TestBrokerHarness,
@@ -1000,5 +1001,405 @@ describe('Outbox recovery, policy re-evaluation, monotonic receipts & self-chat 
     await waitUntil(() => h.broker.store.outbox.getById(row3.id)?.status === 'dispatched', 2_000);
     expect(h.broker.store.outbox.getById(row3.id)?.status).toBe('dispatched');
     expect(slot1.sentTexts).toHaveLength(3);
+  });
+});
+
+function expectGatewayError(fn: () => unknown, code: string): void {
+  let thrown: unknown;
+  try {
+    fn();
+  } catch (err) {
+    thrown = err;
+  }
+  expect((thrown as { code?: string } | undefined)?.code).toBe(code);
+}
+
+describe('Open permission axes: open send path, shared account quota and claim re-evaluation', () => {
+  const harnesses: TestBrokerHarness[] = [];
+
+  afterEach(async () => {
+    while (harnesses.length > 0) {
+      const h = harnesses.pop();
+      if (h !== undefined) {
+        await h.cleanup();
+      }
+    }
+  });
+
+  async function setupOpenAccount(
+    axes: {
+      readonly writeScope?: 'none' | 'mandate' | 'known_chats';
+      readonly openApproval?: 'required' | 'elevation' | 'auto';
+      readonly mediaApproval?: 'required' | 'auto';
+      readonly sendQuota?: {
+        readonly perMinute?: number;
+        readonly perHour?: number;
+        readonly perDay?: number;
+        readonly distinctRecipientsPerDay?: number;
+      };
+    } = {},
+  ) {
+    const h = await createTestBroker();
+    harnesses.push(h);
+    await h.initPassphrase();
+    const slot = await h.connectSlot('slot-1');
+    h.broker.core.ownerAddAccount({ id: 'acct-1', slotId: 'slot-1' });
+    // Axes are seeded directly; the gated owner path is covered in owner-socket.test.ts.
+    h.broker.store.accounts.update('acct-1', {
+      writeScope: axes.writeScope ?? 'known_chats',
+      openApproval: axes.openApproval ?? 'auto',
+      mediaApproval: axes.mediaApproval ?? 'required',
+      ...(axes.sendQuota !== undefined ? { sendQuota: axes.sendQuota } : {}),
+    });
+
+    const aliases: Record<'alice' | 'bob', { readonly id: string }> = {} as never;
+    for (const [name, jid] of [
+      ['alice', '15552223333@s.whatsapp.net'],
+      ['bob', '15552224444@s.whatsapp.net'],
+    ] as const) {
+      const aliasParams = {
+        accountId: 'acct-1',
+        alias: name,
+        jid,
+        type: 'dm' as const,
+        displayName: name,
+        allowlisted: true,
+      };
+      aliases[name] = h.broker.core.ownerAddAlias({
+        ...aliasParams,
+        stepUp: await createStepUpCred(h.socketPath, 'alias:add', aliasParams),
+      });
+    }
+
+    const polParams = {
+      accountId: 'acct-1',
+      aliasId: null,
+      profiles: ['mandate-scoped' as const],
+      approvalDefault: 'required' as const,
+      quotas: {},
+    };
+    h.broker.core.ownerSetPolicy({
+      ...polParams,
+      stepUp: await createStepUpCred(h.socketPath, 'policy:set', polParams),
+    });
+
+    const issueToken = async (name: string, writeCeiling?: 'known_chats') => {
+      const params = {
+        name,
+        accountIds: ['acct-1'],
+        scopes: ['read' as const, 'send:text' as const, 'send:media' as const, 'media:stage' as const],
+        permissionTier: 'L4' as const,
+        expiresAt: null,
+        ...(writeCeiling !== undefined ? { writeCeiling } : {}),
+      };
+      const issued = h.broker.core.ownerIssueToken({
+        ...params,
+        stepUp: await createStepUpCred(h.socketPath, 'token:issue', params),
+      });
+      return issued.record.id;
+    };
+    const tokenRecord = (id: string) => {
+      const record = h.broker.store.tokens.getById(id);
+      if (record === null) {
+        throw new Error(`token ${id} missing`);
+      }
+      return record;
+    };
+    const seedOpenRow = (
+      tokenId: string,
+      key: string,
+      initialStatus: 'queued' | 'pending_approval',
+      aliasId = aliases.alice.id,
+    ) =>
+      h.broker.store.outbox.create({
+        accountId: 'acct-1',
+        aliasId,
+        tokenId,
+        action: 'send:text',
+        authPath: 'open',
+        initialStatus,
+        idempotencyKey: key,
+        payload: { action: 'send:text', text: `seeded ${key}` },
+        ...(initialStatus === 'pending_approval' ? { approvalReason: 'default_policy' as const } : {}),
+      });
+    const sendText = (tokenId: string, key: string, aliasId = aliases.alice.id) =>
+      h.broker.core.agentSendText(tokenRecord(tokenId), {
+        accountId: 'acct-1',
+        aliasId,
+        text: `hello ${key}`,
+        idempotencyKey: key,
+      });
+    const outboxRows = () => h.broker.store.outbox.list({});
+    return { h, slot, aliases, issueToken, tokenRecord, seedOpenRow, sendText, outboxRows };
+  }
+
+  it('queues a send with no mandate on the open path, records authPath and tainted in audit, and dispatches it', async () => {
+    const { h, slot, issueToken, sendText, outboxRows } = await setupOpenAccount();
+    const openTok = await issueToken('open-agent', 'known_chats');
+
+    const out = sendText(openTok, 'open-1');
+    expect(out.status).toBe('queued');
+    const row = h.broker.store.outbox.getById(out.outboxId);
+    expect(row).toMatchObject({ authPath: 'open', mandateId: null, elevationGrantId: null });
+
+    const created = h.broker.store.audit.list({ eventType: 'outbox_created', outboxId: out.outboxId });
+    expect(created).toHaveLength(1);
+    expect(created[0]?.metadata).toMatchObject({ authPath: 'open', tainted: true, status: 'queued' });
+    expect(JSON.stringify(created[0]?.metadata)).not.toContain('15552223333');
+
+    await waitUntil(() => slot.sentTexts.length === 1, 2_000);
+    expect(h.broker.store.outbox.getById(out.outboxId)?.status).not.toBe('queued');
+
+    // The same account does not widen a token left at the default ceiling.
+    const defaultTok = await issueToken('default-agent');
+    expectGatewayError(() => sendText(defaultTok, 'open-default'), 'ERR_POLICY_DENIED');
+    expect(outboxRows()).toHaveLength(1);
+  });
+
+  it('creates pending_approval on the open path under openApproval required and passes claim only after owner approval', async () => {
+    const { h, slot, issueToken, sendText } = await setupOpenAccount({ openApproval: 'required' });
+    const openTok = await issueToken('open-agent', 'known_chats');
+
+    const out = sendText(openTok, 'req-1');
+    expect(out.status).toBe('pending_approval');
+    expect(h.broker.store.outbox.getById(out.outboxId)?.authPath).toBe('open');
+
+    const approved = h.broker.core.ownerApproveOutbox({
+      outboxId: out.outboxId,
+      stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: out.outboxId }),
+    });
+    expect(approved.status).toBe('queued');
+    await waitUntil(() => slot.sentTexts.length === 1, 2_000);
+  });
+
+  it('denies sends with openApproval elevation and no grant, and with writeScope none even when a mandate matches', async () => {
+    const { h, aliases, issueToken, sendText, outboxRows } = await setupOpenAccount({
+      openApproval: 'elevation',
+    });
+    const openTok = await issueToken('open-agent', 'known_chats');
+    expectGatewayError(() => sendText(openTok, 'elev-1'), 'ERR_POLICY_DENIED');
+
+    const mParams = {
+      accountId: 'acct-1',
+      tokenIds: [openTok],
+      aliasIds: [aliases.alice.id],
+      actions: ['send:text' as const],
+      budgetTotal: 5,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'auto' as const,
+    };
+    h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+    const viaMandate = sendText(openTok, 'mandate-1');
+    expect(h.broker.store.outbox.getById(viaMandate.outboxId)?.authPath).toBe('mandate');
+
+    h.broker.core.ownerUpdateAccount({ accountId: 'acct-1', writeScope: 'none', stepUp: undefined });
+    expectGatewayError(() => sendText(openTok, 'none-1'), 'ERR_POLICY_DENIED');
+    expect(outboxRows()).toHaveLength(1);
+  });
+
+  it('keeps mandate precedence: an exhausted mandate rejects instead of falling through to the open path', async () => {
+    const { h, aliases, issueToken, sendText, outboxRows } = await setupOpenAccount();
+    const openTok = await issueToken('open-agent', 'known_chats');
+    const mParams = {
+      accountId: 'acct-1',
+      tokenIds: [openTok],
+      aliasIds: [aliases.alice.id],
+      actions: ['send:text' as const],
+      budgetTotal: 1,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'required' as const,
+    };
+    h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+
+    const first = sendText(openTok, 'prec-1');
+    expect(first.status).toBe('pending_approval');
+    expect(h.broker.store.outbox.getById(first.outboxId)?.authPath).toBe('mandate');
+    expectGatewayError(() => sendText(openTok, 'prec-2'), 'ERR_MANDATE_BUDGET_EXCEEDED');
+    expect(outboxRows()).toHaveLength(1);
+
+    // An open send to an alias the mandate does not cover still uses the open path.
+    const other = sendText(openTok, 'prec-3', aliases.bob.id);
+    expect(h.broker.store.outbox.getById(other.outboxId)?.authPath).toBe('open');
+  });
+
+  it('shares the account send quota across tokens and reports denial before rate limiting', async () => {
+    const { issueToken, sendText, outboxRows } = await setupOpenAccount({
+      sendQuota: { perHour: 2 },
+    });
+    const tokA = await issueToken('agent-a', 'known_chats');
+    const tokB = await issueToken('agent-b', 'known_chats');
+    const defaultTok = await issueToken('agent-default');
+
+    sendText(tokA, 'q-1');
+    sendText(tokA, 'q-2');
+    expect(outboxRows()).toHaveLength(2);
+
+    expectGatewayError(() => sendText(tokB, 'q-3'), 'ERR_RATE_LIMITED');
+    expect(outboxRows()).toHaveLength(2);
+
+    // A send that policy denies reports the denial, not the rate limit.
+    expectGatewayError(() => sendText(defaultTok, 'q-4'), 'ERR_POLICY_DENIED');
+
+    // The distinct-recipient limit rejects a second alias but not a repeat of the counted one.
+    const fresh = await setupOpenAccount({ sendQuota: { distinctRecipientsPerDay: 1 } });
+    const tok = await fresh.issueToken('agent-d', 'known_chats');
+    fresh.sendText(tok, 'd-1', fresh.aliases.alice.id);
+    expectGatewayError(() => fresh.sendText(tok, 'd-2', fresh.aliases.bob.id), 'ERR_RATE_LIMITED');
+    expect(fresh.sendText(tok, 'd-3', fresh.aliases.alice.id).status).toBe('queued');
+  });
+
+  it('denies queued and pending open-path rows at claim and approve after the account or the ceiling is narrowed', async () => {
+    const { h, slot, issueToken, seedOpenRow } = await setupOpenAccount();
+    const openTok = await issueToken('open-agent', 'known_chats');
+
+    // Narrowing the account scope is ungated and stops a queued open-path row at claim.
+    const queued = seedOpenRow(openTok, 'claim-scope', 'queued');
+    h.broker.core.ownerUpdateAccount({ accountId: 'acct-1', writeScope: 'mandate', stepUp: undefined });
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(h.broker.store.outbox.getById(queued.id)).toMatchObject({
+      status: 'cancelled',
+      cancelReason: 'policy_reeval',
+    });
+    const claimAudit = h.broker.store.audit.list({
+      eventType: 'outbox_cancelled_policy_reeval',
+      outboxId: queued.id,
+    });
+    expect(claimAudit).toHaveLength(1);
+    expect(claimAudit[0]?.metadata).toMatchObject({ phase: 'claim', authPath: 'open' });
+    expect(slot.sentTexts).toHaveLength(0);
+
+    // Lowering the token ceiling stops a pending open-path row at approval.
+    h.broker.store.accounts.update('acct-1', { writeScope: 'known_chats' });
+    const pending = seedOpenRow(openTok, 'approve-ceiling', 'pending_approval');
+    h.broker.core.ownerUpdateTokenCeiling({ tokenId: openTok, writeCeiling: 'mandate', stepUp: undefined });
+    const approved = h.broker.core.ownerApproveOutbox({
+      outboxId: pending.id,
+      stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: pending.id }),
+    });
+    expect(approved).toMatchObject({ status: 'cancelled', cancelReason: 'policy_reeval' });
+    expect(
+      h.broker.store.audit.list({ eventType: 'outbox_cancelled_policy_reeval', outboxId: pending.id })[0]
+        ?.metadata,
+    ).toMatchObject({ authPath: 'open' });
+    expect(slot.sentTexts).toHaveLength(0);
+  });
+
+  it('denies an unapproved queued open-path row when openApproval moves from auto to required, and passes it while auto', async () => {
+    const { h, slot, issueToken, seedOpenRow } = await setupOpenAccount({ openApproval: 'auto' });
+    const openTok = await issueToken('open-agent', 'known_chats');
+
+    const stillAuto = seedOpenRow(openTok, 'auto-pass', 'queued');
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(h.broker.store.outbox.getById(stillAuto.id)?.status).not.toBe('queued');
+    expect(slot.sentTexts).toHaveLength(1);
+
+    const demoted = seedOpenRow(openTok, 'auto-to-required', 'queued');
+    h.broker.core.ownerUpdateAccount({ accountId: 'acct-1', openApproval: 'required', stepUp: undefined });
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(h.broker.store.outbox.getById(demoted.id)).toMatchObject({
+      status: 'cancelled',
+      cancelReason: 'policy_reeval',
+    });
+    expect(slot.sentTexts).toHaveLength(1);
+  });
+
+  it('denies a queued mandate-backed row at claim when the account writeScope becomes none', async () => {
+    const { h, slot, aliases, issueToken } = await setupOpenAccount({ writeScope: 'mandate' });
+    const tok = await issueToken('mandate-agent');
+    const mParams = {
+      accountId: 'acct-1',
+      tokenIds: [tok],
+      aliasIds: [aliases.alice.id],
+      actions: ['send:text' as const],
+      budgetTotal: 3,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'auto' as const,
+    };
+    const mandate = h.broker.core.ownerCreateMandate({
+      ...mParams,
+      stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mParams),
+    });
+    const row = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId: aliases.alice.id,
+      tokenId: tok,
+      mandateId: mandate.id,
+      authPath: 'mandate',
+      action: 'send:text',
+      initialStatus: 'queued',
+      idempotencyKey: 'mandate-none',
+      payload: { action: 'send:text', text: 'mandate backed' },
+    });
+    h.broker.core.ownerUpdateAccount({ accountId: 'acct-1', writeScope: 'none', stepUp: undefined });
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(h.broker.store.outbox.getById(row.id)).toMatchObject({
+      status: 'cancelled',
+      cancelReason: 'policy_reeval',
+    });
+    expect(slot.sentTexts).toHaveLength(0);
+  });
+
+  it('defers a claim-phase row when the account quota is exhausted by other rows, then sends it once the window frees', async () => {
+    const { h, slot, issueToken, seedOpenRow } = await setupOpenAccount({ sendQuota: { perMinute: 1 } });
+    const tokA = await issueToken('agent-a', 'known_chats');
+    const tokB = await issueToken('agent-b', 'known_chats');
+
+    const counted = seedOpenRow(tokA, 'counted', 'queued');
+    h.broker.store.outbox.claim(counted.id);
+    const waiting = seedOpenRow(tokB, 'waiting', 'queued');
+
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(h.broker.store.outbox.getById(waiting.id)).toMatchObject({ status: 'queued' });
+    expect(h.broker.store.outbox.getById(waiting.id)?.cancelReason).toBeUndefined();
+    expect(slot.sentTexts).toHaveLength(0);
+
+    const longAgo = new Date(Date.now() - 120_000).toISOString();
+    h.broker.store.database.db
+      .prepare('UPDATE outbox SET claimed_at = ?, created_at = ? WHERE id = ?')
+      .run(longAgo, longAgo, counted.id);
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(slot.sentTexts).toHaveLength(1);
+    expect(h.broker.store.outbox.getById(waiting.id)?.status).not.toBe('queued');
+  });
+
+  it('stages and sends media on the open path, waiting for approval under mediaApproval required', async () => {
+    const { h, issueToken, tokenRecord, aliases } = await setupOpenAccount({ openApproval: 'required' });
+    const openTok = await issueToken('open-agent', 'known_chats');
+    const defaultTok = await issueToken('default-agent');
+    const png = {
+      accountId: 'acct-1',
+      mimeType: 'image/png',
+      fileName: 'pic.png',
+      contentBase64: createValidPngBytes().toString('base64'),
+    };
+
+    // Staging without mandate or grant follows the effective write scope.
+    const staged = h.broker.core.agentStageMedia(tokenRecord(openTok), png);
+    expectGatewayError(() => h.broker.core.agentStageMedia(tokenRecord(defaultTok), png), 'ERR_POLICY_DENIED');
+
+    h.broker.store.accounts.update('acct-1', { openApproval: 'auto' });
+    const media = h.broker.core.agentSendMedia(tokenRecord(openTok), {
+      accountId: 'acct-1',
+      aliasId: aliases.alice.id,
+      mediaRef: staged.mediaRef,
+      idempotencyKey: 'media-open',
+    });
+    expect(media.status).toBe('pending_approval');
+    const mediaRow = h.broker.store.outbox.getById(media.outboxId);
+    expect(mediaRow?.authPath).toBe('open');
+    expect(
+      h.broker.store.audit.list({ eventType: 'outbox_created', outboxId: media.outboxId })[0]?.metadata,
+    ).toMatchObject({ authPath: 'open', tainted: true });
+
+    h.broker.store.accounts.update('acct-1', { openApproval: 'elevation' });
+    expectGatewayError(() => h.broker.core.agentStageMedia(tokenRecord(openTok), png), 'ERR_POLICY_DENIED');
+    h.broker.store.accounts.update('acct-1', { writeScope: 'none', openApproval: 'auto' });
+    expectGatewayError(() => h.broker.core.agentStageMedia(tokenRecord(openTok), png), 'ERR_POLICY_DENIED');
   });
 });

@@ -7,6 +7,7 @@ import {
   generateTotpSecret,
 } from '@wa-mcp-gateway/policy-guard';
 import { afterEach, describe, expect, it } from 'vitest';
+import { BATCH_OPERATION_PARAM_SCHEMAS, OWNER_GATED_ROUTE_BODY_SCHEMAS } from '../src/index.js';
 import {
   TEST_PASSPHRASE,
   createStepUpCred,
@@ -2058,5 +2059,274 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
       },
     });
     expect(renewAudits[0]?.metadata.warnings).toContain('personal_account_unthrottled_override');
+  });
+
+  it('gates account write axes asymmetrically against the stored values and keeps every pre-existing gated case gated', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    await h.connectSlot('slot-1');
+    const addRes = await ownerUnixRequest(h.socketPath, 'POST', '/owner/accounts', {
+      id: 'acct_axes',
+      displayName: 'Axes',
+      slotId: 'slot-1',
+    });
+    expect(addRes.status).toBe(201);
+
+    const listed = await ownerUnixRequest(h.socketPath, 'GET', '/owner/accounts');
+    expect(
+      (listed.body as { accounts: Record<string, unknown>[] }).accounts.find((a) => a.id === 'acct_axes'),
+    ).toMatchObject({
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: {},
+    });
+
+    const patch = (accountId: string, body: Record<string, unknown>) =>
+      ownerUnixRequest(h.socketPath, 'PATCH', `/owner/accounts/${accountId}`, body);
+    const stored = () => h.broker.store.accounts.getById('acct_axes');
+
+    // Pre-existing gated cases stay gated without a credential.
+    for (const body of [
+      { displayName: 'Renamed' },
+      { purgeAutoAliases: true },
+      { role: 'personal' },
+      { readMode: 'all_except_blacklist' },
+      { allowUnresolvedLidAutoAlias: true },
+    ]) {
+      const res = await patch('acct_axes', body);
+      expect(res.status, JSON.stringify(body)).toBe(403);
+      expect((res.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    }
+    // An unknown account id has nothing to compare against, so it stays gated for axis fields too.
+    const unknownAxis = await patch('acct_missing', { writeScope: 'none' });
+    expect(unknownAxis.status).toBe(403);
+    expect((unknownAxis.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    // Pre-existing ungated narrowing is unchanged.
+    expect((await patch('acct_axes', { readMode: 'whitelist' })).status).toBe(200);
+
+    // Widening any axis needs step-up and leaves the stored value untouched when refused.
+    for (const body of [
+      { writeScope: 'known_chats' },
+      { openApproval: 'elevation' },
+      { mediaApproval: 'auto' },
+    ]) {
+      const res = await patch('acct_axes', body);
+      expect(res.status, JSON.stringify(body)).toBe(403);
+      expect((res.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    }
+    expect(stored()).toMatchObject({
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+    });
+
+    // A credential bound to different axis values cannot authorize a widening.
+    const mismatched = await patch('acct_axes', {
+      writeScope: 'known_chats',
+      stepUp: await createStepUpCred(h.socketPath, 'account:update', {
+        accountId: 'acct_axes',
+        writeScope: 'mandate',
+      }),
+    });
+    expect(mismatched.status).toBe(403);
+    expect((mismatched.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+    expect(stored()?.writeScope).toBe('mandate');
+
+    // Widening with a bound credential succeeds. Newly set quota limits are narrowing.
+    const openParams = {
+      accountId: 'acct_axes',
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'auto',
+      sendQuota: { perHour: 30, perDay: 100 },
+    };
+    const { accountId: _accountId, ...openBody } = openParams;
+    const widened = await patch('acct_axes', {
+      ...openBody,
+      stepUp: await createStepUpCred(h.socketPath, 'account:update', openParams),
+    });
+    expect(widened.status).toBe(200);
+    expect(stored()).toMatchObject({
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'auto',
+      sendQuota: { perHour: 30, perDay: 100 },
+    });
+
+    // Equal values and strictly lower values are ungated, including all fields at once.
+    expect((await patch('acct_axes', { writeScope: 'known_chats' })).status).toBe(200);
+    expect((await patch('acct_axes', { sendQuota: { perHour: 30, perDay: 100 } })).status).toBe(200);
+
+    // One widening field gates the whole update, even next to narrowing ones.
+    const mixed = await patch('acct_axes', { openApproval: 'required', sendQuota: { perHour: 31, perDay: 100 } });
+    expect(mixed.status).toBe(403);
+    expect((mixed.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    // Removing a limit (or an empty quota) is widening; adding a new limit is narrowing.
+    for (const sendQuota of [{}, { perHour: 30 }, { perDay: 100 }]) {
+      const res = await patch('acct_axes', { sendQuota });
+      expect(res.status, JSON.stringify(sendQuota)).toBe(403);
+    }
+    expect((await patch('acct_axes', { sendQuota: { perHour: 30, perDay: 100, perMinute: 2 } })).status).toBe(200);
+
+    const narrowed = await patch('acct_axes', {
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: { perHour: 10, perDay: 50, perMinute: 1 },
+    });
+    expect(narrowed.status).toBe(200);
+    expect(stored()).toMatchObject({
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: { perHour: 10, perDay: 50, perMinute: 1 },
+    });
+    const narrowAudit = h.broker.store.audit
+      .list({ accountId: 'acct_axes', eventType: 'account_updated' })
+      .find((a) => a.metadata.previousWriteScope === 'known_chats' && a.metadata.writeScope === 'mandate');
+    expect(narrowAudit?.severity).toBe('info');
+    expect(narrowAudit?.metadata).toMatchObject({
+      previousOpenApproval: 'auto',
+      openApproval: 'required',
+      previousMediaApproval: 'auto',
+      mediaApproval: 'required',
+    });
+    const widenAudit = h.broker.store.audit
+      .list({ accountId: 'acct_axes', eventType: 'account_updated' })
+      .find((a) => a.metadata.previousWriteScope === 'mandate' && a.metadata.writeScope === 'known_chats');
+    expect(widenAudit?.severity).toBe('warn');
+
+    // Invalid axis values and unknown quota keys are rejected before any state change.
+    for (const body of [{ writeScope: 'any_number' }, { sendQuota: { perWeek: 1 } }, { sendQuota: { perHour: 0 } }]) {
+      const res = await patch('acct_axes', body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect((res.body as { code: string }).code).toBe('ERR_VALIDATION');
+    }
+  });
+
+  it('exposes token:update_ceiling on POST /owner/tokens/:id/ceiling with raise-only gating, scope rule, rotation reset and batch exclusion', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    await h.connectSlot('slot-1');
+    h.broker.core.ownerAddAccount({ id: 'acct-1', slotId: 'slot-1' });
+
+    expect(Object.keys(OWNER_GATED_ROUTE_BODY_SCHEMAS)).toContain('token:update_ceiling');
+    expect(Object.keys(OWNER_GATED_ROUTE_BODY_SCHEMAS['token:update_ceiling'].shape).sort()).toEqual([
+      'stepUp',
+      'writeCeiling',
+    ]);
+    expect(Object.keys(BATCH_OPERATION_PARAM_SCHEMAS)).not.toContain('token:update_ceiling');
+
+    const issue = async (body: Record<string, unknown>) =>
+      ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+        ...body,
+        stepUp: await createStepUpCred(h.socketPath, 'token:issue', body),
+      });
+
+    // Default ceiling is mandate and is listed on every token.
+    const readParams = { name: 'reader', accountIds: ['acct-1'], scopes: ['read', 'send:text'], expiresAt: null };
+    const readTok = await issue(readParams);
+    expect(readTok.status).toBe(201);
+    const readId = (readTok.body as { record: { id: string; writeCeiling: string } }).record.id;
+    expect((readTok.body as { record: { writeCeiling: string } }).record.writeCeiling).toBe('mandate');
+    const listed = await ownerUnixRequest(h.socketPath, 'GET', '/owner/tokens');
+    expect(
+      (listed.body as { tokens: { id: string; writeCeiling: string }[] }).tokens.find((t) => t.id === readId)
+        ?.writeCeiling,
+    ).toBe('mandate');
+
+    const sendOnlyParams = { name: 'sender', accountIds: ['acct-1'], scopes: ['send:text'], expiresAt: null };
+    const sendOnly = await issue(sendOnlyParams);
+    expect(sendOnly.status).toBe(201);
+    const sendOnlyId = (sendOnly.body as { record: { id: string } }).record.id;
+
+    // Raising needs step-up bound to { tokenId, writeCeiling }.
+    const noCred = await ownerUnixRequest(h.socketPath, 'POST', `/owner/tokens/${readId}/ceiling`, {
+      writeCeiling: 'known_chats',
+    });
+    expect(noCred.status).toBe(403);
+    expect((noCred.body as { code: string }).code).toBe('ERR_STEP_UP_REQUIRED');
+    expect(h.broker.store.tokens.getById(readId)?.writeCeiling).toBe('mandate');
+
+    const raised = await ownerUnixRequest(h.socketPath, 'POST', `/owner/tokens/${readId}/ceiling`, {
+      writeCeiling: 'known_chats',
+      stepUp: await createStepUpCred(h.socketPath, 'token:update_ceiling', {
+        tokenId: readId,
+        writeCeiling: 'known_chats',
+      }),
+    });
+    expect(raised.status).toBe(200);
+    expect((raised.body as { token: { writeCeiling: string } }).token.writeCeiling).toBe('known_chats');
+    expect(
+      h.broker.store.audit.list({ eventType: 'token_ceiling_updated' })[0]?.metadata,
+    ).toMatchObject({ tokenId: readId, previousWriteCeiling: 'mandate', writeCeiling: 'known_chats', raised: true });
+
+    // Keeping or lowering the ceiling is ungated.
+    for (const writeCeiling of ['known_chats', 'mandate']) {
+      const res = await ownerUnixRequest(h.socketPath, 'POST', `/owner/tokens/${readId}/ceiling`, {
+        writeCeiling,
+      });
+      expect(res.status, writeCeiling).toBe(200);
+    }
+    expect(h.broker.store.tokens.getById(readId)?.writeCeiling).toBe('mandate');
+
+    // A token with neither read nor media:download scope cannot be raised, even with a credential.
+    const sendOnlyRaise = await ownerUnixRequest(h.socketPath, 'POST', `/owner/tokens/${sendOnlyId}/ceiling`, {
+      writeCeiling: 'known_chats',
+      stepUp: await createStepUpCred(h.socketPath, 'token:update_ceiling', {
+        tokenId: sendOnlyId,
+        writeCeiling: 'known_chats',
+      }),
+    });
+    expect(sendOnlyRaise.status).toBe(400);
+    expect((sendOnlyRaise.body as { code: string }).code).toBe('ERR_VALIDATION');
+    expect(h.broker.store.tokens.getById(sendOnlyId)?.writeCeiling).toBe('mandate');
+
+    // Issuance applies the same scope rule and binds writeCeiling into the step-up.
+    const sendOnlyOpen = await issue({ ...sendOnlyParams, name: 'sender-open', writeCeiling: 'known_chats' });
+    expect(sendOnlyOpen.status).toBe(400);
+    expect((sendOnlyOpen.body as { code: string }).code).toBe('ERR_VALIDATION');
+    const openParams = { ...readParams, name: 'reader-open', writeCeiling: 'known_chats' };
+    const openTok = await issue(openParams);
+    expect(openTok.status).toBe(201);
+    const openId = (openTok.body as { record: { id: string; writeCeiling: string } }).record.id;
+    expect((openTok.body as { record: { writeCeiling: string } }).record.writeCeiling).toBe('known_chats');
+    const tampered = await ownerUnixRequest(h.socketPath, 'POST', '/owner/tokens', {
+      ...openParams,
+      name: 'reader-tampered',
+      stepUp: await createStepUpCred(h.socketPath, 'token:issue', {
+        ...openParams,
+        name: 'reader-tampered',
+        writeCeiling: 'mandate',
+      }),
+    });
+    expect(tampered.status).toBe(403);
+    expect((tampered.body as { code: string }).code).toBe('ERR_STEP_UP_INVALID');
+
+    // Rotation never inherits known_chats.
+    const rotated = await issue({ ...readParams, name: 'reader-rotated', replacesTokenId: openId });
+    expect(rotated.status).toBe(201);
+    expect((rotated.body as { record: { writeCeiling: string } }).record.writeCeiling).toBe('mandate');
+
+    // Batch issuance rejects writeCeiling, and token:update_ceiling is not a batchable op.
+    const batchWithCeiling = await ownerUnixRequest(h.socketPath, 'POST', '/owner/batch', {
+      operations: [
+        {
+          op: 'token:issue',
+          params: { name: 'batch-open', accountIds: ['acct-1'], scopes: ['read'], writeCeiling: 'known_chats' },
+        },
+      ],
+    });
+    expect(batchWithCeiling.status).toBe(400);
+    expect((batchWithCeiling.body as { code: string }).code).toBe('ERR_VALIDATION');
+    const batchUpdateCeiling = await ownerUnixRequest(h.socketPath, 'POST', '/owner/batch', {
+      operations: [
+        { op: 'token:update_ceiling', params: { tokenId: readId, writeCeiling: 'known_chats' } },
+      ],
+    });
+    expect(batchUpdateCeiling.status).toBe(400);
+    expect((batchUpdateCeiling.body as { code: string }).code).toBe('ERR_VALIDATION');
+    expect(h.broker.store.tokens.getById(readId)?.writeCeiling).toBe('mandate');
   });
 });
