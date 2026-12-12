@@ -35,6 +35,8 @@ export interface McpHttpServerOptions {
   readonly brokerWaitTimeoutMs?: number;
   readonly brokerMediaTimeoutMs?: number;
   readonly maxBodyBytes?: number;
+  readonly bodyReadTimeoutMs?: number;
+  readonly maxConnections?: number;
   readonly enableJsonResponse?: boolean;
   readonly logger?: Logger;
 }
@@ -201,11 +203,18 @@ export function createMcpHttpServer(options: McpHttpServerOptions): McpHttpServe
       // 4. Custom 6 MiB raw body parser BEFORE delegating parsedBody to the MCP SDK transport.
       let parsedBody: unknown;
       try {
-        parsedBody = await readJsonBodyWithLimit(req, maxBodyBytes);
+        parsedBody = await readJsonBodyWithLimit(req, maxBodyBytes, options.bodyReadTimeoutMs);
       } catch (err: unknown) {
+        if (req.socket.destroyed) {
+          return;
+        }
         if (isGatewayError(err)) {
-          const headers = err.httpStatus === 413 ? { Connection: 'close' } : undefined;
-          writeErrorEnvelope(res, err, headers);
+          if (err.httpStatus === 413) {
+            res.once('finish', () => req.socket.destroy());
+            writeErrorEnvelope(res, err, { Connection: 'close' });
+          } else {
+            writeErrorEnvelope(res, err);
+          }
           return;
         }
         writeErrorEnvelope(res, new GatewayError('ERR_VALIDATION', 'Invalid request body'));
@@ -263,6 +272,7 @@ export function createMcpHttpServer(options: McpHttpServerOptions): McpHttpServe
 
   // Disable Node's default request timeout that could prematurely sever 45s wa_messages_wait calls,
   // while keeping header timeout bounded against slowloris attacks.
+  server.maxConnections = options.maxConnections ?? 256;
   server.requestTimeout = 0;
   server.headersTimeout = 15_000;
 

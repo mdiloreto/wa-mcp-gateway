@@ -7,7 +7,7 @@
  *    working-tree files for non-synthetic PII and credential material.
  * 2. Verifies presence and required sections of root governance documents
  *    (`LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`).
- * 3. Verifies least-privilege `permissions:` declarations across `.github/workflows/*.yml`.
+ * 3. Verifies least-privilege permissions and immutable action pins across GitHub workflows.
  * 4. Verifies `Dockerfile` immutable `@sha256:` base digest pinning and `npm ci --ignore-scripts`.
  */
 
@@ -64,6 +64,12 @@ const SECRET_RULES = [
     category: 'secret',
     description: 'npm access token (npm_)',
     regex: /\bnpm_[A-Za-z0-9]{20,}\b/g,
+  },
+  {
+    id: 'npm-registry-auth',
+    category: 'secret',
+    description: 'npm registry credential assignment',
+    regex: /^\s*(?:\/\/[^\s=]+:)?_(?:authToken|password|auth)\s*=\s*\S+/gi,
   },
   {
     id: 'pem-private-key',
@@ -408,6 +414,15 @@ export function auditWorkflowPermissions(repoRoot) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) {
         continue;
+      }
+
+      const declaration = trimmed.replace(/\s+#.*$/, '');
+      const uses = /(?:^(?:-\s+)?|[,{]\s*)["']?uses["']?\s*:\s*([^,}]*)/g;
+      for (const [, value] of declaration.matchAll(uses)) {
+        const action = value.trim().replace(/^["']|["']$/g, '');
+        if (!action.startsWith('./') && !/^[^@\s]+@[a-f0-9]{40}$/.test(action)) {
+          errors.push(`${relPath}:${i + 1} external uses: must pin a full 40-character commit SHA`);
+        }
       }
 
       if (/^\s*permissions:\s*(write-all|read-all)\b/i.test(line)) {

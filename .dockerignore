@@ -1,5 +1,6 @@
 .git
 .gitignore
+.github/
 .worktrees
 node_modules
 **/node_modules
@@ -11,7 +12,8 @@ openspec
 scripts
 tests
 **/*.test.ts
-deploy/sandbox/secrets
+secrets/
+**/secrets/
 .env
 .env.*
 .tmp

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import type { BaileysSocketLike } from '@wa-mcp-gateway/transport-baileys';
 import {
+  loadSlotSecretFromFile,
   loadWorkerConfigFromEnv,
   startTransportWorker,
   type StartedTransportWorker,
@@ -357,6 +358,29 @@ describe('transport-worker authenticated slot RPC integration', () => {
       }),
     ).rejects.toMatchObject({ code: 'ERR_UNAUTHORIZED' });
     expect(broker.authFailures.length).toBe(1);
+  });
+
+  it('accepts a 0444 regular slot secret and rejects non-regular files', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-secret-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const file = join(dir, 'slot.secret');
+    await writeFile(file, 'test-value\n');
+    await chmod(file, 0o444);
+    await expect(loadSlotSecretFromFile(file)).resolves.toBe('test-value');
+    await expect(loadSlotSecretFromFile(dir)).rejects.toThrow(/regular file/);
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects a symlink without revealing the slot secret', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wa-worker-symlink-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const file = join(dir, 'slot.secret');
+    await writeFile(file, 'test-value\n');
+    const link = join(dir, 'link');
+    await symlink(file, link);
+    await expect(loadSlotSecretFromFile(link)).rejects.toMatchObject({
+      code: 'ERR_VALIDATION',
+      message: 'SLOT_SECRET_FILE must be a regular file, not a symlink',
+    });
   });
 
   it('leaves waVersion undefined unless WA_VERSION is set, so the transport resolves it live', async () => {

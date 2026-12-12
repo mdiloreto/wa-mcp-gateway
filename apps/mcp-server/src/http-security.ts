@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { GatewayError, MAX_MCP_RAW_BODY_BYTES } from '@wa-mcp-gateway/core-contracts';
 
-export const DEFAULT_LISTEN_HOST = '0.0.0.0';
 export const DEFAULT_LOCAL_HOST = '127.0.0.1';
+export const DEFAULT_LISTEN_HOST = DEFAULT_LOCAL_HOST;
 export const DEFAULT_LISTEN_PORT = 8788;
 export const DEFAULT_MCP_PATH = '/mcp';
 
@@ -94,6 +94,7 @@ export function extractBearerToken(req: IncomingMessage): string | null {
 export async function readJsonBodyWithLimit(
   req: IncomingMessage,
   maxBytes: number = MAX_MCP_RAW_BODY_BYTES,
+  bodyReadTimeoutMs = 15_000,
 ): Promise<unknown> {
   const contentLengthHeader = req.headers['content-length'];
   if (typeof contentLengthHeader === 'string' && contentLengthHeader.trim() !== '') {
@@ -117,16 +118,22 @@ export async function readJsonBodyWithLimit(
   await new Promise<void>((resolve, reject) => {
     let settled = false;
 
-    const fail = (err: Error): void => {
+    const finish = (err?: Error): void => {
       if (settled) {
         return;
       }
       settled = true;
+      clearTimeout(timer);
       req.removeListener('data', onData);
       req.removeListener('end', onEnd);
       req.removeListener('error', onError);
       req.removeListener('aborted', onAborted);
-      reject(err);
+      req.removeListener('close', onAborted);
+      if (err !== undefined) {
+        reject(err);
+      } else {
+        resolve();
+      }
     };
 
     const onData = (chunk: Buffer | string): void => {
@@ -136,9 +143,8 @@ export async function readJsonBodyWithLimit(
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       totalBytes += buf.byteLength;
       if (totalBytes > maxBytes) {
-        // Drain remaining socket data or stop reading without buffering further bytes.
         req.pause();
-        fail(
+        finish(
           new GatewayError(
             'ERR_PAYLOAD_TOO_LARGE',
             `Request body exceeds maximum allowed size of ${maxBytes} bytes`,
@@ -151,25 +157,27 @@ export async function readJsonBodyWithLimit(
     };
 
     const onEnd = (): void => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      resolve();
+      finish();
     };
 
     const onError = (): void => {
-      fail(new GatewayError('ERR_VALIDATION', 'Failed to read HTTP request body'));
+      finish(new GatewayError('ERR_VALIDATION', 'Failed to read HTTP request body'));
     };
 
     const onAborted = (): void => {
-      fail(new GatewayError('ERR_VALIDATION', 'HTTP request aborted while reading body'));
+      finish(new GatewayError('ERR_VALIDATION', 'HTTP request aborted while reading body'));
     };
+
+    const timer = setTimeout(() => {
+      finish(new GatewayError('ERR_VALIDATION', 'Request body read timed out'));
+      req.destroy();
+    }, bodyReadTimeoutMs);
 
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
     req.on('aborted', onAborted);
+    req.on('close', onAborted);
   });
 
   if (totalBytes === 0) {

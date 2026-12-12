@@ -1,5 +1,5 @@
 import { GatewayError, isGatewayError } from '@wa-mcp-gateway/core-contracts';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -38,6 +38,25 @@ afterEach(() => {
 });
 
 describe('DurableSqliteDatabase pragmas, warning filter, mount guard, and backups', () => {
+  it.skipIf(process.platform === 'win32')('restricts new store directories and SQLite files to the owner', () => {
+    const dir = makeTempDir('wa-ds-modes-');
+    const dbPath = path.join(dir, 'data', 'broker.db');
+    const blobsDir = path.join(dir, 'blobs');
+    const backupsDir = path.join(dir, 'backups');
+    const store = openDurableStore({ dbPath, blobsDir });
+    try {
+      const backup = store.backupToDirectory(backupsDir, 'snapshot.db');
+      for (const directory of [path.dirname(dbPath), blobsDir, backupsDir]) {
+        expect(statSync(directory).mode & 0o777).toBe(0o700);
+      }
+      for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, backup.path]) {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
   it('initializes local SQLite DB with WAL, synchronous=FULL, foreign_keys=ON, and versioned migrations', () => {
     const dir = makeTempDir('wa-ds-init-');
     const dbPath = path.join(dir, 'broker.db');
