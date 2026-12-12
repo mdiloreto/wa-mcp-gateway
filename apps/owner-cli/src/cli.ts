@@ -3979,7 +3979,7 @@ export async function runOwnerCli(
         assertAllowedFlags(parsed, 'token ceiling');
         const tokenId = requireTargetId(parsed, ['id'], 2, 'tokenId');
         const ceilingRaw = requireFlag(parsed, 'write-ceiling');
-        const parsedCeiling = TokenWriteCeilingSchema.safeParse(ceilingRaw);
+        const parsedCeiling = TokenWriteCeilingSchema.safeParse(ceilingRaw.trim());
         if (!parsedCeiling.success) {
           throw new GatewayError(
             'ERR_VALIDATION',
