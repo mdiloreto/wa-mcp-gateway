@@ -7,11 +7,11 @@ The gateway stores only messages that arrive live after a chat alias is register
 ## What Changes
 
 - Add the `fetchHistory` Transport RPC command (`TransportFetchHistoryInputSchema` / `TransportFetchHistoryResultSchema`) and an optional `AccountTransport.fetchHistory`.
-- `transport-baileys` keeps `syncFullHistory: false`. `shouldSyncHistoryMessage` keeps link-time history (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`), which a fresh link needs so a registered chat has a stored message to anchor on, and returns true for `ON_DEMAND` history only while an owner-requested fetch is in flight. It calls Baileys `fetchMessageHistory(count, key, timestampMs)` over the existing fetchAgent/egress proxy, and forwards returned messages through the same `inboundMessage` mapper as live upserts (filtered to the requested chat).
+- `transport-baileys` keeps `syncFullHistory: false`. `shouldSyncHistoryMessage` returns true for `ON_DEMAND` history only while an owner-requested fetch is in flight and false for every other type. It calls Baileys `fetchMessageHistory(count, key, timestampMs)` over the existing fetchAgent/egress proxy, and forwards returned messages through the same `inboundMessage` mapper as live upserts (filtered to the requested chat).
 - The broker adds step-up-gated (`chat:backfill`) `POST /owner/chats/backfill`, anchored on the oldest stored message for the alias (synthetic anchor when the alias has none), auditing alias id/name plus counts only.
 - `wa-owner chats backfill --account <id> --alias <name> [--count 1..200]` CLI, owner docs, and tests at every layer.
 
-Non-goals: no bulk or all-chat mode, no automatic/periodic backfill, no MCP or agent HTTP API change (agents already read stored messages), no `syncFullHistory` change, no new egress path, no compose/CI/deploy changes.
+Non-goals: no link-time history (the history WhatsApp sends when an account is first linked stays rejected; out of scope), no bulk or all-chat mode, no automatic/periodic backfill, no MCP or agent HTTP API change (agents already read stored messages), no `syncFullHistory` change, no new egress path, no compose/CI/deploy changes.
 
 ## Capabilities
 

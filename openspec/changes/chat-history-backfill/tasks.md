@@ -21,8 +21,6 @@
 - [x] 4.2 Change `shouldSyncHistoryMessage` to allow only `ON_DEMAND` while a fetch is pending (all other types and unsolicited ON_DEMAND stay rejected) and keep `syncFullHistory: false`.
 - [x] 4.3 Wire the `fetchHistory` RPC case in `apps/transport-worker/src/rpc-client.ts` with `ERR_UNSUPPORTED_OPERATION` when the transport lacks the method.
 - [x] 4.4 Verify predicate gating, key/timestamp forwarding, chat filtering, timeout `{received: 0}`, concurrent rejection, RPC dispatch, and unsupported-transport errors.
-- [x] 4.5 Keep link-time history (`INITIAL_BOOTSTRAP`, `RECENT`, `FULL`) in `shouldSyncHistoryMessage` and emit a link-time `messaging-history.set` oldest-first through the shared inbound mapper, injecting `remoteJidAlt` from the socket's stored LID mapping (fallback `lidPnMappings`, then chat `pnJid`), skipping broadcast/newsletter/keyless messages and leaving the lookup cache untouched; leave the ON_DEMAND path and its filtering unchanged.
-- [x] 4.6 Verify link-time predicate coverage with and without a pending fetch, multi-chat and oldest-first emission, LID-to-PN alt injection (stored mapping, payload, chat), broadcast/newsletter/keyless skips, no lookup-cache pollution, and that a link-time batch does not settle a pending fetch.
 
 ## 5. Broker (`apps/broker`)
 
