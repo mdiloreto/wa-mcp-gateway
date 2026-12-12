@@ -107,6 +107,12 @@ export interface BaileysSocketLike {
   readonly ev: Pick<BaileysEventEmitter, 'on' | 'off'>;
   readonly ws?: { readonly isOpen?: boolean };
   readonly user?: { readonly id?: string; readonly lid?: string };
+  readonly signalRepository?: {
+    readonly lidMapping?: {
+      getPNsForLIDs?(lids: string[]): Promise<{ lid: string; pn: string }[] | null>;
+      getLIDsForPNs?(pns: string[]): Promise<{ lid: string; pn: string }[] | null>;
+    };
+  };
   readonly waUploadToServer?: WAMediaUploadFunction;
   relayMessage(
     jid: string,
@@ -458,33 +464,118 @@ function expandAcceptedJidsFromChats(
   }
 }
 
-function resolvePnJidForAcceptedMessage(
+/** PN <-> LID counterparts learned during one fetch, keyed by normalized JID in both directions. */
+type JidPairMap = Map<string, string>;
+
+function learnJidPair(
+  pairs: JidPairMap,
+  a: string | null | undefined,
+  b: string | null | undefined,
+): void {
+  const na = tryNormalizeJid(a);
+  const nb = tryNormalizeJid(b);
+  if (na === undefined || nb === undefined || na === nb) {
+    return;
+  }
+  const kindA = getJidKind(na);
+  const kindB = getJidKind(nb);
+  if ((kindA === 'pn' && kindB === 'lid') || (kindA === 'lid' && kindB === 'pn')) {
+    pairs.set(na, nb);
+    pairs.set(nb, na);
+  }
+}
+
+function pairedJidOf(pairs: JidPairMap, jid: string | null | undefined): string | undefined {
+  const normalized = tryNormalizeJid(jid);
+  return normalized === undefined ? undefined : pairs.get(normalized);
+}
+
+function jidKindOf(jid: string | null | undefined): string | undefined {
+  const normalized = tryNormalizeJid(jid);
+  return normalized === undefined ? undefined : getJidKind(normalized);
+}
+
+function hasText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Learns every PN/LID pairing a history batch carries: chat identities, lidPnMappings and message keys. */
+function learnBatchJidPairs(pairs: JidPairMap, payload: BaileysEventMap['messaging-history.set']): void {
+  for (const chat of payload.chats) {
+    const candidates = readChatIdentityCandidates(chat);
+    const pn = candidates.find((jid) => jidKindOf(jid) === 'pn');
+    const lid = candidates.find((jid) => jidKindOf(jid) === 'lid');
+    learnJidPair(pairs, pn, lid);
+  }
+  for (const mapping of payload.lidPnMappings ?? []) {
+    learnJidPair(pairs, mapping.lid, mapping.pn);
+  }
+  for (const msg of payload.messages) {
+    learnJidPair(pairs, msg.key.remoteJid, msg.key.remoteJidAlt);
+    learnJidPair(pairs, msg.key.participant, msg.key.participantAlt);
+  }
+}
+
+/** Identifiers of an accepted message that still lack a known counterpart. */
+function collectUnpairedJids(
+  pairs: JidPairMap,
+  messages: readonly WAMessage[],
+): { readonly lids: Set<string>; readonly pns: Set<string> } {
+  const lids = new Set<string>();
+  const pns = new Set<string>();
+  const consider = (jid: string | null | undefined, alt: string | null | undefined): void => {
+    if (!hasText(jid) || hasText(alt) || pairedJidOf(pairs, jid) !== undefined) {
+      return;
+    }
+    const kind = jidKindOf(jid);
+    if (kind === 'lid') {
+      lids.add(jid);
+    } else if (kind === 'pn') {
+      pns.add(jid);
+    }
+  };
+  for (const msg of messages) {
+    consider(msg.key.remoteJid, msg.key.remoteJidAlt);
+    consider(msg.key.participant, msg.key.participantAlt);
+  }
+  return { lids, pns };
+}
+
+/**
+ * Fills `remoteJidAlt` / `participantAlt` from the learned pairs. A group message whose
+ * participant is a LID with no known phone number is reported as unresolvable so the caller
+ * can drop it: without the PN a phone-number blacklist cannot be applied to its sender.
+ */
+function withResolvedAlternates(
   msg: WAMessage,
-  acceptedJids: ReadonlySet<string>,
-  chats: BaileysEventMap['messaging-history.set']['chats'],
-): string | undefined {
-  const remoteJid = msg.key.remoteJid;
-  const remoteJidAlt = msg.key.remoteJidAlt;
-  if (typeof remoteJidAlt === 'string' && remoteJidAlt.length > 0) {
-    return undefined;
-  }
-  if (typeof remoteJid !== 'string' || remoteJid.length === 0) {
-    return undefined;
-  }
-  for (const chat of chats) {
-    const identity = chat as unknown as HistorySyncChatIdentity;
-    const candidates = [identity.id, identity.pnJid, identity.lidJid];
-    const matchesMessage = candidates.some((candidate) => candidate === remoteJid);
-    const matchesAccepted = candidates.some((candidate) => isAcceptedJid(candidate, acceptedJids));
-    if (!matchesMessage || !matchesAccepted) {
-      continue;
-    }
-    const pnJid = identity.pnJid;
-    if (typeof pnJid === 'string' && pnJid.length > 0 && pnJid !== remoteJid) {
-      return pnJid;
+  pairs: JidPairMap,
+): { readonly message: WAMessage; readonly unresolvable: boolean } {
+  const key: Record<string, unknown> = { ...msg.key };
+  if (!hasText(msg.key.remoteJidAlt)) {
+    const remoteAlt = pairedJidOf(pairs, msg.key.remoteJid);
+    if (remoteAlt !== undefined) {
+      key.remoteJidAlt = remoteAlt;
     }
   }
-  return undefined;
+  let unresolvable = false;
+  if (hasText(msg.key.participant) && !hasText(msg.key.participantAlt)) {
+    const participantAlt = pairedJidOf(pairs, msg.key.participant);
+    if (participantAlt !== undefined) {
+      key.participantAlt = participantAlt;
+    } else if (
+      !msg.key.fromMe &&
+      jidKindOf(msg.key.participant) === 'lid' &&
+      jidKindOf(msg.key.remoteJid) === 'group'
+    ) {
+      unresolvable = true;
+    }
+  }
+  return { message: { ...msg, key }, unresolvable };
+}
+
+function identifierCount(key: WAMessageKey): number {
+  return [key.remoteJid, key.remoteJidAlt, key.participant, key.participantAlt].filter(hasText)
+    .length;
 }
 
 function createChunkedAsyncIterable(
@@ -513,6 +604,9 @@ class RelayTimeoutError extends Error {
 
 interface PendingHistoryFetch {
   readonly acceptedJids: Set<string>;
+  readonly pairs: JidPairMap;
+  /** Serializes batch processing: resolving mappings is async and batches must stay in order. */
+  batchTail: Promise<void>;
   received: number;
   settleTimer: TimerHandle | null;
   timeoutTimer: TimerHandle | null;
@@ -1156,28 +1250,51 @@ export class BaileysAccountTransport implements AccountTransport {
       addAcceptedJid(acceptedJids, altJid);
     }
 
+    const pairs: JidPairMap = new Map();
+    // Seed the pairing from the request itself when it names exactly one PN and one LID.
+    const distinct = (kind: string): string[] => [
+      ...new Set([...acceptedJids].filter((jid) => jidKindOf(jid) === kind).map((jid) => tryNormalizeJid(jid) ?? jid)),
+    ];
+    const [requestedPn, ...otherPns] = distinct('pn');
+    const [requestedLid, ...otherLids] = distinct('lid');
+    if (otherPns.length === 0 && otherLids.length === 0) {
+      learnJidPair(pairs, requestedPn, requestedLid);
+    }
+
+    let created: PendingHistoryFetch | null = null;
     const resultPromise = new Promise<TransportFetchHistoryResult>((resolve) => {
-      const pending: PendingHistoryFetch = {
+      created = {
         acceptedJids,
+        pairs,
+        batchTail: Promise.resolve(),
         received: 0,
         settleTimer: null,
         timeoutTimer: null,
         resolve,
       };
-      this.pendingHistoryFetch = pending;
-      pending.timeoutTimer = setTimeout(() => {
-        this.finishPendingHistoryFetch(true);
-      }, this.historyFetchTimeoutMs);
     });
+    const pending = created as PendingHistoryFetch | null;
+    if (pending === null) {
+      throw new GatewayError('ERR_VALIDATION', 'Failed to start chat history fetch');
+    }
+    this.pendingHistoryFetch = pending;
+    pending.timeoutTimer = setTimeout(() => {
+      this.finishPendingHistoryFetch(true, pending);
+    }, this.historyFetchTimeoutMs);
 
     try {
-      await socket.fetchMessageHistory(
-        count,
-        { remoteJid, id: anchor.messageId, fromMe: anchor.fromMe },
-        anchor.timestampMs,
-      );
+      // Race the dispatch against the result so a stalled request cannot hold the caller past
+      // the overall timeout; a late dispatch failure is then a no-op for any later fetch.
+      await Promise.race([
+        socket.fetchMessageHistory(
+          count,
+          { remoteJid, id: anchor.messageId, fromMe: anchor.fromMe },
+          anchor.timestampMs,
+        ),
+        resultPromise,
+      ]);
     } catch (error) {
-      this.finishPendingHistoryFetch(true);
+      this.finishPendingHistoryFetch(true, pending);
       if (isGatewayError(error)) {
         throw error;
       }
@@ -1194,9 +1311,12 @@ export class BaileysAccountTransport implements AccountTransport {
    * Resolves the in-flight history fetch (if any) with what has been received so far and
    * clears its settle/overall timers. Called on settle, timeout, RPC error, or socket teardown.
    */
-  private finishPendingHistoryFetch(timedOut: boolean): void {
-    const pending = this.pendingHistoryFetch;
-    if (pending === null) {
+  private finishPendingHistoryFetch(
+    timedOut: boolean,
+    pending: PendingHistoryFetch | null = this.pendingHistoryFetch,
+  ): void {
+    // Bound to its own fetch: a stale timer or late dispatch failure must never end a newer one.
+    if (pending === null || this.pendingHistoryFetch !== pending) {
       return;
     }
     if (pending.settleTimer !== null) {
@@ -1224,6 +1344,86 @@ export class BaileysAccountTransport implements AccountTransport {
       });
     }
     return mapped;
+  }
+
+  /**
+   * Emits the requested chat's messages of one ON_DEMAND batch. LID/PN counterparts come from
+   * this fetch's accumulated pairs (chat identities, lidPnMappings, message keys of every batch
+   * so far) and then from Baileys' stored LID mapping, because later batches can arrive with
+   * empty chat metadata and history keys carry no `participantAlt`.
+   */
+  private async processOnDemandBatch(
+    sock: BaileysSocketLike,
+    pending: PendingHistoryFetch,
+    payload: BaileysEventMap['messaging-history.set'],
+  ): Promise<void> {
+    if (this.pendingHistoryFetch !== pending) {
+      return;
+    }
+    expandAcceptedJidsFromChats(pending.acceptedJids, payload.chats);
+    learnBatchJidPairs(pending.pairs, payload);
+    const accepted = payload.messages.filter((msg) => messageBelongsToJids(msg, pending.acceptedJids));
+
+    const unpaired = collectUnpairedJids(pending.pairs, accepted);
+    const lidMapping = sock.signalRepository?.lidMapping;
+    if (lidMapping !== undefined && (unpaired.lids.size > 0 || unpaired.pns.size > 0)) {
+      try {
+        const lookups: ({ lid: string; pn: string }[] | null)[] = [];
+        if (unpaired.lids.size > 0 && typeof lidMapping.getPNsForLIDs === 'function') {
+          lookups.push(await lidMapping.getPNsForLIDs([...unpaired.lids]));
+        }
+        if (unpaired.pns.size > 0 && typeof lidMapping.getLIDsForPNs === 'function') {
+          lookups.push(await lidMapping.getLIDsForPNs([...unpaired.pns]));
+        }
+        for (const mapping of lookups.flatMap((rows) => rows ?? [])) {
+          learnJidPair(pending.pairs, mapping.lid, mapping.pn);
+        }
+      } catch (error: unknown) {
+        this.logger.warn(
+          { err: error instanceof Error ? error.message : 'unknown' },
+          'Failed to resolve LID mappings for on-demand history batch',
+        );
+      }
+    }
+
+    let matchedBatch = false;
+    let skipped = 0;
+    for (const msg of accepted) {
+      // The fetch may have timed out or been torn down while mappings were resolving.
+      if (this.pendingHistoryFetch !== pending) {
+        return;
+      }
+      try {
+        matchedBatch = true;
+        const resolved = withResolvedAlternates(msg, pending.pairs);
+        if (resolved.unresolvable) {
+          skipped += 1;
+          continue;
+        }
+        if (this.emitMappedInboundMessage(resolved.message) !== null) {
+          pending.received += 1;
+        }
+      } catch (error: unknown) {
+        this.logger.warn(
+          { err: error instanceof Error ? error.message : 'unknown' },
+          'Failed to emit on-demand history message',
+        );
+      }
+    }
+    if (skipped > 0) {
+      this.logger.debug({ skipped }, 'Skipped on-demand history messages with unresolvable sender');
+    }
+
+    // Resolve only after a batch that actually matched the requested chat; a stray batch
+    // with no match must not arm the settle timer or drop a later matching batch.
+    if (matchedBatch && this.pendingHistoryFetch === pending) {
+      if (pending.settleTimer !== null) {
+        clearTimeout(pending.settleTimer);
+      }
+      pending.settleTimer = setTimeout(() => {
+        this.finishPendingHistoryFetch(false, pending);
+      }, this.historyFetchSettleMs);
+    }
   }
 
   /**
@@ -1264,10 +1464,17 @@ export class BaileysAccountTransport implements AccountTransport {
       return;
     }
     const key = makeCacheKey(remoteJid, messageId);
-    if (this.inboundMessageCache.has(key)) {
+    const existing = this.inboundMessageCache.get(key);
+    // A replay (for example from backfill) can lack the alternate JIDs the live copy had, and
+    // media lookup by the paired JID depends on them: never trade identifiers away.
+    const toStore =
+      existing !== undefined && identifierCount(existing.key) > identifierCount(msg.key)
+        ? existing
+        : msg;
+    if (existing !== undefined) {
       this.inboundMessageCache.delete(key);
     }
-    this.inboundMessageCache.set(key, msg);
+    this.inboundMessageCache.set(key, toStore);
     while (this.inboundMessageCache.size > this.maxInboundCacheSize) {
       const oldestKey = this.inboundMessageCache.keys().next().value;
       if (oldestKey === undefined) {
@@ -1806,6 +2013,13 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       const discoveredChats: TransportKnownChatItem[] = [];
       for (const msg of payload.messages) {
+        // The outer history-sync notification is protocol plumbing, not a chat message.
+        if (
+          msg.message?.protocolMessage?.type ===
+          proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION
+        ) {
+          continue;
+        }
         const mapped = this.emitMappedInboundMessage(msg);
         if (mapped !== null) {
           const knownChat = mapInboundMessageToKnownChat(mapped, this.knownChatNameCache);
@@ -1834,47 +2048,17 @@ export class BaileysAccountTransport implements AccountTransport {
         return;
       }
 
-      expandAcceptedJidsFromChats(pending.acceptedJids, payload.chats);
-
-      let matchedBatch = false;
-      for (const msg of payload.messages) {
-        try {
-          if (!messageBelongsToJids(msg, pending.acceptedJids)) {
-            continue;
-          }
-          const pnJid = resolvePnJidForAcceptedMessage(msg, pending.acceptedJids, payload.chats);
-          const mappedMessage =
-            pnJid !== undefined
-              ? ({
-                  ...msg,
-                  key: {
-                    ...msg.key,
-                    remoteJidAlt: pnJid,
-                  },
-                } as WAMessage)
-              : msg;
-          if (this.emitMappedInboundMessage(mappedMessage) !== null) {
-            pending.received += 1;
-            matchedBatch = true;
-          }
-        } catch (error: unknown) {
+      // Baileys 7.1.1 also carries `peerDataRequestSessionId` on this event, but whether it equals
+      // the id `fetchMessageHistory` returns cannot be verified offline, so batches are matched
+      // to the single in-flight fetch by chat only.
+      pending.batchTail = pending.batchTail
+        .then(() => this.processOnDemandBatch(sock, pending, payload))
+        .catch((error: unknown) => {
           this.logger.warn(
             { err: error instanceof Error ? error.message : 'unknown' },
-            'Failed to emit on-demand history message',
+            'Failed to process on-demand history batch',
           );
-        }
-      }
-
-      // Resolve only after a batch that actually matched the requested chat; a stray batch
-      // with no match must not arm the settle timer or drop a later matching batch.
-      if (matchedBatch) {
-        if (pending.settleTimer !== null) {
-          clearTimeout(pending.settleTimer);
-        }
-        pending.settleTimer = setTimeout(() => {
-          this.finishPendingHistoryFetch(false);
-        }, this.historyFetchSettleMs);
-      }
+        });
     };
 
     const onChatsUpsert = (chats: Chat[]): void => {
