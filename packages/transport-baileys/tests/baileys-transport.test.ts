@@ -3002,6 +3002,54 @@ describe('BaileysAccountTransport', () => {
       });
       expect(downloadedUndef.sha256).toBe(sha256Hex(bytes));
     });
+
+    it('does not keep decoded media after a revoke replay for the same message', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      for (const [messageId, messageStubType] of [
+        ['V-REVOKE', proto.WebMessageInfo.StubType.REVOKE],
+        ['V-ADMIN-REVOKE', proto.WebMessageInfo.StubType.ADMIN_REVOKE],
+      ] as const) {
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: audio,
+        });
+        transport.cacheInboundMessageForLookup({
+          key: { id: messageId, remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+          message: null,
+          messageStubType,
+        });
+        await expect(
+          transport.downloadMedia({ messageId, remoteJid: PN, maxBytes: 1024 }),
+        ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      }
+    });
+
+    it('does not transfer cached media to a conflicting PN alternate on a null replay', async () => {
+      const bytes = Buffer.from('OggS-test');
+      const { transport } = await openTransport({
+        downloadMediaStream: () => Promise.resolve(streamFromChunks([bytes])),
+      });
+      const conflictingPn = '15550000002@s.whatsapp.net';
+      const audio = { audioMessage: { mimetype: 'audio/ogg', ptt: true, fileLength: bytes.length } };
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-CONFLICT', remoteJid: LID, remoteJidAlt: PN, fromMe: false },
+        message: audio,
+      });
+      transport.cacheInboundMessageForLookup({
+        key: { id: 'V-CONFLICT', remoteJid: LID, remoteJidAlt: conflictingPn, fromMe: false },
+        message: null,
+      });
+      await expect(
+        transport.downloadMedia({ messageId: 'V-CONFLICT', remoteJid: conflictingPn, maxBytes: 1024 }),
+      ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+      await expect(
+        transport.downloadMedia({ messageId: 'V-CONFLICT', remoteJid: PN, maxBytes: 1024 }),
+      ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+    });
   });
 
   it('resolves a history fetch with received 0 when no ON_DEMAND batch arrives before the overall timeout', async () => {

@@ -1592,14 +1592,30 @@ export class BaileysAccountTransport implements AccountTransport {
     const key = makeCacheKey(remoteJid, messageId);
     const existing = this.inboundMessageCache.get(key);
     // Keep the newest payload (a placeholder must not outlive the decoded message), but a null or
-    // undefined replay must not erase a decoded payload. A replay (for example from backfill) can
-    // also lack the alternate JIDs the earlier copy had, and media lookup by the paired JID
-    // depends on them: carry over only what the new key lacks.
-    const carryRemoteAlt = !hasText(msg.key.remoteJidAlt) && hasText(existing?.key.remoteJidAlt);
+    // undefined replay must not erase a decoded payload, unless it is a revoke or its alternates
+    // conflict with the cached key. A replay (for example from backfill) can also lack the
+    // alternate JIDs the earlier copy had, and media lookup by the paired JID depends on them:
+    // carry over only what the new key lacks, and only when there is no such conflict.
+    const existingRemoteAlt = existing?.key.remoteJidAlt;
+    const existingParticipantAlt = existing?.key.participantAlt;
+    const altConflict =
+      (hasText(msg.key.remoteJidAlt) &&
+        hasText(existingRemoteAlt) &&
+        msg.key.remoteJidAlt !== existingRemoteAlt) ||
+      (hasText(msg.key.participantAlt) &&
+        hasText(existingParticipantAlt) &&
+        msg.key.participantAlt !== existingParticipantAlt);
+    const isRevoke =
+      msg.messageStubType === proto.WebMessageInfo.StubType.REVOKE ||
+      msg.messageStubType === proto.WebMessageInfo.StubType.ADMIN_REVOKE;
+    const carryRemoteAlt =
+      !altConflict && !hasText(msg.key.remoteJidAlt) && hasText(existingRemoteAlt);
     const carryParticipantAlt =
-      !hasText(msg.key.participantAlt) && hasText(existing?.key.participantAlt);
+      !altConflict && !hasText(msg.key.participantAlt) && hasText(existingParticipantAlt);
     const keepExistingMessage =
       existing !== undefined &&
+      !altConflict &&
+      !isRevoke &&
       (msg.message === null || msg.message === undefined) &&
       existing.message !== null &&
       existing.message !== undefined;
