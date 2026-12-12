@@ -924,6 +924,24 @@ function buildPasskeyApprovalUrl(approvalUrlBase: string, challengeId: string): 
   return `${approvalUrlBase}/approve/${encodeURIComponent(challengeId)}`;
 }
 
+async function preferredPasskeyId(
+  client: OwnerSocketClient,
+  parsed: ParsedArgs,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string | undefined> {
+  const approvalUrl = URL.parse(resolveApprovalUrlBase(parsed, env));
+  if (approvalUrl?.protocol !== 'https:') return undefined;
+
+  const { factors } = await client.listStepUpFactors();
+  return factors.find(
+    (factor) =>
+      factor.factorType === 'passkey' &&
+      factor.active &&
+      factor.revokedAt === null &&
+      factor.rpId === approvalUrl.hostname,
+  )?.id;
+}
+
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -1254,11 +1272,16 @@ async function resolveStepUpCredential(
     approvalUrlBaseFlag !== undefined ||
     factorIdFlag !== undefined
   ) {
+    const factorId =
+      factorIdFlag ??
+      (codeFlag === undefined && passphraseFlag === undefined
+        ? await preferredPasskeyId(client, parsed, ctx.env)
+        : undefined);
     const challenge = await client.createStepUpChallenge({
       operation,
       params: canonicalParams,
       mode: 'factor',
-      ...(factorIdFlag !== undefined ? { factorId: factorIdFlag } : {}),
+      ...(factorId !== undefined ? { factorId } : {}),
     });
 
     if (challenge.factorType === 'passkey') {
@@ -1937,7 +1960,9 @@ export async function runOwnerCli(
           throw new GatewayError('ERR_VALIDATION', `Invalid --mode '${modeRaw}'`, { field: 'mode' });
         }
         const accountId = getFlag(parsed, 'account');
-        const factorId = getFlag(parsed, 'factor-id');
+        const factorId =
+          getFlag(parsed, 'factor-id') ??
+          (modeRaw === 'factor' ? await preferredPasskeyId(client, parsed, env) : undefined);
         const data = await client.createStepUpChallenge({
           operation,
           params,

@@ -3033,6 +3033,8 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     const bootstrapSecretFile = path.join(rootDir, 'bootstrap-secret');
     const slotSecret = 'cli-passkey-slot-secret-0123456789ab';
 
+    const service = createEs256PasskeyFixture('approve.example.test', 'https://approve.example.test');
+    const serviceBase = `${service.origin}/wa`;
     const broker = new BrokerDaemon({
       dbPath,
       blobsDir,
@@ -3041,7 +3043,8 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       bootstrapSecretFilePath: bootstrapSecretFile,
       agentHttpHost: '127.0.0.1',
       agentHttpPort: 0,
-      passkeyAllowedOrigins: ['http://localhost:8795'],
+      passkeyAllowedOrigins: ['http://localhost:8795', service.origin],
+      passkeyAllowedRpIds: ['localhost', service.rpId],
       slots: [{ slotId: 'slot-1', host: '127.0.0.1', port: 0, secret: slotSecret }],
       mountGuard: { allowUnsafeMount: true },
       dispatchPollIntervalMs: 0,
@@ -3120,6 +3123,45 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     });
     expect(enrolled.factor.factorType).toBe('passkey');
 
+    // Keep the legacy passkey first so the broker default would select the wrong RP.
+    const servicePop = await client.createPasskeyPopChallenge({
+      publicKeySpkiBase64: service.publicKeySpkiBase64,
+      coseAlgorithm: service.coseAlgorithm,
+      rpId: service.rpId,
+    });
+    const serviceFactor = {
+      factorType: 'passkey' as const,
+      label: 'service',
+      credentialId: service.credentialId,
+      rpId: service.rpId,
+      coseAlgorithm: service.coseAlgorithm,
+    };
+    const authorize = await client.createStepUpChallenge({
+      operation: 'stepup:enroll',
+      params: {
+        ...serviceFactor,
+        publicKeySpkiSha256: service.publicKeySpkiSha256,
+        deactivateExisting: false,
+      },
+    });
+    if (authorize.webAuthnChallenge === undefined) throw new Error('Missing enrollment challenge');
+    await client.assertStepUpChallenge(
+      authorize.challengeId,
+      passkey.signAssertion(authorize.webAuthnChallenge, 2),
+    );
+    const serviceEnrolled = await client.enrollStepUpFactor({
+      factor: {
+        ...serviceFactor,
+        publicKeySpkiBase64: service.publicKeySpkiBase64,
+        popAssertion: {
+          popChallengeId: servicePop.popChallengeId,
+          ...service.signAssertion(servicePop.popChallenge, 1),
+        },
+      },
+      deactivateExisting: false,
+      stepUp: { challengeId: authorize.challengeId },
+    });
+
     // Add account + ungated blacklist entry
     const acctRes = await execCli(socketPath, [
       'account',
@@ -3150,6 +3192,27 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(blkRes.result.exitCode).toBe(0);
     const blkId = (blkRes.json as { blacklist: { id: string } }).blacklist.id;
 
+    for (const [base, flags, expectedId] of [
+      [serviceBase, [], serviceEnrolled.factor.id],
+      [serviceBase, ['--factor-id', enrolled.factor.id], enrolled.factor.id],
+      ['https://other.example.test/wa', [], enrolled.factor.id],
+      ['http://approve.example.test/wa', [], enrolled.factor.id],
+    ] as const) {
+      const raw = await execCli(socketPath, [
+        'stepup',
+        'challenge',
+        '--op',
+        'blacklist:remove',
+        '--params-json',
+        JSON.stringify({ blacklistId: blkId }),
+        '--approval-url-base',
+        base,
+        ...flags,
+        '--json',
+      ]);
+      expect(raw.json).toMatchObject({ factorId: expectedId });
+    }
+
     // 2. Two-phase manual flow: --stepup-passkey prints challengeId, summary, approvalUrl
     const phase1 = await execCli(socketPath, [
       'blacklist',
@@ -3157,7 +3220,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       blkId,
       '--stepup-passkey',
       '--approval-url-base',
-      'http://localhost:8795',
+      serviceBase,
       '--json',
     ]);
     expect(phase1.result.exitCode).toBe(0);
@@ -3169,13 +3232,13 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       challenge: { webAuthnChallenge: string };
     };
     expect(phase1Json.status).toBe('passkey_approval_required');
-    expect(phase1Json.approvalUrl).toBe(`http://localhost:8795/approve/${phase1Json.challengeId}`);
+    expect(phase1Json.approvalUrl).toBe(`${serviceBase}/approve/${phase1Json.challengeId}`);
     expect(phase1Json.summary).toContain('blacklist:remove');
 
     // Browser asserts the challenge via POST /owner/stepup/challenges/:id/assert
     const assertRes = await client.assertStepUpChallenge(
       phase1Json.challengeId,
-      passkey.signAssertion(phase1Json.challenge.webAuthnChallenge, 2),
+      service.signAssertion(phase1Json.challenge.webAuthnChallenge, 2),
     );
     expect(assertRes.verifiedAcr).toBe('phishing_resistant');
 
@@ -3206,14 +3269,12 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
         '--read-mode',
         'all_except_blacklist',
         '--wait-passkey',
-        '--approval-url-base',
-        'http://localhost:8795',
         '--json',
       ],
       {
         stdout: (t) => waitStdout.push(t),
         stderr: (t) => waitStderr.push(t),
-        env: {},
+        env: { WA_APPROVAL_URL_BASE: serviceBase },
         passkeyPollIntervalMs: 20,
       },
     );
@@ -3223,7 +3284,8 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     let extractedChallengeId: string | undefined;
     while (Date.now() < deadline) {
       const stderrJoined = waitStderr.join('');
-      const match = /Approval URL:\s+http:\/\/localhost:8795\/approve\/([^\s]+)/.exec(stderrJoined);
+      const match =
+        /Approval URL:\s+https:\/\/approve\.example\.test\/wa\/approve\/([^\s]+)/.exec(stderrJoined);
       if (match?.[1] !== undefined) {
         extractedChallengeId = decodeURIComponent(match[1]);
         break;
@@ -3242,7 +3304,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
 
     await client.assertStepUpChallenge(
       extractedChallengeId,
-      passkey.signAssertion(details.webAuthnChallenge, 3),
+      service.signAssertion(details.webAuthnChallenge, 3),
     );
 
     const waitResult = await waitPromise;
