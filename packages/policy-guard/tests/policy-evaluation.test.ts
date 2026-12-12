@@ -2629,6 +2629,20 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     ).toMatchObject({ allowed: false, claimAction: 'cancel', cancelReason: 'policy_reeval', errorCode: 'ERR_POLICY_DENIED' });
   });
 
+  it('moving to openApproval elevation stops open-path rows at approve and at claim, even owner-approved', () => {
+    const account = reevalAccount({ openApproval: 'elevation' });
+    for (const [phase, outbox] of [
+      ['approve', openOutbox()],
+      ['claim', openOutbox({ ownerApprovedAt: NOW })],
+    ] as const) {
+      expect(
+        reevaluateOutboxAuthorization({
+          phase, outbox, token: reevalToken(), account, alias: makeAlias(), now: NOW,
+        }),
+      ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+    }
+  });
+
   it('lowering the token ceiling stops a pending open-path row at approve', () => {
     expect(
       reevaluateOutboxAuthorization({

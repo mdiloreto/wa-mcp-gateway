@@ -157,7 +157,7 @@ Prompt injection in untrusted inbound WhatsApp messages combined with private da
 3. **Human-in-the-Loop Approval Defaults**:
    - All media sends (`send:media`) default to `pending_approval` (`approvalReason: "media_send"`), and under Elevation Grants are **always** `pending_approval`.
    - Sends from tainted tokens default to `pending_approval` (`approvalReason: "lethal_trifecta"`), and under Elevation Grants are **always** `pending_approval`.
-   - Group sends default to `pending_approval` (`approvalReason: "group_send"`).
+   - Group sends default to `pending_approval` (`approvalReason: "group_send"`). An explicit `approvalMode: "auto"` mandate, or the open path with `openApproval: "auto"`, queues group sends without approval.
    - Standard DM sends default to `pending_approval` (`approvalReason: "default_policy"`).
    - `L2` tokens clamp every send to `pending_approval` regardless of mandate or policy `approvalMode`.
    - Auto-queueing (`initialStatus: "queued"`) occurs **only** when explicitly authorized on an `L3`/`L4` (or legacy `null`) token via `approvalMode: "auto"` on a narrow mandate/policy, or on an untainted `L4` token via a whitelisted non-media `approvalMode: "auto"` elevation grant. The one deliberate exception is the open path: with `openApproval: "auto"` a tainted token queues too (audited with `tainted: true`), which is why `open` must be treated as prompt-injection-exposed (see Layer 4).

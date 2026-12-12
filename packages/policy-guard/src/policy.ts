@@ -2301,6 +2301,12 @@ export function reevaluateOutboxAuthorization(
         'Open-path row alias is no longer within the token read alias scope',
       );
     }
+    if (openApproval === 'elevation') {
+      return failReeval(
+        'ERR_POLICY_DENIED',
+        'Open-path row no longer qualifies under current account axes',
+      );
+    }
     if (input.phase === 'claim' && !hasOwnerApproval) {
       if (openApproval !== 'auto') {
         return failReeval(
