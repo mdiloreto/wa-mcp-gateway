@@ -91,10 +91,7 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
     tokenId: row.token_id,
     mandateId: row.mandate_id,
     elevationGrantId: row.elevation_grant_id,
-    authPath:
-      row.auth_path !== null && row.auth_path !== undefined
-        ? OutboxAuthPathSchema.parse(row.auth_path)
-        : null,
+    authPath: row.auth_path !== null ? OutboxAuthPathSchema.parse(row.auth_path) : null,
     ownerApprovedAt: row.owner_approved_at,
     action: OutboxActionSchema.parse(row.action),
     status: OutboxStatusSchema.parse(row.status),
