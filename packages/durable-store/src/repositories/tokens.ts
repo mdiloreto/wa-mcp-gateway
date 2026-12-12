@@ -3,11 +3,14 @@ import {
   PERMISSION_TIER_RANK,
   PermissionTierSchema,
   SHA256_HEX_REGEX,
+  TokenWriteCeilingSchema,
   TokenScopeSchema,
   isTaintingScopeSet,
+  normalizeTokenWriteCeiling,
   resolvePermissionTierRank,
   type PermissionTier,
   type TokenScope,
+  type TokenWriteCeiling,
 } from '@wa-mcp-gateway/core-contracts';
 import { randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
@@ -24,6 +27,7 @@ interface TokenRow {
   readonly identity_alias_ids_json: string | null;
   readonly principal_id: string | null;
   readonly permission_tier: string | null;
+  readonly write_ceiling: string;
   readonly tainted: number;
   readonly expires_at: string | null;
   readonly revoked_at: string | null;
@@ -85,6 +89,7 @@ function mapRowToToken(row: TokenRow): TokenRecord {
 
   const permissionTier: PermissionTier | null =
     row.permission_tier !== null ? PermissionTierSchema.parse(row.permission_tier) : null;
+  const writeCeiling: TokenWriteCeiling = TokenWriteCeilingSchema.parse(row.write_ceiling);
 
   return {
     id: row.id,
@@ -96,6 +101,7 @@ function mapRowToToken(row: TokenRow): TokenRecord {
     identityAliasIds: parseNullableAliasIds(row.identity_alias_ids_json),
     principalId: row.principal_id ?? row.id,
     permissionTier,
+    writeCeiling,
     tainted: row.tainted === 1,
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
@@ -141,6 +147,9 @@ export class TokensRepository {
       'identityAliasIds',
     );
     const tainted = isTaintingScopeSet(scopes);
+    // Rotation never inherits the replaced token's ceiling: without an explicit
+    // input.writeCeiling the new token gets the narrow 'mandate' default.
+    const writeCeiling: TokenWriteCeiling = normalizeTokenWriteCeiling(input.writeCeiling);
     let permissionTier: PermissionTier | null =
       input.permissionTier !== undefined && input.permissionTier !== null
         ? PermissionTierSchema.parse(input.permissionTier)
@@ -202,9 +211,9 @@ export class TokensRepository {
         .prepare(
           `INSERT INTO tokens (
             id, name, token_hash, scopes_json, account_ids_json,
-            read_alias_ids_json, identity_alias_ids_json, principal_id, permission_tier,
+            read_alias_ids_json, identity_alias_ids_json, principal_id, permission_tier, write_ceiling,
             tainted, expires_at, revoked_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -216,6 +225,7 @@ export class TokensRepository {
           identityAliasIds !== null ? JSON.stringify(identityAliasIds) : null,
           principalId,
           permissionTier,
+          writeCeiling,
           tainted ? 1 : 0,
           input.expiresAt ?? null,
           now,
@@ -298,6 +308,28 @@ export class TokensRepository {
       const updated = this.getById(tokenId);
       if (updated === null) {
         throw new Error(`Failed to reload token '${tokenId}' after permissionTier update`);
+      }
+      return updated;
+    });
+  }
+
+  public updateWriteCeiling(
+    tokenId: string,
+    ceiling: TokenWriteCeiling,
+    now?: string,
+  ): TokenRecord {
+    const validatedCeiling: TokenWriteCeiling = TokenWriteCeilingSchema.parse(ceiling);
+    const updatedAt = now ?? new Date().toISOString();
+    return this.database.transaction(() => {
+      const result = this.database.db
+        .prepare('UPDATE tokens SET write_ceiling = ?, updated_at = ? WHERE id = ?')
+        .run(validatedCeiling, updatedAt, tokenId);
+      if (Number(result.changes) === 0) {
+        throw new GatewayError('ERR_NOT_FOUND', `Token '${tokenId}' not found`);
+      }
+      const updated = this.getById(tokenId);
+      if (updated === null) {
+        throw new Error(`Failed to reload token '${tokenId}' after writeCeiling update`);
       }
       return updated;
     });

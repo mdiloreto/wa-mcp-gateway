@@ -3,6 +3,7 @@ import {
   GatewayError,
   OutboxActionSchema,
   OutboxApprovalReasonSchema,
+  OutboxAuthPathSchema,
   OutboxCancelReasonSchema,
   OutboxStatusSchema,
   RECEIPT_STATUS_RANK,
@@ -18,8 +19,10 @@ import {
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DurableSqliteDatabase } from '../database.js';
 import type {
+  AccountUsageInWindow,
   AuditEventRecord,
   ClaimNextOutboxResult,
+  CountAccountUsageOptions,
   CreateOutboxInput,
   GatewayOriginCandidate,
   OutboxActionPayload,
@@ -41,6 +44,7 @@ interface OutboxRow {
   readonly token_id: string;
   readonly mandate_id: string | null;
   readonly elevation_grant_id: string | null;
+  readonly auth_path: string | null;
   readonly owner_approved_at: string | null;
   readonly action: string;
   readonly status: string;
@@ -87,6 +91,10 @@ function mapOutboxRow(row: OutboxRow): OutboxRecord {
     tokenId: row.token_id,
     mandateId: row.mandate_id,
     elevationGrantId: row.elevation_grant_id,
+    authPath:
+      row.auth_path !== null && row.auth_path !== undefined
+        ? OutboxAuthPathSchema.parse(row.auth_path)
+        : null,
     ownerApprovedAt: row.owner_approved_at,
     action: OutboxActionSchema.parse(row.action),
     status: OutboxStatusSchema.parse(row.status),
@@ -215,6 +223,44 @@ export class OutboxRepository {
     return row?.used ?? 0;
   }
 
+  /**
+   * Counts outbox rows for an account (all tokens, all authorization paths) within the
+   * trailing rolling window anchored on `COALESCE(claimed_at, created_at) > windowStartIso`,
+   * excluding refunded rows, terminal pre-send statuses `('cancelled', 'failed_prewrite')`,
+   * and optional `excludeOutboxId` — the same rule as `countMandateUsageInWindow`.
+   * Also returns the distinct destination alias count and whether `opts.targetAliasId`
+   * is already among those aliases.
+   */
+  public countAccountUsageInWindow(
+    accountId: string,
+    windowStartIso: string,
+    opts?: CountAccountUsageOptions,
+  ): AccountUsageInWindow {
+    const exclude = opts?.excludeOutboxId ?? null;
+    const targetAliasId = opts?.targetAliasId ?? null;
+    const row = this.database.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS cnt,
+           COUNT(DISTINCT alias_id) AS distinct_aliases,
+           COALESCE(SUM(CASE WHEN ? IS NOT NULL AND alias_id = ? THEN 1 ELSE 0 END), 0) AS target_count
+         FROM outbox
+         WHERE account_id = ?
+           AND COALESCE(claimed_at, created_at) > ?
+           AND budget_refunded = 0
+           AND status NOT IN ('cancelled', 'failed_prewrite')
+           AND (? IS NULL OR id != ?)`,
+      )
+      .get(targetAliasId, targetAliasId, accountId, windowStartIso, exclude, exclude) as
+      | { cnt: number; distinct_aliases: number; target_count: number }
+      | undefined;
+    return {
+      count: row?.cnt ?? 0,
+      distinctAliases: row?.distinct_aliases ?? 0,
+      targetAliasAlreadyCounted: (row?.target_count ?? 0) > 0,
+    };
+  }
+
   public getOldestActiveElevationWindowEntryTime(
     elevationGrantId: string,
     windowStartIso: string,
@@ -286,6 +332,10 @@ export class OutboxRepository {
     const action = OutboxActionSchema.parse(input.action);
     const mandateId = input.mandateId ?? null;
     const elevationGrantId = input.elevationGrantId ?? null;
+    const authPath =
+      input.authPath !== undefined && input.authPath !== null
+        ? OutboxAuthPathSchema.parse(input.authPath)
+        : null;
     const mediaRef = input.payload.action === 'send:media' ? input.payload.mediaRef : null;
     const mediaSha256 = input.payload.action === 'send:media' ? input.payload.mediaSha256 : null;
 
@@ -375,12 +425,12 @@ export class OutboxRepository {
       this.database.db
         .prepare(
           `INSERT INTO outbox (
-            id, account_id, alias_id, token_id, mandate_id, elevation_grant_id, owner_approved_at,
+            id, account_id, alias_id, token_id, mandate_id, elevation_grant_id, auth_path, owner_approved_at,
             action, status,
             message_id, idempotency_key, payload_json, media_ref, media_sha256,
             approval_reason, cancel_reason, error_code,
             budget_debited, budget_refunded, created_at, updated_at, dispatched_at, claimed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, NULL, NULL)`,
         )
         .run(
           id,
@@ -389,6 +439,7 @@ export class OutboxRepository {
           input.tokenId,
           mandateId,
           elevationGrantId,
+          authPath,
           action,
           input.initialStatus,
           input.idempotencyKey,

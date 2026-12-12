@@ -1492,4 +1492,325 @@ describe('V1.3 durable-store repositories', () => {
       store.close();
     }
   });
+
+  it('round-trips account write axes, token writeCeiling (rotation reset + updateWriteCeiling), and outbox authPath', () => {
+    const store = createStore('wa-ds-v6-axes-');
+    try {
+      const t0 = '2026-12-10T10:00:00.000Z';
+      const t1 = '2026-12-10T10:05:00.000Z';
+
+      // New accounts default to the narrow axes.
+      const created = store.accounts.create({ id: 'acc_1', displayName: 'Personal', now: t0 });
+      expect(created.writeScope).toBe('mandate');
+      expect(created.openApproval).toBe('required');
+      expect(created.mediaApproval).toBe('required');
+      expect(created.sendQuota).toEqual({});
+
+      // Partial updates keep untouched axes at their previous values.
+      const stepped = store.accounts.update('acc_1', {
+        openApproval: 'elevation',
+        mediaApproval: 'auto',
+        now: t0,
+      });
+      expect(stepped.openApproval).toBe('elevation');
+      expect(stepped.mediaApproval).toBe('auto');
+      expect(stepped.writeScope).toBe('mandate');
+      expect(stepped.sendQuota).toEqual({});
+
+      const widened = store.accounts.update('acc_1', {
+        writeScope: 'known_chats',
+        sendQuota: { perHour: 30 },
+        now: t1,
+      });
+      expect(widened.writeScope).toBe('known_chats');
+      expect(widened.sendQuota).toEqual({ perHour: 30 });
+      expect(widened.openApproval).toBe('elevation');
+      expect(widened.mediaApproval).toBe('auto');
+
+      const reloaded = store.accounts.getById('acc_1');
+      expect(reloaded?.writeScope).toBe('known_chats');
+      expect(reloaded?.sendQuota).toEqual({ perHour: 30 });
+      expect(store.accounts.list()[0]?.openApproval).toBe('elevation');
+
+      // Explicit axes on create round-trip too.
+      const explicit = store.accounts.create({
+        id: 'acc_2',
+        displayName: 'Explicit',
+        writeScope: 'none',
+        openApproval: 'auto',
+        mediaApproval: 'auto',
+        sendQuota: { perDay: 10, distinctRecipientsPerDay: 3 },
+        now: t0,
+      });
+      expect(explicit.writeScope).toBe('none');
+      expect(explicit.openApproval).toBe('auto');
+      expect(explicit.sendQuota).toEqual({ perDay: 10, distinctRecipientsPerDay: 3 });
+
+      // Invalid quota values are rejected by the shared schema normalizer.
+      expect(() =>
+        store.accounts.update('acc_1', { sendQuota: { perHour: 0 }, now: t1 }),
+      ).toThrow(GatewayError);
+
+      // Tokens default to the mandate ceiling and read it back on every read path.
+      const tokDefault = store.tokens.create({
+        id: 'tok_default',
+        name: 'Default Ceiling',
+        tokenHash: sha256Hex('tok_default_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_1'],
+        now: t0,
+      });
+      expect(tokDefault.writeCeiling).toBe('mandate');
+
+      const tokKnown = store.tokens.create({
+        id: 'tok_known',
+        name: 'Known Chats',
+        tokenHash: sha256Hex('tok_known_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_1'],
+        writeCeiling: 'known_chats',
+        now: t0,
+      });
+      expect(tokKnown.writeCeiling).toBe('known_chats');
+      expect(store.tokens.getById('tok_known')?.writeCeiling).toBe('known_chats');
+      expect(store.tokens.getByHash(sha256Hex('tok_known_v6'))?.writeCeiling).toBe(
+        'known_chats',
+      );
+      expect(store.tokens.list().find((t) => t.id === 'tok_known')?.writeCeiling).toBe(
+        'known_chats',
+      );
+
+      // updateWriteCeiling advances updatedAt and persists.
+      const raised = store.tokens.updateWriteCeiling(tokDefault.id, 'known_chats', t1);
+      expect(raised.writeCeiling).toBe('known_chats');
+      expect(raised.updatedAt).toBe(t1);
+      expect(store.tokens.getById('tok_default')?.writeCeiling).toBe('known_chats');
+
+      // Rotation never inherits known_chats unless the rotation states a ceiling.
+      const rotatedReset = store.tokens.create({
+        id: 'tok_known_v2',
+        name: 'Known Chats Rotated',
+        tokenHash: sha256Hex('tok_known_v2_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_1'],
+        replacesTokenId: tokKnown.id,
+        now: t1,
+      });
+      expect(rotatedReset.writeCeiling).toBe('mandate');
+
+      const rotatedExplicit = store.tokens.create({
+        id: 'tok_known_v3',
+        name: 'Known Chats Rotated Explicit',
+        tokenHash: sha256Hex('tok_known_v3_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_1'],
+        replacesTokenId: tokKnown.id,
+        writeCeiling: 'known_chats',
+        now: t1,
+      });
+      expect(rotatedExplicit.writeCeiling).toBe('known_chats');
+
+      // Outbox auth_path round-trips; absent means NULL.
+      const obxOpen = store.outbox.create({
+        id: 'obx_open',
+        accountId: 'acc_1',
+        aliasId: 'als_any',
+        tokenId: tokKnown.id,
+        authPath: 'open',
+        action: 'send:text',
+        initialStatus: 'queued',
+        idempotencyKey: 'idem_open_v6',
+        payload: { action: 'send:text', text: 'open path' },
+        now: t0,
+      });
+      expect(obxOpen.authPath).toBe('open');
+      expect(store.outbox.getById('obx_open')?.authPath).toBe('open');
+
+      const obxMandate = store.outbox.create({
+        id: 'obx_mandate_path',
+        accountId: 'acc_1',
+        aliasId: 'als_any',
+        tokenId: tokKnown.id,
+        authPath: 'mandate',
+        action: 'send:text',
+        initialStatus: 'queued',
+        idempotencyKey: 'idem_mandate_path_v6',
+        payload: { action: 'send:text', text: 'mandate path' },
+        now: t0,
+      });
+      expect(obxMandate.authPath).toBe('mandate');
+
+      const obxNone = store.outbox.create({
+        id: 'obx_none_path',
+        accountId: 'acc_1',
+        aliasId: 'als_any',
+        tokenId: tokKnown.id,
+        action: 'send:text',
+        initialStatus: 'queued',
+        idempotencyKey: 'idem_none_path_v6',
+        payload: { action: 'send:text', text: 'no path' },
+        now: t0,
+      });
+      expect(obxNone.authPath).toBeNull();
+      expect(store.outbox.getById('obx_none_path')?.authPath).toBeNull();
+      expect(
+        store.outbox.list({ accountId: 'acc_1' }).find((o) => o.id === 'obx_open')?.authPath,
+      ).toBe('open');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('counts account usage across tokens, excluding cancelled/refunded/failed_prewrite rows and rows outside the window or account', () => {
+    const store = createStore('wa-ds-v6-quota-');
+    try {
+      const t0 = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({ id: 'acc_q', displayName: 'Quota', now: t0 });
+      store.accounts.create({ id: 'acc_other', displayName: 'Other', now: t0 });
+
+      const tokA = store.tokens.create({
+        id: 'tok_qa',
+        name: 'Quota A',
+        tokenHash: sha256Hex('tok_qa_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_q'],
+        now: t0,
+      });
+      const tokB = store.tokens.create({
+        id: 'tok_qb',
+        name: 'Quota B',
+        tokenHash: sha256Hex('tok_qb_v6'),
+        scopes: ['send:text'],
+        accountIds: ['acc_q'],
+        now: t0,
+      });
+
+      const alsA = store.aliases.create({
+        id: 'als_a',
+        accountId: 'acc_q',
+        alias: 'quota_a',
+        jid: '15551000001@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Quota A',
+        now: t0,
+      });
+      const alsB = store.aliases.create({
+        id: 'als_b',
+        accountId: 'acc_q',
+        alias: 'quota_b',
+        jid: '15551000002@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Quota B',
+        now: t0,
+      });
+      const alsOther = store.aliases.create({
+        id: 'als_other',
+        accountId: 'acc_other',
+        alias: 'other_a',
+        jid: '15551000003@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Other A',
+        now: t0,
+      });
+
+      const mkRow = (
+        id: string,
+        tokenId: string,
+        aliasId: string,
+        accountId: string,
+        now: string,
+        authPath?: 'open' | 'mandate',
+      ) =>
+        store.outbox.create({
+          id,
+          accountId,
+          aliasId,
+          tokenId,
+          ...(authPath !== undefined ? { authPath } : {}),
+          action: 'send:text',
+          initialStatus: 'queued',
+          idempotencyKey: `idem_${id}`,
+          payload: { action: 'send:text', text: `row ${id}` },
+          now,
+        });
+
+      // Counted rows: cross-token, two distinct aliases.
+      const row1 = mkRow('obx_q1', tokA.id, alsA.id, 'acc_q', '2026-12-10T10:05:00.000Z', 'open');
+      mkRow('obx_q2', tokB.id, alsA.id, 'acc_q', '2026-12-10T10:06:00.000Z');
+      const row3 = mkRow('obx_q3', tokA.id, alsB.id, 'acc_q', '2026-12-10T10:07:00.000Z');
+
+      // Excluded rows inside the window: cancelled, failed_prewrite, refunded.
+      const cancelledRow = mkRow(
+        'obx_q4',
+        tokA.id,
+        alsA.id,
+        'acc_q',
+        '2026-12-10T10:08:00.000Z',
+      );
+      store.outbox.cancel(cancelledRow.id, { now: '2026-12-10T10:08:30.000Z' });
+
+      const failedRow = mkRow('obx_q5', tokB.id, alsB.id, 'acc_q', '2026-12-10T10:09:00.000Z');
+      store.outbox.claim(failedRow.id, { now: '2026-12-10T10:09:30.000Z' });
+      store.outbox.recordDispatchOutcome(
+        failedRow.id,
+        { outcome: 'failed_prewrite', errorCode: 'ERR_VALIDATION' },
+        '2026-12-10T10:09:45.000Z',
+      );
+
+      const refundedRow = mkRow(
+        'obx_q6',
+        tokA.id,
+        alsB.id,
+        'acc_q',
+        '2026-12-10T10:11:00.000Z',
+      );
+      store.database.db
+        .prepare('UPDATE outbox SET budget_refunded = 1 WHERE id = ?')
+        .run(refundedRow.id);
+
+      // Excluded rows: before the window, exactly at the window start, other account.
+      mkRow('obx_q7', tokA.id, alsA.id, 'acc_q', '2026-12-10T09:00:00.000Z');
+      mkRow('obx_q8', tokA.id, alsA.id, 'acc_q', t0);
+      mkRow('obx_q9', tokA.id, alsOther.id, 'acc_other', '2026-12-10T10:05:00.000Z');
+
+      const windowStart = t0;
+      expect(store.outbox.countAccountUsageInWindow('acc_q', windowStart)).toEqual({
+        count: 3,
+        distinctAliases: 2,
+        targetAliasAlreadyCounted: false,
+      });
+      expect(
+        store.outbox.countAccountUsageInWindow('acc_q', windowStart, {
+          targetAliasId: alsA.id,
+        }),
+      ).toEqual({ count: 3, distinctAliases: 2, targetAliasAlreadyCounted: true });
+      expect(
+        store.outbox.countAccountUsageInWindow('acc_q', windowStart, {
+          targetAliasId: 'als_c',
+        }),
+      ).toEqual({ count: 3, distinctAliases: 2, targetAliasAlreadyCounted: false });
+
+      // Excluding the row being claimed removes it from the count.
+      expect(
+        store.outbox.countAccountUsageInWindow('acc_q', windowStart, {
+          excludeOutboxId: row1.id,
+        }),
+      ).toEqual({ count: 2, distinctAliases: 2, targetAliasAlreadyCounted: false });
+      expect(
+        store.outbox.countAccountUsageInWindow('acc_q', windowStart, {
+          excludeOutboxId: row3.id,
+          targetAliasId: alsB.id,
+        }),
+      ).toEqual({ count: 2, distinctAliases: 1, targetAliasAlreadyCounted: false });
+
+      // The other account only sees its own row.
+      expect(store.outbox.countAccountUsageInWindow('acc_other', windowStart)).toEqual({
+        count: 1,
+        distinctAliases: 1,
+        targetAliasAlreadyCounted: false,
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

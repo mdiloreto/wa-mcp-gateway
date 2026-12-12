@@ -125,7 +125,33 @@ import {
   resolveRequestedAliasFilter,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
+  ACCOUNT_MEDIA_APPROVALS,
+  ACCOUNT_OPEN_APPROVALS,
+  ACCOUNT_PRESET_NAMES,
+  ACCOUNT_PRESETS,
+  ACCOUNT_WRITE_SCOPES,
+  AccountMediaApprovalSchema,
+  AccountOpenApprovalSchema,
+  AccountSendQuotaSchema,
+  AccountWriteScopeSchema,
+  DEFAULT_ACCOUNT_MEDIA_APPROVAL,
+  DEFAULT_ACCOUNT_OPEN_APPROVAL,
+  DEFAULT_ACCOUNT_SEND_QUOTA,
+  DEFAULT_ACCOUNT_WRITE_SCOPE,
+  DEFAULT_TOKEN_WRITE_CEILING,
+  PRESET_DEFAULT_SEND_QUOTA,
+  TOKEN_WRITE_CEILINGS,
+  TokenWriteCeilingSchema,
+  normalizeAccountMediaApproval,
+  normalizeAccountOpenApproval,
+  normalizeAccountSendQuota,
+  normalizeAccountWriteScope,
+  normalizeTokenWriteCeiling,
+  type AccountMediaApproval,
+  type AccountOpenApproval,
   type AccountRole,
+  type AccountWriteScope,
+  type TokenWriteCeiling,
 } from '../src/index.js';
 
 describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers', () => {
@@ -1364,5 +1390,283 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       expect(jsonSchema.type).toBe('object');
       expect(jsonSchema.additionalProperties).toBe(false);
     }
+  });
+
+  it('validates open-permission-axes enum schemas and the strict send quota schema', () => {
+    expect(ACCOUNT_WRITE_SCOPES).toEqual(['none', 'mandate', 'known_chats']);
+    expect(AccountWriteScopeSchema.parse('none')).toBe('none');
+    expect(AccountWriteScopeSchema.parse('mandate')).toBe('mandate');
+    expect(AccountWriteScopeSchema.parse('known_chats')).toBe('known_chats');
+    expect(AccountWriteScopeSchema.safeParse('any_number').success).toBe(false);
+
+    expect(ACCOUNT_OPEN_APPROVALS).toEqual(['required', 'elevation', 'auto']);
+    expect(AccountOpenApprovalSchema.parse('required')).toBe('required');
+    expect(AccountOpenApprovalSchema.parse('elevation')).toBe('elevation');
+    expect(AccountOpenApprovalSchema.parse('auto')).toBe('auto');
+    expect(AccountOpenApprovalSchema.safeParse('always').success).toBe(false);
+
+    expect(ACCOUNT_MEDIA_APPROVALS).toEqual(['required', 'auto']);
+    expect(AccountMediaApprovalSchema.parse('required')).toBe('required');
+    expect(AccountMediaApprovalSchema.parse('auto')).toBe('auto');
+    expect(AccountMediaApprovalSchema.safeParse('elevation').success).toBe(false);
+
+    expect(TOKEN_WRITE_CEILINGS).toEqual(['mandate', 'known_chats']);
+    expect(TokenWriteCeilingSchema.parse('mandate')).toBe('mandate');
+    expect(TokenWriteCeilingSchema.parse('known_chats')).toBe('known_chats');
+    expect(TokenWriteCeilingSchema.safeParse('none').success).toBe(false);
+
+    // Send quota: empty object and positive integers pass; zero, negatives,
+    // non-integers and unknown keys are rejected.
+    expect(AccountSendQuotaSchema.parse({})).toEqual({});
+    expect(AccountSendQuotaSchema.parse({ perDay: 100 })).toEqual({ perDay: 100 });
+    expect(
+      AccountSendQuotaSchema.parse({
+        perMinute: 5,
+        perHour: 30,
+        perDay: 150,
+        distinctRecipientsPerDay: 20,
+      }),
+    ).toEqual({ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 });
+    expect(AccountSendQuotaSchema.safeParse({ perHour: 0 }).success).toBe(false);
+    expect(AccountSendQuotaSchema.safeParse({ perMinute: -1 }).success).toBe(false);
+    expect(AccountSendQuotaSchema.safeParse({ perDay: 1.5 }).success).toBe(false);
+    expect(AccountSendQuotaSchema.safeParse({ perWeek: 5 }).success).toBe(false);
+  });
+
+  it('normalizes missing write axes to the narrow defaults and rejects invalid values', () => {
+    expect(DEFAULT_ACCOUNT_WRITE_SCOPE).toBe('mandate');
+    expect(normalizeAccountWriteScope()).toBe('mandate');
+    expect(normalizeAccountWriteScope(undefined)).toBe('mandate');
+    expect(normalizeAccountWriteScope(null)).toBe('mandate');
+    expect(normalizeAccountWriteScope('none')).toBe('none');
+    expect(normalizeAccountWriteScope('known_chats')).toBe('known_chats');
+    try {
+      normalizeAccountWriteScope('any_number' as AccountWriteScope);
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+      expect((err as GatewayError).details).toEqual({ field: 'writeScope' });
+    }
+
+    expect(DEFAULT_ACCOUNT_OPEN_APPROVAL).toBe('required');
+    expect(normalizeAccountOpenApproval()).toBe('required');
+    expect(normalizeAccountOpenApproval(undefined)).toBe('required');
+    expect(normalizeAccountOpenApproval(null)).toBe('required');
+    expect(normalizeAccountOpenApproval('elevation')).toBe('elevation');
+    expect(normalizeAccountOpenApproval('auto')).toBe('auto');
+    try {
+      normalizeAccountOpenApproval('always' as AccountOpenApproval);
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+      expect((err as GatewayError).details).toEqual({ field: 'openApproval' });
+    }
+
+    expect(DEFAULT_ACCOUNT_MEDIA_APPROVAL).toBe('required');
+    expect(normalizeAccountMediaApproval()).toBe('required');
+    expect(normalizeAccountMediaApproval(undefined)).toBe('required');
+    expect(normalizeAccountMediaApproval(null)).toBe('required');
+    expect(normalizeAccountMediaApproval('auto')).toBe('auto');
+    try {
+      normalizeAccountMediaApproval('elevation' as AccountMediaApproval);
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+      expect((err as GatewayError).details).toEqual({ field: 'mediaApproval' });
+    }
+
+    expect(DEFAULT_TOKEN_WRITE_CEILING).toBe('mandate');
+    expect(normalizeTokenWriteCeiling()).toBe('mandate');
+    expect(normalizeTokenWriteCeiling(undefined)).toBe('mandate');
+    expect(normalizeTokenWriteCeiling(null)).toBe('mandate');
+    expect(normalizeTokenWriteCeiling('known_chats')).toBe('known_chats');
+    try {
+      normalizeTokenWriteCeiling('none' as TokenWriteCeiling);
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+      expect((err as GatewayError).details).toEqual({ field: 'writeCeiling' });
+    }
+
+    expect(DEFAULT_ACCOUNT_SEND_QUOTA).toEqual({});
+    expect(normalizeAccountSendQuota()).toEqual({});
+    expect(normalizeAccountSendQuota(undefined)).toEqual({});
+    expect(normalizeAccountSendQuota(null)).toEqual({});
+    expect(normalizeAccountSendQuota({ perHour: 30 })).toEqual({ perHour: 30 });
+    try {
+      normalizeAccountSendQuota({ perHour: 0 });
+      expect.unreachable('should have thrown ERR_VALIDATION');
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      expect((err as GatewayError).code).toBe('ERR_VALIDATION');
+      expect((err as GatewayError).details).toEqual({ field: 'sendQuota' });
+    }
+  });
+
+  it('holds the documented preset table and shared default send quota', () => {
+    expect(PRESET_DEFAULT_SEND_QUOTA).toEqual({
+      perMinute: 5,
+      perHour: 30,
+      perDay: 150,
+      distinctRecipientsPerDay: 20,
+    });
+
+    expect(ACCOUNT_PRESET_NAMES).toEqual([
+      'read-only',
+      'allowlist',
+      'elevated',
+      'open-supervised',
+      'open',
+    ]);
+    expect(Object.keys(ACCOUNT_PRESETS).sort()).toEqual([...ACCOUNT_PRESET_NAMES].sort());
+
+    expect(ACCOUNT_PRESETS.open).toEqual({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    });
+    expect(ACCOUNT_PRESETS['open-supervised']).toEqual({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'required',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    });
+    expect(ACCOUNT_PRESETS.elevated).toEqual({
+      readMode: 'all_except_blacklist',
+      writeScope: 'known_chats',
+      openApproval: 'elevation',
+      mediaApproval: 'required',
+      sendQuota: PRESET_DEFAULT_SEND_QUOTA,
+    });
+    expect(ACCOUNT_PRESETS.allowlist).toEqual({
+      readMode: 'whitelist',
+      writeScope: 'mandate',
+      openApproval: 'required',
+      mediaApproval: 'required',
+    });
+    expect(ACCOUNT_PRESETS['read-only']).toEqual({
+      writeScope: 'none',
+      openApproval: 'required',
+      mediaApproval: 'required',
+    });
+
+    // Every entry parses against the axis schemas.
+    for (const preset of Object.values(ACCOUNT_PRESETS)) {
+      expect(AccountWriteScopeSchema.parse(preset.writeScope)).toBe(preset.writeScope);
+      expect(AccountOpenApprovalSchema.parse(preset.openApproval)).toBe(preset.openApproval);
+      expect(AccountMediaApprovalSchema.parse(preset.mediaApproval)).toBe(preset.mediaApproval);
+      if (preset.readMode !== undefined) {
+        expect(AccountReadModeSchema.parse(preset.readMode)).toBe(preset.readMode);
+      }
+      if (preset.sendQuota !== undefined) {
+        expect(AccountSendQuotaSchema.parse(preset.sendQuota)).toEqual(preset.sendQuota);
+      }
+    }
+  });
+
+  it('carries optional write axes on the account DTO and owner update body without changing agent-facing contracts', () => {
+    // Owner update body accepts the new fields and rejects invalid axis values.
+    expect(
+      OwnerAccountUpdateBodySchema.parse({
+        writeScope: 'known_chats',
+        openApproval: 'required',
+        sendQuota: { perDay: 100 },
+      }),
+    ).toEqual({ writeScope: 'known_chats', openApproval: 'required', sendQuota: { perDay: 100 } });
+    expect(OwnerAccountUpdateBodySchema.parse({ mediaApproval: 'auto' })).toEqual({
+      mediaApproval: 'auto',
+    });
+    expect(OwnerAccountUpdateBodySchema.safeParse({ openApproval: 'always' }).success).toBe(
+      false,
+    );
+    expect(OwnerAccountUpdateBodySchema.safeParse({ writeScope: 'any_number' }).success).toBe(
+      false,
+    );
+    expect(OwnerAccountUpdateBodySchema.safeParse({ sendQuota: { perHour: 0 } }).success).toBe(
+      false,
+    );
+    expect(OwnerAccountUpdateBodySchema.safeParse({ unknownField: true }).success).toBe(false);
+    // Older clients that omit the fields keep working.
+    expect(OwnerAccountUpdateBodySchema.parse({})).toEqual({});
+    expect(OwnerAccountUpdateBodySchema.parse({ readMode: 'whitelist' })).toEqual({
+      readMode: 'whitelist',
+    });
+
+    // Account DTO: older objects without axes still parse; axes are optional.
+    const legacyAccount = {
+      id: 'acct_1',
+      slotId: 'slot-1',
+      displayName: 'Personal',
+      status: 'connected',
+      policyProfiles: ['mandate-scoped'],
+      pnJid: '15551234567@s.whatsapp.net',
+      lidJid: null,
+      linkedAt: '2026-12-10T00:00:00.000Z',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    };
+    expect(AccountSchema.parse(legacyAccount)).toEqual(legacyAccount);
+    const axesAccount = {
+      ...legacyAccount,
+      writeScope: 'known_chats',
+      openApproval: 'auto',
+      mediaApproval: 'auto',
+      sendQuota: { perMinute: 5, distinctRecipientsPerDay: 20 },
+    };
+    expect(AccountSchema.parse(axesAccount)).toEqual(axesAccount);
+    expect(AccountSchema.safeParse({ ...axesAccount, mediaApproval: 'elevation' }).success).toBe(
+      false,
+    );
+
+    // Agent-facing contracts unchanged: 12 tools, no write axes on the agent
+    // account summary, no writeCeiling on token introspection.
+    expect(MCP_TOOL_NAMES).toEqual([
+      'wa_accounts_list',
+      'wa_aliases_list',
+      'wa_messages_list',
+      'wa_messages_wait',
+      'wa_outbox_status',
+      'wa_mandates_list',
+      'wa_send_text',
+      'wa_send_media',
+      'wa_menu_reply',
+      'wa_media_stage',
+      'wa_media_download',
+      'wa_outbox_cancel',
+    ]);
+    const agentSummary = {
+      id: 'acct_1',
+      displayName: 'Personal',
+      status: 'connected',
+      policyProfiles: ['mandate-scoped'],
+      linkedAt: '2026-12-10T00:00:00.000Z',
+    };
+    expect(AgentAccountSummarySchema.parse(agentSummary)).toEqual(agentSummary);
+    for (const axisField of ['writeScope', 'openApproval', 'mediaApproval', 'sendQuota']) {
+      expect(
+        AgentAccountSummarySchema.safeParse({ ...agentSummary, [axisField]: 'known_chats' })
+          .success,
+      ).toBe(false);
+    }
+    const introspect = {
+      active: true,
+      tokenId: 'tok_1',
+      accountIds: ['acct_1'],
+      scopes: ['read'],
+      tainted: true,
+      expiresAt: null,
+    };
+    expect(TokenIntrospectResponseSchema.parse(introspect)).toEqual(introspect);
+    expect(
+      TokenIntrospectResponseSchema.safeParse({ ...introspect, writeCeiling: 'known_chats' })
+        .success,
+    ).toBe(false);
   });
 });
