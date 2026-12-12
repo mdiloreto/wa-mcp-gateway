@@ -56,7 +56,7 @@ Ahead of `@modelcontextprotocol/sdk` (in addition to `enableDnsRebindingProtecti
 - **AND** aborting an active `wa_messages_wait` HTTP connection immediately releases the broker waiter slot
 
 ### Requirement: Policy-gated wa_media_download and idempotent send tools
-`wa_media_download` MUST require `media:download` token scope and explicit account/mandate download permission, validate the content against the media allowlist, return base64 content plus `{ mimeType, sha256, sizeBytes, fileName }`, and durably taint the token. The decoded limit MUST be 4 MiB except for inbound Ogg audio, which permits up to 16 MiB when both the stored and downloaded MIME types normalize to `audio/ogg`. Only the canonical type and WhatsApp's `audio/ogg; codecs=opus` qualify, ignoring case and surrounding whitespace. `wa_send_text`, `wa_send_media`, and `wa_menu_reply` MUST require `idempotencyKey`.
+`wa_media_download` MUST require `media:download` scope and account/mandate permission, validate allowlisted content, return base64 with `{ mimeType, sha256, sizeBytes, fileName }`, and durably taint the token. Downloads MUST stay within 4 MiB decoded, or 16 MiB for inbound Ogg audio verified by stored and downloaded MIME. `wa_send_text`, `wa_send_media`, and `wa_menu_reply` MUST require `idempotencyKey`.
 
 #### Scenario: Authorized inbound media download validates MIME and taints token
 - **WHEN** a token with `media:download` scope and policy permission calls `wa_media_download` for a valid ≤ 4 MiB inbound PDF
@@ -65,6 +65,7 @@ Ahead of `@modelcontextprotocol/sdk` (in addition to `enableDnsRebindingProtecti
 #### Scenario: Authorized WhatsApp voice note at the decoded limit
 - **WHEN** a permitted agent downloads a 16,777,216-byte inbound Ogg note recorded as `audio/ogg; codecs=opus`
 - **THEN** the agent receives the complete base64 content with canonical MIME `audio/ogg`
+- **AND** only `audio/ogg` and `audio/ogg; codecs=opus` qualify for the higher limit, ignoring case and surrounding whitespace
 - **AND** the same download with one additional decoded byte fails with `ERR_MEDIA_TOO_LARGE`
 
 #### Scenario: Only inbound Ogg audio qualifies for the higher limit
