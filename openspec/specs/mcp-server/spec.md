@@ -56,22 +56,32 @@ Ahead of `@modelcontextprotocol/sdk` (in addition to `enableDnsRebindingProtecti
 - **AND** aborting an active `wa_messages_wait` HTTP connection immediately releases the broker waiter slot
 
 ### Requirement: Policy-gated wa_media_download and idempotent send tools
-`wa_media_download` MUST require `media:download` token scope and explicit account/mandate download permission, validate downloaded inbound bytes by magic bytes against the safe MIME allowlist, enforce a 4 MiB decoded cap (`ERR_MEDIA_TOO_LARGE`), return base64 content plus `{ mimeType, sha256, sizeBytes, fileName }`, and durably taint the token; `wa_send_text`, `wa_send_media`, and `wa_menu_reply` MUST require `idempotencyKey`.
+`wa_media_download` MUST require `media:download` scope and account/mandate permission, validate allowlisted content, return base64 with `{ mimeType, sha256, sizeBytes, fileName }`, and durably taint the token. Downloads MUST stay within 4 MiB decoded, or 16 MiB for inbound Ogg audio verified by stored and downloaded MIME. `wa_send_text`, `wa_send_media`, and `wa_menu_reply` MUST require `idempotencyKey`.
 
 #### Scenario: Authorized inbound media download validates MIME and taints token
 - **WHEN** a token with `media:download` scope and policy permission calls `wa_media_download` for a valid ≤ 4 MiB inbound PDF
 - **THEN** the broker validates magic bytes, returns base64 data with verified metadata, and records durable taint on the token
 
-#### Scenario: Unauthorized or oversized inbound media download is rejected
-- **WHEN** `wa_media_download` is called without `media:download` permission or targets a file exceeding 4 MiB
-- **THEN** the call fails with `ERR_POLICY_DENIED` or `ERR_MEDIA_TOO_LARGE`
+#### Scenario: Authorized WhatsApp voice note at the decoded limit
+- **WHEN** a permitted agent downloads a 16,777,216-byte inbound Ogg note recorded as `audio/ogg; codecs=opus`
+- **THEN** the agent receives the complete base64 content with canonical MIME `audio/ogg`
+- **AND** only `audio/ogg` and `audio/ogg; codecs=opus` qualify for the higher limit, ignoring case and surrounding whitespace
+- **AND** the same download with one additional decoded byte fails with `ERR_MEDIA_TOO_LARGE`
+
+#### Scenario: Only inbound Ogg audio qualifies for the higher limit
+- **WHEN** a permitted agent downloads a 4,194,305-byte PDF, an outbound Ogg message of that size, or a PDF of that size recorded as an inbound Ogg note
+- **THEN** the broker returns `ERR_MEDIA_TOO_LARGE`
+
+#### Scenario: Unauthorized inbound media download is rejected
+- **WHEN** `wa_media_download` is called without `media:download` permission
+- **THEN** the call fails with `ERR_POLICY_DENIED`
 
 ### Requirement: Thin stdio bridge and shared-OS-user token boundary documentation
-The thin `stdio` bridge MUST proxy MCP JSON-RPC over stdin/stdout with a 6 MiB message cap to the loopback Streamable HTTP endpoint using the configured capability token without adding owner privileges or DB access, and operator documentation MUST warn that per-agent tokens stored in config files under a single shared OS user are mutually readable, requiring a distinct OS user per agent profile for cross-agent isolation.
+The thin `stdio` bridge MUST proxy MCP JSON-RPC over stdin/stdout with a 6 MiB request cap to the loopback Streamable HTTP endpoint using the configured capability token without adding owner privileges or DB access, and operator documentation MUST warn that per-agent tokens stored in config files under a single shared OS user are mutually readable, requiring a distinct OS user per agent profile for cross-agent isolation.
 
 #### Scenario: Stdio bridge enforces token scope and 6 MiB framing
 - **WHEN** a local MCP client runs the `stdio` bridge with a scoped token
-- **THEN** authorized tool calls succeed via loopback Streamable HTTP while oversized (> 6 MiB) messages fail with `ERR_PAYLOAD_TOO_LARGE`
+- **THEN** authorized tool calls succeed via loopback Streamable HTTP, including voice note responses larger than 6 MiB, while oversized (> 6 MiB) requests fail with `ERR_PAYLOAD_TOO_LARGE`
 
 ### Requirement: V1.1 alias-scoped read enforcement and multi-alias message filtering
 `wa_messages_list` and `wa_messages_wait` MUST accept optional `aliasIds` (1 to 64 IDs, rejecting simultaneous `aliasId` and `aliasIds` with `ERR_VALIDATION` as defense-in-depth ahead of broker enforcement), and `wa_aliases_list`, `wa_messages_list`, `wa_messages_wait`, `wa_media_download`, and `wa_outbox_status` MUST surface broker-enforced fail-closed `ERR_FORBIDDEN` without exposing unauthorized aliases, messages, or outbox records.

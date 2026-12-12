@@ -30,7 +30,7 @@ Every inbound ingest, read query, live wait delivery, media download, send reque
 ### Layer 0: Hard Invariants (Immutable)
 - **Absolute Self-Chat Denial (PN + LID)**: Self-chat (`<pn>@s.whatsapp.net` and `<lid>@lid`, including `:N` device suffixes and `altJids`) is dropped pre-storage and unconditionally rejected with `ERR_FORBIDDEN_SELF_CHAT`.
 - **Outbound Secret/PII Tripwire**: Outbound `text`, `caption`, and `fileName` fields fail closed with `ERR_SECRET_TRIPWIRE`.
-- **Media Validation**: Strict MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`), magic-byte verification, JPEG/WebP EXIF/GPS stripping, and size caps (`4 MiB` agent / `64 MiB` owner) -> `ERR_MEDIA_INVALID` / `ERR_MEDIA_TOO_LARGE`.
+- **Media Validation**: Strict MIME allowlist (`application/pdf`, `image/png`, `image/jpeg`, `image/webp`, `audio/ogg`, `video/mp4`, DOCX, XLSX), file signature and container checks, JPEG/WebP EXIF/GPS stripping, and size caps (`4 MiB` agent, `16 MiB` inbound Ogg downloads, `64 MiB` owner) -> `ERR_MEDIA_INVALID` / `ERR_MEDIA_TOO_LARGE`.
 
 ### Layer 1: Explicit Multi-JID Blacklists & Global `jid_pairs` (Hard Deny)
 Explicit blacklists **ALWAYS win** over whitelists, `readMode: 'all_except_blacklist'`, mandates, and elevation grants:
@@ -176,7 +176,7 @@ Outbound `text`, `caption`, and `fileName` fields are scanned by `scanOutboundTe
 The outbound scanner is a **high-signal tripwire, NOT full Data Loss Prevention (DLP)**:
 - **Bypass vectors**: Secrets embedded inside PDFs, rendered inside images, spoken in OGG audio, encoded in base64/hex/ROT13/custom ciphers, split across multiple messages, or hidden via steganography **will bypass regex/entropy text scanning**.
 - **Defense-in-depth mitigations**:
-  1. **Strict Media Allowlist & Magic-Byte Validation**: Only `application/pdf` (`%PDF-`), `image/png` (`89 50 4E 47 0D 0A 1A 0A`), `image/jpeg` (`FF D8 FF`), `image/webp` (`RIFF....WEBP`), and `audio/ogg` (`OggS`) are permitted. `text/plain` and any mismatched/spoofed magic bytes fail closed with `ERR_MEDIA_INVALID`.
-  2. **Decoded Size Caps**: `4 MiB` (`4,194,304` bytes) for agent staging and `64 MiB` (`67,108,864` bytes) for owner staging (`ERR_MEDIA_TOO_LARGE` when exceeded by even 1 byte).
+  1. **Strict Media Allowlist & Magic-Byte Validation**: Only `application/pdf` (`%PDF-`), `image/png` (`89 50 4E 47 0D 0A 1A 0A`), `image/jpeg` (`FF D8 FF`), `image/webp` (`RIFF....WEBP`), `audio/ogg` (`OggS`), `video/mp4` (MP4 brand, video track and media data), DOCX and XLSX are permitted. Office files require a matching non-macro content type, relationships and main part in a bounded ZIP directory. Only the manifest is inflated, up to 256 KiB. `text/plain` and any mismatched/spoofed magic bytes fail closed with `ERR_MEDIA_INVALID`.
+  2. **Decoded Size Caps**: `4 MiB` (`4,194,304` bytes) for agent staging and normal downloads, `16 MiB` for inbound Ogg audio downloads, and `64 MiB` (`67,108,864` bytes) for owner staging (`ERR_MEDIA_TOO_LARGE` when exceeded by even 1 byte).
   3. **EXIF/GPS Stripping**: JPEG and WebP uploads have EXIF/GPS metadata stripped before content-addressed hashing in `durable-store`.
   4. **Mandatory Approval Default for Media**: Because PDFs and images cannot be reliably text-scanned, all `wa_send_media` requests default to `pending_approval` (`approvalReason: "media_send"`) for human owner review.

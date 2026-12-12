@@ -1,4 +1,5 @@
-import { GatewayError } from '@wa-mcp-gateway/core-contracts';
+import { DOCX_MIME, GatewayError, XLSX_MIME } from '@wa-mcp-gateway/core-contracts';
+import { zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import {
   MAX_AGENT_MEDIA_BYTES,
@@ -204,7 +205,7 @@ describe('Strict Media Magic-Byte, MIME Allowlist & Size Validator', () => {
     'audio/ogg': Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00]),
   };
 
-  it('accepts all 5 allowlisted MIME types when magic bytes match', () => {
+  it('accepts allowlisted single-signature files when magic bytes match', () => {
     for (const [mime, bytes] of Object.entries(validFixtures)) {
       expect(detectMediaMimeFromBytes(bytes)).toBe(mime);
       const res = validateMediaBytes({
@@ -217,6 +218,60 @@ describe('Strict Media Magic-Byte, MIME Allowlist & Size Validator', () => {
       expect(res.sizeBytes).toBe(bytes.byteLength);
       expect(res.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
+  });
+
+  it('requires an MP4 brand, nonempty media and a video handler in a valid track', () => {
+    function box(type: string, data: Buffer): Buffer {
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(data.length + 8);
+      header.write(type, 4);
+      return Buffer.concat([header, data]);
+    }
+    const track = (type: string) => {
+      const handler = Buffer.alloc(24);
+      handler.write(type, 8);
+      return box('moov', box('trak', box('mdia', box('hdlr', handler))));
+    };
+    const file = box('ftyp', Buffer.from('isom0000mp42'));
+    const video = track('vide');
+    const media = box('mdat', Buffer.from([1, 2]));
+    const valid = Buffer.concat([file, media, video]);
+    expect(detectMediaMimeFromBytes(valid)).toBe('video/mp4');
+    for (const invalid of [
+      file, valid.subarray(0, -1), Buffer.concat([file, video]),
+      Buffer.concat([box('ftyp', Buffer.from('qt  0000')), media, video]),
+      Buffer.concat([file, media, track('soun')]),
+    ]) expect(detectMediaMimeFromBytes(invalid)).toBeNull();
+  });
+
+  it.each([
+    [DOCX_MIME, 'word/document.xml', 'wordprocessingml.document'],
+    [XLSX_MIME, 'xl/workbook.xml', 'spreadsheetml.sheet'],
+  ] as const)('requires a bounded non-macro OOXML package for %s', (mime, main, type) => {
+    const manifest = Buffer.from(
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      `<Override PartName="/${main}" ContentType="application/vnd.openxmlformats-officedocument.${type}.main+xml"/></Types>`,
+    );
+    const parts = { '_rels/.rels': Buffer.from('<Relationships/>'), [main]: Buffer.from('<root/>') };
+    const files = { ...parts, '[Content_Types].xml': manifest };
+    const valid = zipSync(files);
+    expect(detectMediaMimeFromBytes(valid)).toBe(mime);
+    expect(detectMediaMimeFromBytes(zipSync(files, { level: 0 }))).toBe(mime);
+    expectGatewayError(() => validateMediaBytes({
+      bytes: valid, declaredMimeType: mime === DOCX_MIME ? XLSX_MIME : DOCX_MIME, actor: 'agent',
+    }), 'ERR_MEDIA_INVALID');
+    const encrypted = valid.slice();
+    encrypted[6] = 1;
+    for (const invalid of [
+      encrypted, valid.subarray(0, -1), zipSync(parts), zipSync({ 'file.txt': manifest }),
+      zipSync({ ...files, 'word/vbaProject.bin': Buffer.from('macro') }),
+      zipSync({ ...files, '../side': manifest }),
+      zipSync({ ...files, 'word//part': manifest }),
+      zipSync({ ...files, 'C:/part': manifest }),
+      zipSync({ '[Content_Types].xml': manifest, '_rels/.rels': manifest, [main.toUpperCase()]: Buffer.alloc(0) }),
+      zipSync({ ...files, '[Content_Types].xml': Buffer.alloc(262145) }),
+      zipSync({ ...files, '[Content_Types].xml': Buffer.from(manifest.toString().replace(type, 'macroEnabled')) }),
+    ]) expect(detectMediaMimeFromBytes(invalid)).toBeNull();
   });
 
   it('rejects text/plain, unknown MIMEs, empty buffers, and spoofed magic bytes with ERR_MEDIA_INVALID', () => {
@@ -351,6 +406,16 @@ describe('Strict Media Magic-Byte, MIME Allowlist & Size Validator', () => {
         }),
       'ERR_MEDIA_TOO_LARGE',
     );
+  });
+
+  it('keeps the outbound Ogg limit at 4 MiB across base64 decoding', () => {
+    const audio = Buffer.alloc(MAX_AGENT_MEDIA_BYTES + 1);
+    audio.write('OggS');
+    const stage = (bytes: Buffer) => decodeAndValidateBase64Media({
+      contentBase64: bytes.toString('base64'), declaredMimeType: 'audio/ogg', actor: 'agent',
+    });
+    expect(stage(audio.subarray(0, -1)).sizeBytes).toBe(MAX_AGENT_MEDIA_BYTES);
+    expectGatewayError(() => stage(audio), 'ERR_MEDIA_TOO_LARGE');
   });
 
   it('decodes and validates base64 media payloads strictly', () => {
