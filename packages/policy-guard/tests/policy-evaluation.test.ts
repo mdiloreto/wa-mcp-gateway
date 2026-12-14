@@ -2813,3 +2813,263 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     expect(seen).toEqual(['3600:obx_open:al_dm']);
   });
 });
+
+describe('Policy Guard: evaluateMediaDownloadPolicy open-read fallback', () => {
+  const dlToken = () => makeToken({ scopes: ['media:download'], permissionTier: 'L1' });
+
+  it('mandate-scoped + readMode all_except_blacklist allows download without mandate', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    const decision = evaluateMediaDownloadPolicy({
+      token: dlToken(),
+      accountId: account.id,
+      account,
+      alias: makeAlias(),
+      mandates: [],
+      now: NOW,
+    });
+    expect(decision).toEqual({
+      allowed: true,
+      mustTaintToken: true,
+      mandateId: null,
+    });
+  });
+
+  it('mandate-scoped + readMode whitelist or omitted still denies without mandate', () => {
+    for (const readMode of ['whitelist', undefined] as const) {
+      const account = makeAccount({
+        policyProfiles: ['mandate-scoped'],
+        ...(readMode !== undefined ? { readMode } : {}),
+      });
+      expectGatewayError(
+        () =>
+          evaluateMediaDownloadPolicy({
+            token: dlToken(),
+            accountId: account.id,
+            account,
+            alias: makeAlias(),
+            mandates: [],
+            now: NOW,
+          }),
+        'ERR_POLICY_DENIED',
+      );
+    }
+  });
+
+  it('mandate-scoped + all_except_blacklist does not fall through when requestedMandateId is explicitly pinned', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: dlToken(),
+          accountId: account.id,
+          account,
+          alias: makeAlias(),
+          mandates: [],
+          requestedMandateId: 'mnd_missing',
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('mandate-scoped + all_except_blacklist does not fall through when matching mandate budget is exhausted', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    const exhaustedMandate = makeMandate({
+      actions: ['media:download'],
+      budgetTotal: 1,
+      budgetRemaining: 0,
+    });
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: dlToken(),
+          accountId: account.id,
+          account,
+          alias: makeAlias(),
+          mandates: [exhaustedMandate],
+          now: NOW,
+        }),
+      'ERR_MANDATE_BUDGET_EXCEEDED',
+    );
+  });
+
+  it('mandate-scoped + all_except_blacklist falls through on expired or revoked mandate', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    const expiredMandate = makeMandate({
+      id: 'mnd_expired',
+      actions: ['media:download'],
+      expiresAt: PAST,
+    });
+    const revokedMandate = makeMandate({
+      id: 'mnd_revoked',
+      actions: ['media:download'],
+      revokedAt: PAST,
+    });
+
+    for (const mandate of [expiredMandate, revokedMandate]) {
+      const decision = evaluateMediaDownloadPolicy({
+        token: dlToken(),
+        accountId: account.id,
+        account,
+        alias: makeAlias(),
+        mandates: [mandate],
+        now: NOW,
+      });
+      expect(decision).toEqual({
+        allowed: true,
+        mustTaintToken: true,
+        mandateId: null,
+      });
+    }
+  });
+
+  it('mandate-scoped + all_except_blacklist returns mandateId when an active matching mandate exists', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    const activeMandate = makeMandate({
+      id: 'mnd_active_dl',
+      actions: ['media:download'],
+    });
+    const decision = evaluateMediaDownloadPolicy({
+      token: dlToken(),
+      accountId: account.id,
+      account,
+      alias: makeAlias(),
+      mandates: [activeMandate],
+      now: NOW,
+    });
+    expect(decision).toEqual({
+      allowed: true,
+      mustTaintToken: true,
+      mandateId: 'mnd_active_dl',
+    });
+  });
+
+  it('readAliasIds scoping still returns oracle-free ERR_FORBIDDEN under all_except_blacklist', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    const scopedToken = makeToken({
+      scopes: ['media:download'],
+      permissionTier: 'L1',
+      readAliasIds: ['al_allowed'],
+    });
+    const unauthErr = expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: scopedToken,
+          accountId: account.id,
+          account,
+          alias: makeAlias({ id: 'al_other' }),
+          mandates: [],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN',
+    );
+    const missingErr = expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: scopedToken,
+          accountId: account.id,
+          account,
+          alias: null,
+          mandates: [],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN',
+    );
+    expect(unauthErr.toEnvelope()).toEqual(missingErr.toEnvelope());
+    expect(unauthErr.details).toBeUndefined();
+  });
+
+  it('self-chat still throws ERR_FORBIDDEN_SELF_CHAT under all_except_blacklist', () => {
+    const account = makeAccount({
+      policyProfiles: ['mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: dlToken(),
+          accountId: account.id,
+          account,
+          alias: makeAlias({ jid: '15550001111@s.whatsapp.net' }),
+          mandates: [],
+          now: NOW,
+        }),
+      'ERR_FORBIDDEN_SELF_CHAT',
+    );
+  });
+
+  it('group-allowlist still denies non-allowlisted group under all_except_blacklist', () => {
+    const account = makeAccount({
+      policyProfiles: ['group-allowlist', 'mandate-scoped'],
+      readMode: 'all_except_blacklist',
+    });
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: dlToken(),
+          accountId: account.id,
+          account,
+          alias: makeGroupAlias({ allowlisted: false }),
+          mandates: [],
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+
+  it('read-only + all_except_blacklist allows download without allowMediaDownload, while whitelist still denies', () => {
+    const openReadOnlyAccount = makeAccount({
+      policyProfiles: ['read-only'],
+      readMode: 'all_except_blacklist',
+    });
+    expect(
+      evaluateMediaDownloadPolicy({
+        token: dlToken(),
+        accountId: openReadOnlyAccount.id,
+        account: openReadOnlyAccount,
+        alias: makeAlias(),
+        mandates: [],
+        now: NOW,
+      }),
+    ).toEqual({
+      allowed: true,
+      mustTaintToken: true,
+      mandateId: null,
+    });
+
+    const whitelistReadOnlyAccount = makeAccount({
+      policyProfiles: ['read-only'],
+      readMode: 'whitelist',
+    });
+    expectGatewayError(
+      () =>
+        evaluateMediaDownloadPolicy({
+          token: dlToken(),
+          accountId: whitelistReadOnlyAccount.id,
+          account: whitelistReadOnlyAccount,
+          alias: makeAlias(),
+          mandates: [],
+          now: NOW,
+        }),
+      'ERR_POLICY_DENIED',
+    );
+  });
+});

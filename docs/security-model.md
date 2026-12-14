@@ -153,7 +153,7 @@ Every step-up challenge binds to the **full validated request body** using `opHa
 Prompt injection in untrusted inbound WhatsApp messages combined with private data access and outbound exfiltration forms the "lethal trifecta." The gateway enforces fail-closed tainting:
 
 1. **Taint at Issuance**: Any capability token issued with a read scope (`read`, `mandates:read`, or `media:download`) starts durably marked `tainted: true` across broker restarts.
-2. **Download Taint Enforcement**: `wa_media_download` requires explicit account/mandate permission and always enforces durable token taint (`mustTaintToken: true`). An empty `wa_messages_wait` timeout adds no new taint.
+2. **Download Taint Enforcement**: `wa_media_download` authorizes via a matching `media:download` mandate, or without a mandate when the account has `readMode: 'all_except_blacklist'` (requiring explicit `media:download` token scope, a non-blacklisted and `readAliasIds`-authorized alias, self-chat denial, `group-allowlist` compliance, and durable token taint `mustTaintToken: true`). An empty `wa_messages_wait` timeout adds no new taint.
 3. **Human-in-the-Loop Approval Defaults**:
    - All media sends (`send:media`) default to `pending_approval` (`approvalReason: "media_send"`), and under Elevation Grants are **always** `pending_approval`.
    - Sends from tainted tokens default to `pending_approval` (`approvalReason: "lethal_trifecta"`), and under Elevation Grants are **always** `pending_approval`.

@@ -6338,6 +6338,10 @@ export class BrokerCore {
     const downloaded = await this.slotRpc.downloadMedia(account.slotId, {
       messageId: input.messageId,
       remoteJid: alias.jid,
+      ...(alias.altJids && alias.altJids.length > 0
+        ? { altJids: alias.altJids.slice(0, 16) }
+        : {}),
+      fromMe: message.direction === 'outbound',
       maxBytes,
     });
 

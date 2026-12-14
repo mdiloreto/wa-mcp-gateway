@@ -1975,18 +1975,41 @@ export function evaluateMediaDownloadPolicy(
 
   let matchedMandate: Mandate | null = null;
   if (profiles.includes('mandate-scoped')) {
-    matchedMandate = selectActiveMandate({
-      mandates: input.mandates ?? [],
-      accountId: input.account.id,
-      tokenId: input.token.id,
-      ...(input.alias !== undefined && input.alias !== null ? { aliasId: input.alias.id } : {}),
-      action: 'media:download',
-      ...(input.requestedMandateId !== undefined
-        ? { requestedMandateId: input.requestedMandateId }
-        : {}),
-      nowMs,
-    });
-  } else if (profiles.includes('read-only') && input.policy?.allowMediaDownload !== true) {
+    try {
+      matchedMandate = selectActiveMandate({
+        mandates: input.mandates ?? [],
+        accountId: input.account.id,
+        tokenId: input.token.id,
+        ...(input.alias !== undefined && input.alias !== null ? { aliasId: input.alias.id } : {}),
+        action: 'media:download',
+        ...(input.requestedMandateId !== undefined
+          ? { requestedMandateId: input.requestedMandateId }
+          : {}),
+        nowMs,
+      });
+    } catch (err) {
+      if (input.requestedMandateId !== undefined) {
+        throw err;
+      }
+      if (err instanceof GatewayError && err.code === 'ERR_MANDATE_BUDGET_EXCEEDED') {
+        throw err;
+      }
+      const mandateMayFallThrough =
+        err instanceof GatewayError &&
+        (err.code === 'ERR_POLICY_DENIED' ||
+          err.code === 'ERR_MANDATE_EXPIRED' ||
+          err.code === 'ERR_MANDATE_REVOKED');
+      if (mandateMayFallThrough && input.account.readMode === 'all_except_blacklist') {
+        matchedMandate = null;
+      } else {
+        throw err;
+      }
+    }
+  } else if (
+    profiles.includes('read-only') &&
+    input.policy?.allowMediaDownload !== true &&
+    input.account.readMode !== 'all_except_blacklist'
+  ) {
     throw new GatewayError(
       'ERR_POLICY_DENIED',
       'Account policy does not explicitly permit media downloads',
