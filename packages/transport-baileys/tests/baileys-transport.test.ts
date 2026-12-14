@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -39,6 +39,7 @@ import {
   BaileysAccountTransport,
   CREDS_FILENAME,
   DEFAULT_PINNED_WA_VERSION,
+  MEDIA_CACHE_FILENAME,
   QUARANTINE_DIRNAME,
   REDACTED_LOG_PATHS,
   SEEN_OUTBOX_FILENAME,
@@ -3495,6 +3496,167 @@ describe('BaileysAccountTransport', () => {
     await transport.disconnect();
     fakeSocket.emit('chats.upsert', [{ id: '15550101999@s.whatsapp.net', name: 'Stale' }]);
     expect(events.filter((e) => e.event === 'knownChats')).toHaveLength(countBeforeDisconnect);
+  });
+
+  it('persists media messages across transport restarts and downloads after reload', async () => {
+    const authDir = await makeTempDir();
+    const remoteJid = '15551234567@s.whatsapp.net';
+    const messageId = 'PDF-RESTART-1';
+    const mediaKey = Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04]);
+    const pdfBytes = Buffer.from('%PDF-1.7 durable media cache test');
+
+    // Instance 1: cache a PDF WAMessage and close
+    const socket1 = createFakeSocket();
+    const transport1 = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => socket1.socket,
+    });
+    await transport1.connect();
+    socket1.emit('connection.update', { connection: 'open' });
+
+    transport1.cacheInboundMessageForLookup({
+      key: { id: messageId, remoteJid, fromMe: false },
+      message: {
+        documentMessage: {
+          mimetype: 'application/pdf',
+          fileName: 'invoice-2026.pdf',
+          mediaKey,
+          fileLength: pdfBytes.length,
+        },
+      },
+    });
+    await transport1.close();
+
+    // Instance 2: reopen on the same authDir and downloadMedia without re-receiving the message
+    const socket2 = createFakeSocket();
+    let seenMediaKey: Uint8Array | null | undefined;
+    const transport2 = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => socket2.socket,
+      downloadMediaStream: (msg) => {
+        seenMediaKey = msg.message?.documentMessage?.mediaKey;
+        return Promise.resolve(streamFromChunks([pdfBytes]));
+      },
+    });
+    transports.push(transport2);
+    await transport2.connect();
+    socket2.emit('connection.update', { connection: 'open' });
+
+    const downloaded = await transport2.downloadMedia({
+      messageId,
+      remoteJid,
+      maxBytes: 4096,
+    });
+    expect(downloaded.mimeType).toBe('application/pdf');
+    expect(downloaded.fileName).toBe('invoice-2026.pdf');
+    expect(downloaded.sha256).toBe(sha256Hex(pdfBytes));
+    expect(downloaded.sizeBytes).toBe(pdfBytes.length);
+    expect(Buffer.from(seenMediaKey ?? [])).toEqual(mediaKey);
+  });
+
+  it('does not persist non-media text messages into media-message-cache.json', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fakeSocket.socket,
+    });
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    transport.cacheInboundMessageForLookup({
+      key: { id: 'TEXT-ONLY-1', remoteJid: '15551234567@s.whatsapp.net', fromMe: false },
+      message: { conversation: 'plain text message' },
+    });
+    await transport.close();
+
+    await expect(stat(join(authDir, MEDIA_CACHE_FILENAME))).rejects.toThrow();
+  });
+
+  it('removes persisted media entries on REVOKE and deletes media-message-cache.json on wipeAuth()', async () => {
+    const authDir = await makeTempDir();
+    const pn = '15551234567@s.whatsapp.net';
+    const lid = '99887766@lid';
+    const mediaKey = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+
+    // Instance 1: persist two media messages, then revoke one via alternate JID
+    const socket1 = createFakeSocket();
+    const transport1 = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => socket1.socket,
+    });
+    await transport1.connect();
+    socket1.emit('connection.update', { connection: 'open' });
+
+    transport1.cacheInboundMessageForLookup({
+      key: { id: 'MEDIA-REVOKED', remoteJid: lid, remoteJidAlt: pn, fromMe: false },
+      message: {
+        documentMessage: {
+          mimetype: 'application/pdf',
+          fileName: 'revoked.pdf',
+          mediaKey,
+          fileLength: 10,
+        },
+      },
+    });
+    transport1.cacheInboundMessageForLookup({
+      key: { id: 'MEDIA-KEPT', remoteJid: pn, fromMe: false },
+      message: {
+        documentMessage: {
+          mimetype: 'application/pdf',
+          fileName: 'kept.pdf',
+          mediaKey,
+          fileLength: 10,
+        },
+      },
+    });
+    // Revoke arrives under swapped PN with remoteJidAlt = LID
+    transport1.cacheInboundMessageForLookup({
+      key: { id: 'MEDIA-REVOKED', remoteJid: pn, remoteJidAlt: lid, fromMe: false },
+      message: null,
+      messageStubType: proto.WebMessageInfo.StubType.REVOKE,
+    });
+    await transport1.close();
+
+    // Verify disk file no longer contains MEDIA-REVOKED, only MEDIA-KEPT
+    const raw = await readFile(join(authDir, MEDIA_CACHE_FILENAME), 'utf8');
+    expect(raw).not.toContain('MEDIA-REVOKED');
+    expect(raw).toContain('MEDIA-KEPT');
+
+    // Instance 2: confirm MEDIA-REVOKED is not found after restart, then wipeAuth deletes the file
+    const socket2 = createFakeSocket();
+    const transport2 = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => socket2.socket,
+      downloadMediaStream: () => Promise.resolve(streamFromChunks([Buffer.from('kept-bytes')])),
+    });
+    transports.push(transport2);
+    await transport2.connect();
+    socket2.emit('connection.update', { connection: 'open' });
+
+    await expect(
+      transport2.downloadMedia({ messageId: 'MEDIA-REVOKED', remoteJid: lid, maxBytes: 1024 }),
+    ).rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+
+    const kept = await transport2.downloadMedia({
+      messageId: 'MEDIA-KEPT',
+      remoteJid: pn,
+      maxBytes: 1024,
+    });
+    expect(kept.fileName).toBe('kept.pdf');
+
+    await transport2.wipeAuth();
+    await expect(stat(join(authDir, MEDIA_CACHE_FILENAME))).rejects.toThrow();
   });
 });
 

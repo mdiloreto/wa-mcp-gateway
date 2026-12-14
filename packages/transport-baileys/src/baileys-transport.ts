@@ -84,6 +84,7 @@ import {
   mapUserReceiptUpdateToReceipt,
   type KnownChatNameCache,
 } from './inbound-mapper.js';
+import { MediaCacheStore } from './media-cache-store.js';
 import {
   DEFAULT_PINNED_WA_VERSION,
   createDualProxyAgents,
@@ -711,6 +712,7 @@ interface PendingHistoryFetch {
 export class BaileysAccountTransport implements AccountTransport {
   private readonly authStore: AtomicAuthStore;
   private readonly seenOutboxStore: SeenOutboxStore;
+  private readonly mediaCacheStore: MediaCacheStore;
   private readonly proxyAgents: DualProxyAgents;
   private readonly explicitWaVersion: WAVersion | undefined;
   private readonly fetchWaWebVersion: NonNullable<BaileysTransportConfig['fetchWaWebVersion']>;
@@ -770,11 +772,13 @@ export class BaileysAccountTransport implements AccountTransport {
   private constructor(
     authStore: AtomicAuthStore,
     seenOutboxStore: SeenOutboxStore,
+    mediaCacheStore: MediaCacheStore,
     proxyAgents: DualProxyAgents,
     config: BaileysTransportConfig,
   ) {
     this.authStore = authStore;
     this.seenOutboxStore = seenOutboxStore;
+    this.mediaCacheStore = mediaCacheStore;
     this.proxyAgents = proxyAgents;
     this.explicitWaVersion = config.waVersion;
     this.fetchWaWebVersion = config.fetchWaWebVersion ?? fetchLatestWaWebVersion;
@@ -800,15 +804,30 @@ export class BaileysAccountTransport implements AccountTransport {
       config.scheduleConnectTimeout ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.cancelConnectTimeout =
       config.cancelConnectTimeout ?? ((handle) => { clearTimeout(handle); });
+
+    for (const { key, message } of mediaCacheStore.entries()) {
+      if (this.inboundMessageCache.has(key)) {
+        this.inboundMessageCache.delete(key);
+      }
+      this.inboundMessageCache.set(key, message);
+      while (this.inboundMessageCache.size > this.maxInboundCacheSize) {
+        const oldestKey = this.inboundMessageCache.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.inboundMessageCache.delete(oldestKey);
+      }
+    }
   }
 
   /**
    * Initializes the exclusive SQLite auth lock, atomic auth store, durable `seenOutboxIds`
-   * store, and dual proxy agents. Remains completely idle (zero WhatsApp connections) until
-   * `connect()` or `linkQr()` is called.
+   * store, durable media cache store, and dual proxy agents. Remains completely idle
+   * (zero WhatsApp connections) until `connect()` or `linkQr()` is called.
    */
   public static async create(config: BaileysTransportConfig): Promise<BaileysAccountTransport> {
     const proxyAgents = createDualProxyAgents(config.proxyUrl);
+    const logger = config.logger ?? createRedactedTransportLogger();
     let authStore: AtomicAuthStore | null = null;
     try {
       authStore = await AtomicAuthStore.open(config.authDir, {
@@ -820,7 +839,18 @@ export class BaileysAccountTransport implements AccountTransport {
         ttlMs: config.seenOutboxTtlMs ?? DEFAULT_SEEN_OUTBOX_TTL_MS,
         ...(config.now !== undefined ? { now: config.now } : {}),
       });
-      return new BaileysAccountTransport(authStore, seenOutboxStore, proxyAgents, config);
+      const mediaCacheStore = await MediaCacheStore.open(config.authDir, {
+        ...(config.fsOps !== undefined ? { fsOps: config.fsOps } : {}),
+        maxEntries: config.maxInboundCacheSize ?? DEFAULT_MAX_INBOUND_CACHE_SIZE,
+        ...(config.now !== undefined ? { now: config.now } : {}),
+        onCorrupt: (err) => {
+          logger.warn({ err }, 'Corrupt media message cache; starting with empty cache');
+        },
+      });
+      return new BaileysAccountTransport(authStore, seenOutboxStore, mediaCacheStore, proxyAgents, {
+        ...config,
+        logger,
+      });
     } catch (error) {
       if (authStore !== null) {
         await authStore.close();
@@ -1570,6 +1600,7 @@ export class BaileysAccountTransport implements AccountTransport {
     this.knownChatNameMap.clear();
     await this.authStore.wipeAuth();
     await this.seenOutboxStore.wipe();
+    await this.mediaCacheStore.wipe();
     return { wiped: true };
   }
 
@@ -1579,6 +1610,7 @@ export class BaileysAccountTransport implements AccountTransport {
     }
     await this.disconnect();
     this.state = 'closed';
+    await this.mediaCacheStore.flush();
     this.inboundMessageCache.clear();
     this.knownChatNameMap.clear();
     this.eventListeners.clear();
@@ -1664,6 +1696,22 @@ export class BaileysAccountTransport implements AccountTransport {
       }
       this.inboundMessageCache.delete(oldestKey);
     }
+
+    if (isRevoke) {
+      this.scheduleMediaCacheOp(() => this.mediaCacheStore.delete(key));
+      if (hasText(msg.key.remoteJidAlt)) {
+        const altKey = makeCacheKey(msg.key.remoteJidAlt, messageId);
+        this.scheduleMediaCacheOp(() => this.mediaCacheStore.delete(altKey));
+      }
+    } else if (extractMediaDescriptor(normalizeMessageContent(toStore.message)).hasMedia) {
+      this.scheduleMediaCacheOp(() => this.mediaCacheStore.upsert(key, toStore));
+    }
+  }
+
+  private scheduleMediaCacheOp(op: () => Promise<void>): void {
+    void op().catch((err: unknown) => {
+      this.logger.warn({ err }, 'Failed to persist media message cache update');
+    });
   }
 
   private findMediaByAlternateJid(remoteJid: string, messageId: string): WAMessage | undefined {
