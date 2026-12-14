@@ -6335,61 +6335,15 @@ export class BrokerCore {
     const maxBytes = message.direction === 'inbound'
       ? agentDownloadByteCap(message.media.mimeType)
       : MAX_AGENT_MEDIA_BYTES;
-    let downloaded: Awaited<ReturnType<SlotRpcServer['downloadMedia']>>;
-    try {
-      downloaded = await this.slotRpc.downloadMedia(account.slotId, {
-        messageId: input.messageId,
-        remoteJid: alias.jid,
-        maxBytes,
-      });
-    } catch (err) {
-      if (!(err instanceof GatewayError) || err.code !== 'ERR_NOT_FOUND') {
-        throw err;
-      }
-
-      const nextNewer = this.store.messages.getNextNewerForAlias(
-        input.accountId,
-        alias.id,
-        message.timestamp,
-        message.messageId,
-      );
-      let anchor: { messageId: string; fromMe: boolean; timestampMs: number };
-      if (nextNewer !== null) {
-        const parsedTs = Date.parse(nextNewer.timestamp);
-        anchor = {
-          messageId: nextNewer.messageId,
-          fromMe: nextNewer.direction === 'outbound',
-          timestampMs: Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : Date.now(),
-        };
-      } else {
-        const targetTs = Date.parse(message.timestamp);
-        const baseTs = Number.isFinite(targetTs) && targetTs >= 0 ? targetTs : Date.now();
-        anchor = {
-          messageId: randomBytes(10).toString('hex').toUpperCase(),
-          fromMe: true,
-          timestampMs: Math.max(Date.now(), baseTs + 60_000),
-        };
-      }
-
-      try {
-        await this.slotRpc.fetchHistory(account.slotId, {
-          remoteJid: alias.jid,
-          ...(alias.altJids && alias.altJids.length > 0
-            ? { altJids: alias.altJids.slice(0, 16) }
-            : {}),
-          count: 20,
-          anchor,
-        });
-      } catch {
-        throw err;
-      }
-
-      downloaded = await this.slotRpc.downloadMedia(account.slotId, {
-        messageId: input.messageId,
-        remoteJid: alias.jid,
-        maxBytes,
-      });
-    }
+    const downloaded = await this.slotRpc.downloadMedia(account.slotId, {
+      messageId: input.messageId,
+      remoteJid: alias.jid,
+      ...(alias.altJids && alias.altJids.length > 0
+        ? { altJids: alias.altJids.slice(0, 16) }
+        : {}),
+      fromMe: message.direction === 'outbound',
+      maxBytes,
+    });
 
     const validated = validateMediaBytes({
       bytes: downloaded.bytes,

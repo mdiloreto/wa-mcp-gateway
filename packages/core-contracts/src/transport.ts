@@ -195,6 +195,8 @@ export type TransportSendMenuReplyInput = z.infer<typeof TransportSendMenuReplyI
 export const TransportDownloadMediaInputSchema = z.strictObject({
   messageId: z.string().min(1),
   remoteJid: z.string().min(1),
+  altJids: z.array(z.string().min(1)).max(16).optional(),
+  fromMe: z.boolean().optional(),
   maxBytes: z.number().int().min(1),
 });
 export type TransportDownloadMediaInput = z.infer<typeof TransportDownloadMediaInputSchema>;

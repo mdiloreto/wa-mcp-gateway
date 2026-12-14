@@ -131,6 +131,10 @@ export interface BaileysSocketLike {
     oldestMsgKey: WAMessageKey,
     oldestMsgTimestamp: number,
   ): Promise<string>;
+  requestPlaceholderResend?(
+    messageKey: WAMessageKey,
+    msgData?: Partial<WAMessage>,
+  ): Promise<string | undefined>;
   updateMediaMessage?(message: WAMessage): Promise<WAMessage>;
   end(error: Error | undefined): Promise<void> | void;
 }
@@ -182,6 +186,8 @@ export interface BaileysTransportConfig {
   readonly historyFetchSettleMs?: number;
   /** Overall cap for one ON_DEMAND history fetch; resolves with what arrived (default 30000ms). */
   readonly historyFetchTimeoutMs?: number;
+  /** Per-attempt timeout waiting for a placeholder-resend upsert during downloadMedia (default 11000ms). */
+  readonly placeholderResendTimeoutMs?: number;
 }
 
 const DEFAULT_INITIAL_BACKOFF_MS = 1_000;
@@ -194,6 +200,7 @@ const DEFAULT_MAX_INBOUND_CACHE_SIZE = 1_000;
 const DEFAULT_MAX_KNOWN_CHAT_CACHE_SIZE = 2_000;
 const DEFAULT_HISTORY_FETCH_SETTLE_MS = 1_500;
 const DEFAULT_HISTORY_FETCH_TIMEOUT_MS = 30_000;
+const DEFAULT_PLACEHOLDER_RESEND_TIMEOUT_MS = 11_000;
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
 
 const TRANSIENT_NETWORK_ERROR_CODES = new Set([
@@ -731,6 +738,7 @@ export class BaileysAccountTransport implements AccountTransport {
   private readonly now: () => number;
   private readonly historyFetchSettleMs: number;
   private readonly historyFetchTimeoutMs: number;
+  private readonly placeholderResendTimeoutMs: number;
   private readonly scheduleReconnect: (fn: () => void, delayMs: number) => TimerHandle;
   private readonly cancelReconnect: (handle: TimerHandle) => void;
   private readonly scheduleConnectTimeout: (fn: () => void, delayMs: number) => TimerHandle;
@@ -738,6 +746,7 @@ export class BaileysAccountTransport implements AccountTransport {
 
   private readonly eventListeners = new Set<(event: TransportPushEvent) => void>();
   private readonly inboundMessageCache = new Map<string, WAMessage>();
+  private readonly mediaResendWaiters = new Map<string, Set<(msg: WAMessage) => void>>();
   private readonly knownChatNameMap = new Map<string, string>();
   private readonly stanzaWriteHooks = new Map<string, () => void>();
   private readonly knownChatNameCache: KnownChatNameCache = {
@@ -798,6 +807,8 @@ export class BaileysAccountTransport implements AccountTransport {
     this.now = config.now ?? (() => Date.now());
     this.historyFetchSettleMs = config.historyFetchSettleMs ?? DEFAULT_HISTORY_FETCH_SETTLE_MS;
     this.historyFetchTimeoutMs = config.historyFetchTimeoutMs ?? DEFAULT_HISTORY_FETCH_TIMEOUT_MS;
+    this.placeholderResendTimeoutMs =
+      config.placeholderResendTimeoutMs ?? DEFAULT_PLACEHOLDER_RESEND_TIMEOUT_MS;
     this.scheduleReconnect = config.scheduleReconnect ?? ((fn, delayMs) => setTimeout(fn, delayMs));
     this.cancelReconnect = config.cancelReconnect ?? ((handle) => { clearTimeout(handle); });
     this.scheduleConnectTimeout =
@@ -908,6 +919,7 @@ export class BaileysAccountTransport implements AccountTransport {
     this.clearConnectWatchdog();
     this.intentionalDisconnect = true;
     this.openGeneration += 1;
+    this.mediaResendWaiters.clear();
     await this.teardownSocket();
     if (this.state !== 'closed') {
       this.state = 'idle';
@@ -1153,9 +1165,10 @@ export class BaileysAccountTransport implements AccountTransport {
       throw new GatewayError('ERR_TRANSPORT_DISCONNECTED');
     }
 
-    const cachedMessage =
-      this.inboundMessageCache.get(makeCacheKey(req.remoteJid, req.messageId)) ??
-      this.findMediaByAlternateJid(req.remoteJid, req.messageId);
+    let cachedMessage = this.findCachedMediaMessage(req);
+    if (cachedMessage === undefined && typeof socket.requestPlaceholderResend === 'function') {
+      cachedMessage = await this.hydrateMediaViaPlaceholderResend(socket, req);
+    }
     if (cachedMessage === undefined) {
       throw new GatewayError('ERR_NOT_FOUND', 'Media message not found in transport cache');
     }
@@ -1596,6 +1609,7 @@ export class BaileysAccountTransport implements AccountTransport {
   public async wipeAuth(): Promise<TransportWipeAuthResult> {
     this.assertNotClosed();
     await this.disconnect();
+    this.mediaResendWaiters.clear();
     this.inboundMessageCache.clear();
     this.knownChatNameMap.clear();
     await this.authStore.wipeAuth();
@@ -1611,6 +1625,7 @@ export class BaileysAccountTransport implements AccountTransport {
     await this.disconnect();
     this.state = 'closed';
     await this.mediaCacheStore.flush();
+    this.mediaResendWaiters.clear();
     this.inboundMessageCache.clear();
     this.knownChatNameMap.clear();
     this.eventListeners.clear();
@@ -1706,6 +1721,157 @@ export class BaileysAccountTransport implements AccountTransport {
     } else if (extractMediaDescriptor(normalizeMessageContent(toStore.message)).hasMedia) {
       this.scheduleMediaCacheOp(() => this.mediaCacheStore.upsert(key, toStore));
     }
+
+    if (!isRevoke && toStore.message !== null && toStore.message !== undefined) {
+      const waiters = this.mediaResendWaiters.get(messageId);
+      if (waiters !== undefined) {
+        for (const notify of [...waiters]) {
+          notify(toStore);
+        }
+      }
+    }
+  }
+
+  private findCachedMediaMessage(req: TransportDownloadMediaInput): WAMessage | undefined {
+    const direct = this.inboundMessageCache.get(makeCacheKey(req.remoteJid, req.messageId));
+    if (direct !== undefined) {
+      return direct;
+    }
+    for (const altJid of req.altJids ?? []) {
+      const altDirect = this.inboundMessageCache.get(makeCacheKey(altJid, req.messageId));
+      if (altDirect !== undefined) {
+        return altDirect;
+      }
+    }
+    const byAlt = this.findMediaByAlternateJid(req.remoteJid, req.messageId);
+    if (byAlt !== undefined) {
+      return byAlt;
+    }
+    for (const altJid of req.altJids ?? []) {
+      const altByAlt = this.findMediaByAlternateJid(altJid, req.messageId);
+      if (altByAlt !== undefined) {
+        return altByAlt;
+      }
+    }
+    return undefined;
+  }
+
+  private async hydrateMediaViaPlaceholderResend(
+    socket: BaileysSocketLike,
+    req: TransportDownloadMediaInput,
+  ): Promise<WAMessage | undefined> {
+    if (typeof socket.requestPlaceholderResend !== 'function') {
+      return undefined;
+    }
+
+    const rawCandidates = [req.remoteJid, ...(req.altJids ?? [])];
+    const allowedJids = new Set<string>();
+    const allDeduplicatedCandidates: string[] = [];
+    const seenNormalized = new Set<string>();
+    for (const jid of rawCandidates) {
+      addAcceptedJid(allowedJids, jid);
+      const dedupeKey = tryNormalizeJid(jid) ?? jid;
+      if (!seenNormalized.has(dedupeKey)) {
+        seenNormalized.add(dedupeKey);
+        allDeduplicatedCandidates.push(jid);
+      }
+    }
+
+    // Cap at 2 attempts so 2 * 11s <= 22s, well inside the 30s RPC timeout.
+    const candidates = allDeduplicatedCandidates.slice(0, 2);
+
+    for (const candidateJid of candidates) {
+      const alreadyCached = this.findCachedMediaMessage(req);
+      if (alreadyCached !== undefined) {
+        return alreadyCached;
+      }
+
+      let timer: TimerHandle | undefined;
+      let waiterCallback: ((msg: WAMessage) => void) | undefined;
+
+      const waitPromise = new Promise<WAMessage | undefined>((resolve) => {
+        let settled = false;
+        const finish = (result: WAMessage | undefined): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve(result);
+        };
+
+        waiterCallback = (msg: WAMessage): void => {
+          if (!messageBelongsToJids(msg, allowedJids)) {
+            return;
+          }
+          finish(msg);
+        };
+
+        let waiterSet = this.mediaResendWaiters.get(req.messageId);
+        if (waiterSet === undefined) {
+          waiterSet = new Set();
+          this.mediaResendWaiters.set(req.messageId, waiterSet);
+        }
+        waiterSet.add(waiterCallback);
+
+        timer = setTimeout(() => {
+          finish(undefined);
+        }, this.placeholderResendTimeoutMs);
+      });
+
+      const cleanupWaiter = (): void => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (waiterCallback !== undefined) {
+          const waiterSet = this.mediaResendWaiters.get(req.messageId);
+          if (waiterSet !== undefined) {
+            waiterSet.delete(waiterCallback);
+            if (waiterSet.size === 0) {
+              this.mediaResendWaiters.delete(req.messageId);
+            }
+          }
+          waiterCallback = undefined;
+        }
+      };
+
+      const otherJid = allDeduplicatedCandidates.find((jid) => jid !== candidateJid);
+      const messageKey: WAMessageKey = {
+        remoteJid: candidateJid,
+        id: req.messageId,
+        fromMe: req.fromMe ?? false,
+      };
+      const msgData: Partial<WAMessage> = {
+        key: {
+          ...messageKey,
+          ...(otherJid !== undefined ? { remoteJidAlt: otherJid } : {}),
+        },
+      };
+
+      try {
+        try {
+          await socket.requestPlaceholderResend(messageKey, msgData);
+        } catch (error: unknown) {
+          this.logger.warn(
+            {
+              messageId: req.messageId,
+              err: error instanceof Error ? error.message : 'unknown',
+            },
+            'Placeholder resend request for media cache miss failed',
+          );
+          continue;
+        }
+
+        const hydrated = await waitPromise;
+        if (hydrated !== undefined) {
+          return hydrated;
+        }
+      } finally {
+        cleanupWaiter();
+      }
+    }
+
+    return undefined;
   }
 
   private scheduleMediaCacheOp(op: () => Promise<void>): void {

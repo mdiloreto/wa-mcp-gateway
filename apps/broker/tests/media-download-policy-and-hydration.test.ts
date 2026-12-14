@@ -1,5 +1,7 @@
 import {
   GatewayError,
+  MAX_AGENT_MEDIA_BYTES,
+  agentDownloadByteCap,
   sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -165,126 +167,66 @@ describe('Broker agentDownloadMedia: open-read policy & cache-miss hydration', (
     });
   });
 
-  it('hydrates via fetchHistory with the next newer message anchor on ERR_NOT_FOUND and succeeds on retry', async () => {
+  it('forwards altJids and fromMe to slotRpc.downloadMedia and never invokes fetchHistory', async () => {
     const { h, alias, token, pngBytes } = await setupWorld('all_except_blacklist');
-    appendMediaMessage(h, alias.id, 'msg-target', '2026-06-01T10:00:00.000Z', 'inbound');
-    h.broker.store.messages.append({
-      accountId: 'acct-1',
-      aliasId: alias.id,
-      messageId: 'msg-newer',
-      direction: 'outbound',
-      timestamp: '2026-06-01T10:05:00.000Z',
-      fields: sanitizeUntrustedInboundFields({ text: 'newer reply' }),
+    appendMediaMessage(h, alias.id, 'msg-inbound', '2026-06-01T10:00:00.000Z', 'inbound');
+    appendMediaMessage(h, alias.id, 'msg-outbound', '2026-06-01T10:05:00.000Z', 'outbound');
+
+    const downloadSpy = vi.spyOn(h.broker.slotRpc, 'downloadMedia').mockResolvedValue({
+      bytes: pngBytes,
+      mimeType: 'image/png',
+      fileName: 'photo.png',
+      sizeBytes: pngBytes.byteLength,
+      sha256: 'ignored-by-validate',
     });
+    const fetchHistorySpy = vi.spyOn(h.broker.slotRpc, 'fetchHistory');
 
-    const downloadSpy = vi
-      .spyOn(h.broker.slotRpc, 'downloadMedia')
-      .mockRejectedValueOnce(new GatewayError('ERR_NOT_FOUND', 'Message not in slot cache'))
-      .mockResolvedValueOnce({
-        bytes: pngBytes,
-        mimeType: 'image/png',
-        fileName: 'photo.png',
-        sizeBytes: pngBytes.byteLength,
-        sha256: 'ignored-by-validate',
-      });
-    const fetchHistorySpy = vi
-      .spyOn(h.broker.slotRpc, 'fetchHistory')
-      .mockResolvedValueOnce({ received: 5, timedOut: false });
-
-    const res = await h.broker.core.agentDownloadMedia(token, {
+    const inboundRes = await h.broker.core.agentDownloadMedia(token, {
       accountId: 'acct-1',
-      messageId: 'msg-target',
+      messageId: 'msg-inbound',
     });
-
-    expect(res.messageId).toBe('msg-target');
-    expect(downloadSpy).toHaveBeenCalledTimes(2);
-    expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
-    expect(fetchHistorySpy).toHaveBeenCalledWith('slot-1', {
+    expect(inboundRes.messageId).toBe('msg-inbound');
+    expect(downloadSpy).toHaveBeenNthCalledWith(1, 'slot-1', {
+      messageId: 'msg-inbound',
       remoteJid: alias.jid,
       altJids: ['112233445566@lid'],
-      count: 20,
-      anchor: {
-        messageId: 'msg-newer',
-        fromMe: true,
-        timestampMs: Date.parse('2026-06-01T10:05:00.000Z'),
-      },
+      fromMe: false,
+      maxBytes: agentDownloadByteCap('image/png'),
     });
-  });
 
-  it('uses a synthetic anchor when the target is the newest stored message', async () => {
-    const { h, alias, token, pngBytes } = await setupWorld('all_except_blacklist');
-    const targetTs = '2026-06-01T10:00:00.000Z';
-    appendMediaMessage(h, alias.id, 'msg-newest', targetTs, 'inbound');
-
-    const downloadSpy = vi
-      .spyOn(h.broker.slotRpc, 'downloadMedia')
-      .mockRejectedValueOnce(new GatewayError('ERR_NOT_FOUND', 'Message not in slot cache'))
-      .mockResolvedValueOnce({
-        bytes: pngBytes,
-        mimeType: 'image/png',
-        fileName: 'photo.png',
-        sizeBytes: pngBytes.byteLength,
-        sha256: 'ignored-by-validate',
-      });
-    const fetchHistorySpy = vi
-      .spyOn(h.broker.slotRpc, 'fetchHistory')
-      .mockResolvedValueOnce({ received: 2, timedOut: false });
-
-    const res = await h.broker.core.agentDownloadMedia(token, {
+    const outboundRes = await h.broker.core.agentDownloadMedia(token, {
       accountId: 'acct-1',
-      messageId: 'msg-newest',
+      messageId: 'msg-outbound',
+    });
+    expect(outboundRes.messageId).toBe('msg-outbound');
+    expect(downloadSpy).toHaveBeenNthCalledWith(2, 'slot-1', {
+      messageId: 'msg-outbound',
+      remoteJid: alias.jid,
+      altJids: ['112233445566@lid'],
+      fromMe: true,
+      maxBytes: MAX_AGENT_MEDIA_BYTES,
     });
 
-    expect(res.messageId).toBe('msg-newest');
-    expect(downloadSpy).toHaveBeenCalledTimes(2);
-    expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
-    const callArgs = fetchHistorySpy.mock.calls[0]?.[1];
-    expect(callArgs?.remoteJid).toBe(alias.jid);
-    expect(callArgs?.count).toBe(20);
-    expect(callArgs?.anchor.fromMe).toBe(true);
-    expect(callArgs?.anchor.messageId).toMatch(/^[0-9A-F]{20}$/);
-    expect(callArgs?.anchor.timestampMs).toBeGreaterThanOrEqual(Date.parse(targetTs) + 60_000);
+    expect(fetchHistorySpy).not.toHaveBeenCalled();
   });
 
-  it('propagates original ERR_NOT_FOUND if fetchHistory fails or retry still returns ERR_NOT_FOUND', async () => {
+  it('propagates ERR_NOT_FOUND from slotRpc.downloadMedia without calling fetchHistory', async () => {
     const { h, alias, token } = await setupWorld('all_except_blacklist');
-    appendMediaMessage(h, alias.id, 'msg-fail-1', '2026-06-01T10:00:00.000Z', 'inbound');
+    appendMediaMessage(h, alias.id, 'msg-miss', '2026-06-01T10:00:00.000Z', 'inbound');
 
-    const originalErr = new GatewayError('ERR_NOT_FOUND', 'Original cache miss');
+    const originalErr = new GatewayError('ERR_NOT_FOUND', 'Media message not found in transport cache');
     const downloadSpy = vi
       .spyOn(h.broker.slotRpc, 'downloadMedia')
       .mockRejectedValueOnce(originalErr);
-    const fetchHistorySpy = vi
-      .spyOn(h.broker.slotRpc, 'fetchHistory')
-      .mockRejectedValueOnce(new GatewayError('ERR_TRANSPORT_DISCONNECTED', 'History fetch failed'));
+    const fetchHistorySpy = vi.spyOn(h.broker.slotRpc, 'fetchHistory');
 
     await expect(
       h.broker.core.agentDownloadMedia(token, {
         accountId: 'acct-1',
-        messageId: 'msg-fail-1',
+        messageId: 'msg-miss',
       }),
     ).rejects.toBe(originalErr);
     expect(downloadSpy).toHaveBeenCalledTimes(1);
-    expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
-
-    // Retry still returning ERR_NOT_FOUND propagates ERR_NOT_FOUND
-    downloadSpy.mockReset();
-    fetchHistorySpy.mockReset();
-    downloadSpy
-      .mockRejectedValueOnce(new GatewayError('ERR_NOT_FOUND', 'First miss'))
-      .mockRejectedValueOnce(new GatewayError('ERR_NOT_FOUND', 'Second miss'));
-    fetchHistorySpy.mockResolvedValueOnce({ received: 0, timedOut: false });
-
-    await expect(
-      h.broker.core.agentDownloadMedia(token, {
-        accountId: 'acct-1',
-        messageId: 'msg-fail-1',
-      }),
-    ).rejects.toMatchObject({
-      code: 'ERR_NOT_FOUND',
-      message: 'Second miss',
-    });
-    expect(downloadSpy).toHaveBeenCalledTimes(2);
-    expect(fetchHistorySpy).toHaveBeenCalledTimes(1);
+    expect(fetchHistorySpy).not.toHaveBeenCalled();
   });
 });
