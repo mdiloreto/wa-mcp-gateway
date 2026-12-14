@@ -701,6 +701,23 @@ export class MessagesRepository {
     return row === undefined ? null : mapRowToMessage(row);
   }
 
+  public getNextNewerForAlias(
+    accountId: string,
+    aliasId: string,
+    afterTimestamp: string,
+    excludeMessageId: string,
+  ): StoredMessageRecord | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE account_id = ? AND alias_id = ? AND timestamp >= ? AND message_id != ?
+         ORDER BY timestamp ASC, account_seq ASC
+         LIMIT 1`,
+      )
+      .get(accountId, aliasId, afterTimestamp, excludeMessageId) as MessageRow | undefined;
+    return row === undefined ? null : mapRowToMessage(row);
+  }
+
   /**
    * Internal store/broker helper returning the stored normalized `participant_jid`
    * for a message (never exposed in agent-facing DTOs).
