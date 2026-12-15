@@ -731,6 +731,13 @@ export class MessagesRepository {
     return encodeMessageCursor(accountId, this.getLastSeq(accountId));
   }
 
+  // Ingest deduplication must also catch hidden history after a downgrade.
+  public hasStoredMessage(accountId: string, messageId: string): boolean {
+    return this.database.db
+      .prepare('SELECT 1 FROM messages WHERE account_id = ? AND message_id = ?')
+      .get(accountId, messageId) !== undefined;
+  }
+
   public getByMessageId(accountId: string, messageId: string): StoredMessageRecord | null {
     const row = this.database.db
       .prepare(`SELECT * FROM messages m WHERE account_id = ? AND message_id = ? AND ${VISIBLE_MESSAGE}`)

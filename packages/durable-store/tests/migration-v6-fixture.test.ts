@@ -214,8 +214,12 @@ describe('schema v6 -> v7 full history', () => {
         { history: 0, full_only: 0 },
       ]);
       db.exec("UPDATE accounts SET read_mode = 'full' WHERE id = 'acct_a'");
-      expect(() => db.exec("UPDATE accounts SET read_mode = 'other'")).toThrow(/CHECK/);
-      expect(() => db.exec("UPDATE messages SET history = 2")).toThrow(/CHECK/);
+      expect(() => {
+        db.exec("UPDATE accounts SET read_mode = 'other'");
+      }).toThrow(/CHECK/);
+      expect(() => {
+        db.exec('UPDATE messages SET history = 2');
+      }).toThrow(/CHECK/);
       db.exec('VACUUM');
       const search = db.prepare(`
         SELECT k.message_id FROM message_search_keys k

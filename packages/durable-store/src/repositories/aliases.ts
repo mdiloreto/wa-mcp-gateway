@@ -3,12 +3,16 @@ import {
   AliasSourceSchema,
   AliasTypeSchema,
   DEFAULT_ALIAS_SOURCE,
+  FULL_LIVE_ALIAS_PREFIX,
   FULL_SYNC_ALIAS_PREFIX,
   GatewayError,
+  MAX_AUTO_ALIASES_PER_ACCOUNT,
+  MAX_AUTO_ALIASES_PER_HOUR,
   MandateApprovalModeSchema,
   PolicyProfileSchema,
   getJidKind,
   isFullSyncAlias,
+  isHistoryAlias,
   isSelfChatJid,
   normalizeJid,
   type AliasSource,
@@ -27,6 +31,11 @@ import type {
 } from '../types.js';
 
 const FULL_SYNC_ALIAS_GLOB = FULL_SYNC_ALIAS_PREFIX + '[0-9a-f]'.repeat(12);
+
+function isReservedHistoryName(alias: string): boolean {
+  const name = alias.trim().toLowerCase();
+  return name.startsWith(FULL_SYNC_ALIAS_PREFIX) || name.startsWith(FULL_LIVE_ALIAS_PREFIX);
+}
 
 interface AliasRow {
   readonly alias_id: string;
@@ -325,7 +334,7 @@ export class AliasesRepository {
 
     return this.database.transaction(() => {
       this.assertJidsAllowedForAccount(input.accountId, normalizedJid, normalizedAltJids);
-      if (input.alias.trim().toLowerCase().startsWith(FULL_SYNC_ALIAS_PREFIX)) {
+      if (isReservedHistoryName(input.alias)) {
         if (!isFullSyncAlias(input.alias) || input.allowlisted) {
           throw new GatewayError('ERR_VALIDATION', 'Invalid full-sync alias');
         }
@@ -513,6 +522,48 @@ export class AliasesRepository {
     return rows.map(mapRowToAlias);
   }
 
+  // The broker checks the inbound sender and blacklist before activation. Keep the
+  // history namespace for write policy and leave all prior full_only rows untouched.
+  public activateFullSyncAlias(aliasId: string): AliasRecord {
+    return this.database.transaction(() => {
+      const current = this.getById(aliasId);
+      if (current?.source !== 'auto' || !isFullSyncAlias(current.alias) || current.allowlisted) {
+        throw new GatewayError('ERR_POLICY_DENIED', 'Alias is not eligible for live activation');
+      }
+      const accountId = current.accountId;
+      const eligible = this.database.db
+        .prepare(
+          `SELECT 1 FROM accounts WHERE id = ? AND read_mode = 'all_except_blacklist'
+           AND length(trim(self_pn_jid)) > 0 AND length(trim(self_lid_jid)) > 0`,
+        )
+        .get(accountId);
+      if (eligible === undefined) {
+        throw new GatewayError('ERR_POLICY_DENIED', 'Account is not eligible for live activation');
+      }
+      this.assertJidsAllowedForAccount(accountId, current.jid, current.altJids ?? []);
+
+      const now = new Date();
+      const since = new Date(now.getTime() - 3_600_000).toISOString();
+      if (
+        this.countAutoByAccount(accountId) >= MAX_AUTO_ALIASES_PER_ACCOUNT ||
+        this.countAutoCreatedSince(accountId, since) >= MAX_AUTO_ALIASES_PER_HOUR
+      ) {
+        throw new GatewayError('ERR_RATE_LIMITED', 'Automatic alias limit reached');
+      }
+      const name = current.alias.replace(FULL_SYNC_ALIAS_PREFIX, FULL_LIVE_ALIAS_PREFIX);
+      const row = this.database.db
+        .prepare(
+          `UPDATE aliases SET alias_name = ?, display_name = ?, created_at = ?, updated_at = ?
+           WHERE alias_id = ? RETURNING *`,
+        )
+        .get(name, name, now.toISOString(), now.toISOString(), aliasId) as AliasRow | undefined;
+      if (row === undefined) {
+        throw new GatewayError('ERR_NOT_FOUND', 'Alias not found');
+      }
+      return mapRowToAlias(row);
+    });
+  }
+
   public listFullSyncAliasIds(accountId: string): Set<string> {
     const rows = this.database.db
       .prepare(
@@ -610,7 +661,7 @@ export class AliasesRepository {
       const nextAliasName = input.alias ?? current.alias;
       if (
         nextSource === 'auto' &&
-        (isFullSyncAlias(current.alias) || nextAliasName.trim().toLowerCase().startsWith(FULL_SYNC_ALIAS_PREFIX)) &&
+        (isHistoryAlias(current.alias) || isReservedHistoryName(nextAliasName)) &&
         (nextAliasName !== current.alias || input.allowlisted)
       ) {
         throw new GatewayError('ERR_VALIDATION', 'Sync aliases cannot be renamed or allowlisted without promotion');

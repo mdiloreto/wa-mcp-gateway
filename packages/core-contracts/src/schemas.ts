@@ -299,10 +299,17 @@ export const DEFAULT_ALIAS_SOURCE: AliasSource = 'owner';
 
 export const AUTO_ALIAS_PREFIX = 'auto_';
 export const FULL_SYNC_ALIAS_PREFIX = 'auto_sync_';
+export const FULL_LIVE_ALIAS_PREFIX = 'auto_live_';
 
 export function isFullSyncAlias(alias: string): boolean {
   return alias.startsWith(FULL_SYNC_ALIAS_PREFIX) &&
     /^[0-9a-f]{12}$/.test(alias.slice(FULL_SYNC_ALIAS_PREFIX.length));
+}
+
+export function isHistoryAlias(alias: string): boolean {
+  return isFullSyncAlias(alias) ||
+    (alias.startsWith(FULL_LIVE_ALIAS_PREFIX) &&
+      /^[0-9a-f]{12}$/.test(alias.slice(FULL_LIVE_ALIAS_PREFIX.length)));
 }
 
 export const MAX_AUTO_ALIASES_PER_ACCOUNT = 500;
@@ -1293,7 +1300,7 @@ export const OwnerBulkBackfillBodySchema = z.strictObject({
   allAvailable: z.boolean().optional(),
   stepUp: OwnerStepUpCredentialSchema.optional(),
 }).refine(body => body.allAvailable === undefined || body.countPerChat === undefined, {
-  message: 'Specify either allAvailable or countPerChat',
+  error: 'Specify either allAvailable or countPerChat',
 });
 export type OwnerBulkBackfillBody = z.infer<typeof OwnerBulkBackfillBodySchema>;
 
