@@ -2561,9 +2561,39 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     };
   }
 
+  const noCandidates = { mandates: [], elevationGrants: [] };
+
+  it('fails closed when the open-path authorization snapshot is missing', () => {
+    expect(
+      reevaluateOutboxAuthorization({
+        phase: 'claim', outbox: openOutbox(), token: reevalToken(),
+        account: reevalAccount(), alias: makeAlias(), now: NOW,
+      }),
+    ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_VALIDATION' });
+  });
+
+  it('checks mandate coverage even when its budget is exhausted and ignores revoked mandates', () => {
+    const mandate = makeMandate({ aliasIds: ['al_dm'], budgetRemaining: 0 });
+    for (const phase of ['approve', 'claim'] as const) {
+      const input = {
+        phase, outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
+        account: reevalAccount(), alias: makeAlias(), now: NOW,
+      };
+      expect(reevaluateOutboxAuthorization({
+        ...input,
+        openCandidates: { mandates: [mandate], elevationGrants: [] },
+      })).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
+      expect(reevaluateOutboxAuthorization({
+        ...input,
+        openCandidates: { mandates: [{ ...mandate, revokedAt: NOW }], elevationGrants: [] },
+      })).toEqual({ allowed: true });
+    }
+  });
+
   it('auto open-path row passes claim without owner approval', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: reevalToken(),
         account: reevalAccount(), alias: makeAlias(), now: NOW,
       }),
@@ -2573,6 +2603,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('moving from auto to required denies an unapproved queued row', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: reevalToken(),
         account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
       }),
@@ -2582,6 +2613,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('open-path row created under required passes claim once owner-approved', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
         account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
       }),
@@ -2592,12 +2624,14 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     const outbox = openOutbox({ action: 'send:media' });
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox, token: reevalToken(),
         account: reevalAccount({ mediaApproval: 'auto' }), alias: makeAlias(), now: NOW,
       }),
     ).toEqual({ allowed: true });
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox, token: reevalToken(),
         account: reevalAccount({ mediaApproval: 'required' }), alias: makeAlias(), now: NOW,
       }),
@@ -2608,12 +2642,14 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     const legacy = reevalToken({ permissionTier: null });
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: legacy,
         account: reevalAccount({ openApproval: 'required' }), alias: makeAlias(), now: NOW,
       }),
     ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: legacy,
         account: reevalAccount({ openApproval: 'auto' }), alias: makeAlias(), now: NOW,
       }),
@@ -2623,6 +2659,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('narrowing the account stops a queued open-path row (writeScope mandate at claim)', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: reevalToken(),
         account: reevalAccount({ writeScope: 'mandate' }), alias: makeAlias(), now: NOW,
       }),
@@ -2637,6 +2674,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     ] as const) {
       expect(
         reevaluateOutboxAuthorization({
+          openCandidates: noCandidates,
           phase, outbox, token: reevalToken(), account, alias: makeAlias(), now: NOW,
         }),
       ).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
@@ -2646,6 +2684,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('lowering the token ceiling stops a pending open-path row at approve', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'approve', outbox: openOutbox(), token: reevalToken({ writeCeiling: 'mandate' }),
         account: reevalAccount(), alias: makeAlias(), now: NOW,
       }),
@@ -2656,6 +2695,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     for (const phase of ['approve', 'claim'] as const) {
       expect(
         reevaluateOutboxAuthorization({
+          openCandidates: noCandidates,
           phase, outbox: openOutbox({ aliasId: 'al_b', ownerApprovedAt: NOW }),
           token: reevalToken({ readAliasIds: ['al_a'] }),
           account: reevalAccount(), alias: makeAlias({ id: 'al_b' }), now: NOW,
@@ -2664,6 +2704,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     }
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox({ aliasId: 'al_a' }),
         token: reevalToken({ readAliasIds: ['al_a'] }),
         account: reevalAccount(), alias: makeAlias({ id: 'al_a' }), now: NOW,
@@ -2687,6 +2728,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     // ... and every other path, including open rows under required approval.
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'approve', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
         account: reevalAccount({ writeScope: 'none', openApproval: 'required' }),
         alias: makeAlias(), now: NOW,
@@ -2697,6 +2739,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('new blacklist denies an open-path row at re-evaluation', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox(), token: reevalToken(),
         account: reevalAccount(), alias: makeAlias(), writeBlacklisted: true, now: NOW,
       }),
@@ -2706,6 +2749,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('open-path row no longer qualifies when the profile loses mandate-scoped', () => {
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'claim', outbox: openOutbox({ aliasId: 'al_grp' }), token: reevalToken(),
         account: reevalAccount({ policyProfiles: ['group-allowlist'] }),
         alias: makeGroupAlias(), now: NOW,
@@ -2767,6 +2811,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     const account = reevalAccount({ sendQuota: { perHour: 1 } });
     const exhausted = () => ({ count: 1, distinctAliases: 1, targetAliasAlreadyCounted: true });
     const deferred = reevaluateOutboxAuthorization({
+      openCandidates: noCandidates,
       phase: 'claim', outbox: openOutbox(), token: reevalToken(), account,
       alias: makeAlias(), getAccountUsageInWindow: exhausted, now: NOW,
     });
@@ -2792,6 +2837,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     // Approve phase does not defer on quota; it moves the row to queued.
     expect(
       reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
         phase: 'approve', outbox: openOutbox({ ownerApprovedAt: NOW }), token: reevalToken(),
         account, alias: makeAlias(), getAccountUsageInWindow: exhausted, now: NOW,
       }),
@@ -2801,6 +2847,7 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
   it('claim quota getter is called excluding the row being claimed', () => {
     const seen: string[] = [];
     const res = reevaluateOutboxAuthorization({
+      openCandidates: noCandidates,
       phase: 'claim', outbox: openOutbox(), token: reevalToken(),
       account: reevalAccount({ sendQuota: { perHour: 5 } }), alias: makeAlias(),
       getAccountUsageInWindow: (windowSeconds, opts) => {

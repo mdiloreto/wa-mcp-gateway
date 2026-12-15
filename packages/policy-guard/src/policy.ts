@@ -265,6 +265,8 @@ export interface AuthorizeAgentToolInput {
 }
 
 export interface AccountUsageInWindow {
+  readonly oldestAt?: string;
+  readonly oldestClaimedAt?: string;
   readonly count: number;
   readonly distinctAliases: number;
   readonly targetAliasAlreadyCounted: boolean;
@@ -364,6 +366,10 @@ export interface ReevaluateOutboxAuthorizationInput {
   readonly alias: PolicyAliasRecord | null;
   readonly policy?: AccountPolicyConfig | null;
   readonly mandate?: Mandate | null;
+  readonly openCandidates?: {
+    readonly mandates: readonly Mandate[];
+    readonly elevationGrants: readonly ElevationGrant[];
+  };
   readonly mandateRateUsedInWindow?: number;
   readonly elevationGrant?: ElevationGrant | null;
   readonly elevationRateUsedInWindow?: number;
@@ -377,6 +383,7 @@ export type OutboxReevaluationResult =
   | {
       readonly allowed: false;
       readonly claimAction: 'skip';
+      readonly retryAtMs?: number;
       readonly retryable: true;
       readonly errorCode: 'ERR_RATE_LIMITED';
       readonly reason: string;
@@ -897,6 +904,7 @@ export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuota
         limit,
         windowSeconds,
         usedInWindow: usage.count,
+        oldestAt: usage.oldestAt,
       });
     }
   }
@@ -908,6 +916,7 @@ export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuota
         limit: distinctLimit,
         windowSeconds: 86400,
         usedInWindow: usage.distinctAliases,
+        oldestAt: usage.oldestClaimedAt,
       });
     }
   }
@@ -1450,6 +1459,21 @@ function selectActiveElevationGrant(params: {
   return { found: false, matchedErrorCode: null };
 }
 
+function coversMandateAction(
+  mandate: Mandate,
+  accountId: string,
+  tokenId: string,
+  aliasId: string | undefined,
+  action: MandateAction,
+): boolean {
+  return (
+    mandate.accountId === accountId &&
+    mandate.tokenIds.includes(tokenId) &&
+    (aliasId === undefined || mandate.aliasIds.includes(aliasId)) &&
+    mandate.actions.includes(action)
+  );
+}
+
 function selectActiveMandate(params: {
   readonly mandates: readonly Mandate[];
   readonly accountId: string;
@@ -1487,12 +1511,8 @@ function selectActiveMandate(params: {
     return candidate;
   }
 
-  const matching = mandates.filter(
-    (m) =>
-      m.accountId === accountId &&
-      m.tokenIds.includes(tokenId) &&
-      (aliasId === undefined || m.aliasIds.includes(aliasId)) &&
-      m.actions.includes(action),
+  const matching = mandates.filter((m) =>
+    coversMandateAction(m, accountId, tokenId, aliasId, action),
   );
 
   if (matching.length === 0) {
@@ -2034,8 +2054,9 @@ function failReeval(errorCode: ErrorCode, reason: string): OutboxReevaluationRes
   };
 }
 
-function deferReevalRateLimited(reason?: string): OutboxReevaluationResult {
+function deferReevalRateLimited(reason?: string, retryAtMs?: number): OutboxReevaluationResult {
   return {
+    ...(retryAtMs !== undefined && Number.isFinite(retryAtMs) ? { retryAtMs } : {}),
     allowed: false,
     claimAction: 'skip',
     retryable: true,
@@ -2318,6 +2339,31 @@ export function reevaluateOutboxAuthorization(
         'Open-path row no longer qualifies under current account axes',
       );
     }
+    // Open rows never reserved a mandate or grant budget. Rebinding here would skip that debit.
+    const candidates = input.openCandidates;
+    if (candidates === undefined) {
+      return failReeval('ERR_VALIDATION', 'Missing current authorization candidates for open row');
+    }
+    if (
+      candidates.mandates.some(
+        (m) =>
+          coversMandateAction(m, account.id, token.id, alias.id, outbox.action) &&
+          m.revokedAt === null &&
+          !isMandateExpired(m, nowMs),
+      ) ||
+      (token.permissionTier === 'L4' &&
+        selectActiveElevationGrant({
+          grants: candidates.elevationGrants,
+          accountId: account.id,
+          tokenId: token.id,
+          alias,
+          action: outbox.action,
+          nowMs,
+          accountWriteScope,
+        }).found)
+    ) {
+      return failReeval('ERR_POLICY_DENIED', 'Open row now covered by a mandate or elevation grant');
+    }
     if (token.readAliasIds != null && !token.readAliasIds.includes(alias.id)) {
       return failReeval(
         'ERR_POLICY_DENIED',
@@ -2358,8 +2404,12 @@ export function reevaluateOutboxAuthorization(
       });
     } catch (err) {
       if (err instanceof GatewayError && err.code === 'ERR_RATE_LIMITED') {
+        const { oldestAt, windowSeconds } = err.details ?? {};
         return deferReevalRateLimited(
           'Account send quota reached; deferring claim without cancelling',
+          typeof oldestAt === 'string' && typeof windowSeconds === 'number'
+            ? Date.parse(oldestAt) + windowSeconds * 1000
+            : undefined,
         );
       }
       if (err instanceof GatewayError) {
