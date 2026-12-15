@@ -1725,6 +1725,20 @@ export class BrokerCore {
       alias,
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandate,
+      ...(item.authPath === 'open'
+        ? {
+            openCandidates: {
+              mandates: this.store.mandates.listByAccount(item.accountId),
+              elevationGrants: token?.permissionTier === 'L4'
+                ? this.store.elevations.list({
+                    accountId: item.accountId,
+                    tokenId: item.tokenId,
+                    includeInactive: true,
+                  })
+                : [],
+            },
+          }
+        : {}),
       ...(mandateRateUsedInWindow !== undefined ? { mandateRateUsedInWindow } : {}),
       elevationGrant,
       ...(elevationRateUsedInWindow !== undefined ? { elevationRateUsedInWindow } : {}),
@@ -1738,6 +1752,7 @@ export class BrokerCore {
         return {
           allowed: false,
           defer: true,
+          ...(result.retryAtMs !== undefined ? { retryAtMs: result.retryAtMs } : {}),
           errorCode: result.errorCode,
           reason: result.reason,
         };
@@ -1820,6 +1835,7 @@ export class BrokerCore {
         const queuedItems = this.store.outbox.list({ status: 'queued' });
         const queuedAccountIds = new Set<string>(queuedItems.map((item) => item.accountId));
         const skippedRateLimitedIds = new Set<string>();
+        const quotaRetries = new Map<string, number>();
 
         for (const accountId of queuedAccountIds) {
           if (this.isStopped()) {
@@ -1833,7 +1849,15 @@ export class BrokerCore {
           while (!this.isStopped()) {
             const claimResult = this.store.outbox.claimNext({
               accountId,
-              reevaluate: (row) => this.reevaluateOutboxRow('claim', row),
+              reevaluate: (row) => {
+                const result = this.reevaluateOutboxRow('claim', row);
+                if (!result.allowed && result.retryAtMs !== undefined) {
+                  quotaRetries.set(row.id, result.retryAtMs);
+                } else {
+                  quotaRetries.delete(row.id);
+                }
+                return result;
+              },
             });
 
             for (const cancelled of claimResult.cancelled) {
@@ -1912,7 +1936,7 @@ export class BrokerCore {
         }
 
         if (skippedRateLimitedIds.size > 0 && !this.isStopped()) {
-          this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds);
+          this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds, quotaRetries);
         }
       } while (this.hasPendingDispatch() && !this.isStopped());
     } finally {
@@ -1922,13 +1946,32 @@ export class BrokerCore {
     return processed;
   }
 
-  private scheduleDeferredDispatchForSkipped(skippedOutboxIds: Iterable<string>): void {
+  private windowRetryDelay(expiresAtMs: number, nowMs: number): number {
+    return Math.min(
+      DEFERRED_DISPATCH_MAX_DELAY_MS,
+      Math.max(
+        DEFERRED_DISPATCH_MIN_DELAY_MS,
+        expiresAtMs - nowMs + DEFERRED_DISPATCH_WINDOW_CUSHION_MS,
+      ),
+    );
+  }
+
+  private scheduleDeferredDispatchForSkipped(
+    skippedOutboxIds: Iterable<string>,
+    quotaRetries: ReadonlyMap<string, number>,
+  ): void {
     const nowMs = Date.now();
     let earliestDelayMs: number | null = null;
 
     for (const outboxId of skippedOutboxIds) {
       const item = this.store.outbox.getById(outboxId);
       if (item?.status !== 'queued') {
+        continue;
+      }
+      const quotaRetry = quotaRetries.get(outboxId);
+      if (quotaRetry !== undefined) {
+        const delay = this.windowRetryDelay(quotaRetry, nowMs);
+        earliestDelayMs = Math.min(earliestDelayMs ?? delay, delay);
         continue;
       }
       let periodSeconds: number;
@@ -1969,13 +2012,7 @@ export class BrokerCore {
         continue;
       }
       const expiresAtMs = oldestMs + periodSeconds * 1000;
-      const candidateDelay = Math.min(
-        DEFERRED_DISPATCH_MAX_DELAY_MS,
-        Math.max(
-          DEFERRED_DISPATCH_MIN_DELAY_MS,
-          expiresAtMs - nowMs + DEFERRED_DISPATCH_WINDOW_CUSHION_MS,
-        ),
-      );
+      const candidateDelay = this.windowRetryDelay(expiresAtMs, nowMs);
       earliestDelayMs =
         earliestDelayMs === null ? candidateDelay : Math.min(earliestDelayMs, candidateDelay);
     }
@@ -6531,7 +6568,7 @@ export class BrokerCore {
         new Date(nowMs - windowSeconds * 1000).toISOString(),
         {
           ...(opts?.targetAliasId !== undefined ? { targetAliasId: opts.targetAliasId } : {}),
-          ...(excludeOutboxId !== undefined ? { excludeOutboxId } : {}),
+          ...(excludeOutboxId !== undefined ? { excludeOutboxId, atClaim: true } : {}),
         },
       );
     };

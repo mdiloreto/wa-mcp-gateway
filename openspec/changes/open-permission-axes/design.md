@@ -41,7 +41,7 @@ Alternative considered: reuse `policy.approvalDefault` for the open path. Reject
 
 On every path the L2 clamp to `pending_approval` stays. On the open path a media send with `mediaApproval = required` goes to `pending_approval`.
 
-Mandate precedence on failure: when the token holds a non-revoked, non-expired mandate that covers the alias and action but fails on budget or rate, the send returns that mandate's error and does not fall through to the open path. A revoked or expired mandate does not block the open path.
+Mandate precedence on failure: a rate-limited matching mandate denies the send. With an exhausted mandate budget, an eligible L4 elevation grant can still authorize a send that did not pin a mandate. Neither failure permits the open path. A revoked or expired mandate does not block the open path.
 
 Media staging (`evaluateMediaStagePolicy`): it denies when `account.writeScope` is `none`, and with no mandate and no grant it allows staging when the effective write scope is `known_chats` and `openApproval` is not `elevation`. Otherwise staging follows today's rules.
 
@@ -53,7 +53,7 @@ On the open path with `openApproval = auto`, a tainted token still queues, and t
 
 ### 4. Account send quota
 
-Counted from outbox rows of the account, all tokens and all paths, in rolling windows (60 s, 3600 s, 86400 s) plus distinct destination aliases in 86400 s. The accept-time check runs inside `evaluateSendPolicy`, after Layer 0, blacklist and authorization-path checks, so a denied send never returns the rate-limit error; the broker only supplies the usage getter. The check runs again at claim. A send is rejected for the distinct limit only when its target alias is not already counted in the window and the distinct count has reached `distinctRecipientsPerDay`. At accept, over quota returns the existing rate-limit error and creates no row. At claim, the row is deferred and stays `queued`, following the existing rolling-rate convention (`deferReevalRateLimited`). An empty quota means no account limit, which is today's behaviour. The `elevated`, `open-supervised` and `open` presets set `{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }`. These defaults are a judgment call against account bans; no measured threshold backs them.
+Counted from outbox rows of the account, all tokens and all paths, in rolling windows (60 s, 3600 s, 86400 s) plus distinct destination aliases in 86400 s. The accept-time check runs inside `evaluateSendPolicy`, after Layer 0, blacklist and authorization-path checks, so a denied send never returns the rate-limit error; the broker only supplies the usage getter. The check runs again at claim. A send is rejected for the distinct limit only when its target alias is not already counted in the window and the distinct count has reached `distinctRecipientsPerDay`. At accept, over quota returns the existing rate-limit error and creates no row. At acceptance, pending and queued reservations count toward distinct destinations. At claim, only destinations with an eligible claimed row count as prior contact. A queued sibling cannot authorize another row after the owner lowers the limit. Over quota at claim, the row is deferred and stays `queued`, following the existing rolling-rate convention (`deferReevalRateLimited`). An empty quota means no account limit, which is today's behaviour. The `elevated`, `open-supervised` and `open` presets set `{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }`. These defaults are a judgment call against account bans; no measured threshold backs them.
 
 The existing per-token `maxMessagesPerMinute` policy quota is unchanged.
 
@@ -61,7 +61,7 @@ The existing per-token `maxMessagesPerMinute` policy quota is unchanged.
 
 The authorization path is stored on the outbox row. Migration v6 adds `outbox.auth_path` (nullable `TEXT`, `CHECK` in `mandate | elevation | open | policy`), and send acceptance writes it. Rows created before v6 have `NULL` and keep today's re-evaluation logic. `reevaluateOutboxAuthorization` treats a row as an open-path row only when `auth_path = 'open'`. It never infers the open path from a null mandate id and a null grant id: accounts with profile `group-allowlist` and no `mandate-scoped` legitimately create rows with neither id (`policy.ts` ~1883), and those rows must keep working and must never skip the owner-approval check.
 
-For an open-path row, re-evaluation repeats step 4 with the current account axes, token ceiling and blacklist. A row that no longer qualifies is denied with an audit event. Rows are not cancelled eagerly when an axis is narrowed.
+For an open-path row, re-evaluation repeats step 4 with the current account axes, token ceiling and blacklist. It checks for a newly applicable mandate (even if its budget is exhausted) or eligible elevation grant. It cancels a stale open row because the original acceptance never reserved a budget for the new authorization. A row that no longer qualifies is denied with an audit event. Rows are not cancelled eagerly when an axis is narrowed.
 
 `account.writeScope = none` is checked near the top of `reevaluateOutboxAuthorization`, next to the read-only profile check. It denies rows of every path at approve and claim, including queued rows backed by a mandate.
 

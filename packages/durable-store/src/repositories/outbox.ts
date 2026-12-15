@@ -235,12 +235,15 @@ export class OutboxRepository {
   ): AccountUsageInWindow {
     const exclude = opts?.excludeOutboxId ?? null;
     const targetAliasId = opts?.targetAliasId ?? null;
+    // Queued reservations count at acceptance. At claim only a claimed row proves prior contact.
+    const atClaim = opts?.atClaim === true ? 1 : 0;
     const row = this.database.db
       .prepare(
         `SELECT
            COUNT(*) AS cnt,
-           COUNT(DISTINCT alias_id) AS distinct_aliases,
-           COALESCE(SUM(CASE WHEN ? IS NOT NULL AND alias_id = ? THEN 1 ELSE 0 END), 0) AS target_count
+           MIN(COALESCE(claimed_at, created_at)) AS oldest_at,
+           COUNT(DISTINCT alias_id) FILTER (WHERE ? = 0 OR claimed_at IS NOT NULL) AS distinct_aliases,
+           COUNT(*) FILTER (WHERE alias_id = ? AND (? = 0 OR claimed_at IS NOT NULL)) AS target_count
          FROM outbox
          WHERE account_id = ?
            AND COALESCE(claimed_at, created_at) > ?
@@ -248,10 +251,11 @@ export class OutboxRepository {
            AND status NOT IN ('cancelled', 'failed_prewrite')
            AND (? IS NULL OR id != ?)`,
       )
-      .get(targetAliasId, targetAliasId, accountId, windowStartIso, exclude, exclude) as
-      | { cnt: number; distinct_aliases: number; target_count: number }
+      .get(atClaim, targetAliasId, atClaim, accountId, windowStartIso, exclude, exclude) as
+      | { cnt: number; oldest_at: string | null; distinct_aliases: number; target_count: number }
       | undefined;
     return {
+      ...(atClaim && row?.oldest_at != null ? { oldestAt: row.oldest_at } : {}),
       count: row?.cnt ?? 0,
       distinctAliases: row?.distinct_aliases ?? 0,
       targetAliasAlreadyCounted: (row?.target_count ?? 0) > 0,

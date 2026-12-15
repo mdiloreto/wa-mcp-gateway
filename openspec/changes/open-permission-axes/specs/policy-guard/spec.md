@@ -78,11 +78,11 @@ The existing profile checks MUST run first and stay unchanged: a `read-only` pro
 
 ### Requirement: Exhausted active mandate does not fall through to the open path
 
-When the token holds a non-revoked, non-expired mandate that covers the alias and action but fails on budget or rate, the send MUST return that mandate's error and MUST NOT fall through to the open path. A revoked or expired mandate MUST NOT block the open path.
+A non-revoked, non-expired mandate covering the alias and action MUST block the open path even if its budget or rate limit is exhausted. A rate-limited mandate MUST deny the send. With an exhausted mandate budget the send MUST return the budget error unless an eligible L4 elevation grant authorizes the send and the caller did not pin a mandate. A revoked or expired mandate MUST NOT block the open path.
 
 #### Scenario: Exhausted mandate does not fall through to the open path
 
-- **WHEN** an opted-in token holds a non-revoked, non-expired mandate for the alias whose budget is exhausted, on an open account
+- **WHEN** an opted-in token holds a non-revoked, non-expired mandate for the alias whose budget is exhausted, with no eligible elevation grant, on an open account
 - **THEN** the send is rejected with `ERR_MANDATE_BUDGET_EXCEEDED`
 
 #### Scenario: Rate-limited mandate does not fall through to the open path
@@ -236,9 +236,25 @@ For an open-path row, re-evaluation at approval and at claim MUST repeat the ope
 - **WHEN** an open-path row is `pending_approval`, and the token's `writeCeiling` is lowered to `mandate` before approval
 - **THEN** approval re-evaluation denies the row
 
+### Requirement: New mandates and grants invalidate stale open rows
+
+A matching active mandate, including one with no remaining budget, or an eligible L4 elevation grant MUST invalidate the open row at either check. The broker MUST cancel and audit the row without rebinding it or spending the new budget.
+
+#### Scenario: A new mandate requires approval for a queued send
+
+- **WHEN** an automatic open row is queued and the owner creates a matching required mandate before claim
+- **THEN** the broker cancels and audits the original row without sending it
+
 ### Requirement: Send-quota exhaustion at claim defers the row
 
 If the account's `sendQuota` is exhausted at claim, the row MUST be skipped and left `queued`, not denied.
+
+At claim, the distinct recipient check MUST consider only previously claimed destinations. The broker SHOULD schedule the next check from the limiting rolling window.
+
+#### Scenario: A queued sibling is not prior contact
+
+- **WHEN** a message to A was claimed today and two messages to B are queued when the distinct limit drops to one
+- **THEN** both B messages remain queued until the window permits B
 
 #### Scenario: Quota exhausted at claim defers the row
 
