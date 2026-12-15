@@ -773,6 +773,10 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       ALTER TABLE messages ADD COLUMN full_only INTEGER NOT NULL DEFAULT 0 CHECK (full_only IN (0, 1));
       CREATE INDEX idx_messages_chat_time ON messages (account_id, alias_id, timestamp, account_seq);
       CREATE INDEX idx_messages_account_time ON messages (account_id, timestamp, account_seq);
+      CREATE INDEX idx_messages_rolling ON messages (
+        account_id, alias_id, history ASC, CASE WHEN history = 1 THEN timestamp END DESC, account_seq DESC
+      ) WHERE history = 0 OR full_only = 0;
+      CREATE INDEX idx_messages_live_seq ON messages (account_id, account_seq) WHERE history = 0;
 
       -- messages has a TEXT primary key. Give FTS stable integer keys across VACUUM and backups.
       CREATE TABLE message_search_keys (

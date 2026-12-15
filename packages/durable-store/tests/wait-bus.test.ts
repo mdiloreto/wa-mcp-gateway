@@ -97,6 +97,59 @@ describe('Messages repository & reactive MessageWaitBus', () => {
     }
   });
 
+  it('keeps authorized full history outside the rolling cap and respects downgrade and purge', async () => {
+    const store = createTestStore({ maxMessagesPerChat: 2 });
+    try {
+      const accountId = 'acc_1';
+      const aliasId = 'als_1';
+      const base = {
+        accountId, aliasId, direction: 'inbound' as const,
+        fields: sanitizeUntrustedInboundFields({ text: 'live' }),
+        timestamp: '2026-06-01T00:00:00.000Z',
+        now: '2026-06-01T00:00:00.000Z',
+      };
+      const archive = {
+        ...base, history: true, fullOnly: true, timestamp: '2001-01-01T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'archive' }),
+      };
+      expect(() => store.messages.append({ ...archive, messageId: 'unapproved' })).toThrow();
+      store.accounts.update(accountId, { readMode: 'full' });
+      const first = store.messages.append({ ...base, messageId: 'first' });
+      for (let i = 0; i < 5; i++) {
+        expect(store.messages.append({ ...archive, messageId: `old_${i}` }).inserted).toBe(true);
+      }
+      expect(store.messages.append({ ...archive, messageId: 'old_0' }).inserted).toBe(false);
+      expect(store.messages.purgeOlderThan('2026-01-01T00:00:00.000Z', accountId)).toBe(0);
+      expect(store.messages.getByMessageId(accountId, 'first')).not.toBeNull();
+      expect(store.messages.append({ ...base, messageId: 'legacy', history: true }).inserted).toBe(true);
+      expect(store.messages.append({ ...base, messageId: 'over', history: true }).inserted).toBe(false);
+      const waiting = store.waitBus.waitForMessages({
+        accountId, tokenId: 'tok', cursor: first.record.cursor, timeoutMs: 1000,
+      });
+      store.messages.append({ ...base, messageId: 'second' });
+      const result = await waiting;
+      expect(result.messages.map(m => m.messageId)).toEqual(['second']);
+      expect(result.cursorExpired).toBe(false);
+      expect(store.messages.getByMessageId(accountId, 'legacy')).toBeNull();
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toHaveLength(5);
+
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      store.messages.append({ ...base, messageId: 'third' });
+      expect(store.messages.getAliasPruneWatermark(accountId, aliasId)).toBe(first.record.seq);
+      expect(store.messages.list({ accountId }).messages.map(m => m.messageId)).toEqual(['second', 'third']);
+      expect(store.messages.getByMessageId(accountId, 'old_0')).toBeNull();
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toEqual([]);
+
+      store.accounts.update(accountId, { readMode: 'full' });
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toHaveLength(5);
+      expect(store.messages.purgeForBlacklist(accountId, { aliasIds: [aliasId] })).toBe(7);
+      expect(store.database.db.prepare('SELECT count(*) AS n FROM message_search').get()?.n).toBe(0);
+      expect(store.database.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   it('pages timestamp ties backwards with opaque, account-bound cursors and literal FTS', () => {
     const store = createTestStore();
     try {

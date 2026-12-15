@@ -1112,10 +1112,17 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
     }
     const bulk = { accountId: 'acc_1', countPerChat: 500 };
     expect(OwnerBulkBackfillBodySchema.parse(bulk)).toEqual(bulk);
+    const all = { accountId: 'acc_1', allAvailable: true };
+    expect(OwnerBulkBackfillBodySchema.parse(all)).toEqual(all);
+    expect(OwnerBulkBackfillBodySchema.safeParse({ ...all, countPerChat: 1 }).success).toBe(false);
+    expect(OwnerBulkBackfillBodySchema.safeParse({ ...all, allAvailable: 'yes' }).success).toBe(false);
     for (const countPerChat of [0, 501, 0.5]) {
       expect(OwnerBulkBackfillBodySchema.safeParse({ ...bulk, countPerChat }).success).toBe(false);
     }
-    const result = { accountId: 'acc_1', chats: 1, received: 5, timedOut: 0, failed: 0, skipped: 0 };
+    const result = {
+      accountId: 'acc_1', chats: 1, received: 5, timedOut: 0, failed: 0, skipped: 0, incomplete: 1,
+    };
+    expect(OwnerBulkBackfillResponseSchema.safeParse({ ...result, incomplete: -1 }).success).toBe(false);
     expect(OwnerBulkBackfillResponseSchema.parse(result)).toEqual(result);
     expect(OwnerBulkBackfillResponseSchema.safeParse({ ...result, failed: -1 }).success).toBe(false);
   });

@@ -31,6 +31,50 @@ afterEach(() => {
 });
 
 describe('V1.3 durable-store repositories', () => {
+  it('isolates read-only sync aliases from ordinary inbound quotas and hides rows on downgrade', () => {
+    const store = createStore('wa-ds-sync-');
+    try {
+      const accountId = 'acc_1';
+      const now = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({ id: accountId, displayName: 'Personal', readMode: 'all_except_blacklist' });
+      const input = {
+        accountId, now, source: 'auto' as const, type: 'dm' as const,
+        alias: 'auto_sync_abcdef123456', jid: '15550001234@s.whatsapp.net', displayName: 'Sync',
+      };
+      expect(() => store.aliases.create(input)).toThrow(GatewayError);
+      store.accounts.update(accountId, { readMode: 'full' });
+      for (const alias of ['auto_sync_ab', 'Auto_Sync_abcdef123456', 'auto_sync_ABCDEF123456']) {
+        expect(() => store.aliases.create({ ...input, alias })).toThrow(GatewayError);
+      }
+      expect(() => store.aliases.create({ ...input, source: 'owner' })).toThrow(GatewayError);
+      expect(() => store.aliases.create({ ...input, allowlisted: true })).toThrow(GatewayError);
+      const sync = store.aliases.create(input);
+      const ordinary = store.aliases.create({
+        ...input, alias: 'auto_abcdef123456', jid: '15550004321@s.whatsapp.net',
+      });
+      expect(() => store.aliases.update(ordinary.id, { alias: 'auto_sync_000000000000' })).toThrow();
+      expect(() => store.aliases.update(sync.id, { alias: 'auto_000000000000' })).toThrow();
+      expect(() => store.aliases.update(sync.id, { allowlisted: true })).toThrow();
+      expect(store.aliases.countAutoByAccount(accountId)).toBe(1);
+      expect(store.aliases.countAutoCreatedSince(accountId, now)).toBe(1);
+      expect(store.aliases.listFullSyncAliasIds(accountId)).toEqual(new Set([sync.id]));
+      expect(store.aliases.listByAccount(accountId)).toHaveLength(2);
+      const message = {
+        accountId, aliasId: sync.id, messageId: 'msg_sync', direction: 'inbound' as const,
+        timestamp: now, fields: sanitizeUntrustedInboundFields({ text: 'private' }),
+      };
+      store.messages.append(message);
+      expect(store.messages.getByMessageId(accountId, message.messageId)).not.toBeNull();
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      expect(store.messages.getByMessageId(accountId, message.messageId)).toBeNull();
+      expect(() => store.messages.append({ ...message, messageId: 'late' })).toThrow(GatewayError);
+      expect(store.aliases.listFullSyncAliasIds(accountId)).toEqual(new Set([sync.id]));
+      expect(store.aliases.getByName(accountId, sync.alias)?.id).toBe(sync.id);
+    } finally {
+      store.close();
+    }
+  });
+
   it('persists BrokerKeysRepository keys idempotently as 256-bit hex secrets', () => {
     const store = createStore('wa-ds-v13-keys-');
     try {

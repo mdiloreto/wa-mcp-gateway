@@ -298,6 +298,13 @@ export type AliasSource = z.infer<typeof AliasSourceSchema>;
 export const DEFAULT_ALIAS_SOURCE: AliasSource = 'owner';
 
 export const AUTO_ALIAS_PREFIX = 'auto_';
+export const FULL_SYNC_ALIAS_PREFIX = 'auto_sync_';
+
+export function isFullSyncAlias(alias: string): boolean {
+  return alias.startsWith(FULL_SYNC_ALIAS_PREFIX) &&
+    /^[0-9a-f]{12}$/.test(alias.slice(FULL_SYNC_ALIAS_PREFIX.length));
+}
+
 export const MAX_AUTO_ALIASES_PER_ACCOUNT = 500;
 export const MAX_AUTO_ALIASES_PER_HOUR = 50;
 
@@ -1283,7 +1290,10 @@ export const MAX_BULK_BACKFILL_COUNT_PER_CHAT = 500;
 export const OwnerBulkBackfillBodySchema = z.strictObject({
   accountId: z.string().min(1),
   countPerChat: z.number().int().min(1).max(MAX_BULK_BACKFILL_COUNT_PER_CHAT).optional(),
+  allAvailable: z.boolean().optional(),
   stepUp: OwnerStepUpCredentialSchema.optional(),
+}).refine(body => body.allAvailable === undefined || body.countPerChat === undefined, {
+  message: 'Specify either allAvailable or countPerChat',
 });
 export type OwnerBulkBackfillBody = z.infer<typeof OwnerBulkBackfillBodySchema>;
 
@@ -1293,6 +1303,7 @@ export const OwnerBulkBackfillResponseSchema = z.strictObject({
   received: z.number().int().nonnegative(),
   timedOut: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),
+  incomplete: z.number().int().nonnegative(),
   skipped: z.number().int().nonnegative(),
 });
 export type OwnerBulkBackfillResponse = z.infer<typeof OwnerBulkBackfillResponseSchema>;

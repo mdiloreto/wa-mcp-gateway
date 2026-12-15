@@ -3,10 +3,12 @@ import {
   AliasSourceSchema,
   AliasTypeSchema,
   DEFAULT_ALIAS_SOURCE,
+  FULL_SYNC_ALIAS_PREFIX,
   GatewayError,
   MandateApprovalModeSchema,
   PolicyProfileSchema,
   getJidKind,
+  isFullSyncAlias,
   isSelfChatJid,
   normalizeJid,
   type AliasSource,
@@ -23,6 +25,8 @@ import type {
   ResolveAliasByJidsResult,
   UpdateAliasInput,
 } from '../types.js';
+
+const FULL_SYNC_ALIAS_GLOB = FULL_SYNC_ALIAS_PREFIX + '[0-9a-f]'.repeat(12);
 
 interface AliasRow {
   readonly alias_id: string;
@@ -321,6 +325,17 @@ export class AliasesRepository {
 
     return this.database.transaction(() => {
       this.assertJidsAllowedForAccount(input.accountId, normalizedJid, normalizedAltJids);
+      if (input.alias.trim().toLowerCase().startsWith(FULL_SYNC_ALIAS_PREFIX)) {
+        if (!isFullSyncAlias(input.alias) || input.allowlisted) {
+          throw new GatewayError('ERR_VALIDATION', 'Invalid full-sync alias');
+        }
+        const account = this.database.db
+          .prepare("SELECT 1 FROM accounts WHERE id = ? AND read_mode = 'full'")
+          .get(input.accountId);
+        if (account === undefined) {
+          throw new GatewayError('ERR_POLICY_DENIED', 'Sync aliases require full read mode');
+        }
+      }
 
       const duplicate = this.database.db
         .prepare('SELECT alias_id FROM aliases WHERE account_id = ? AND alias_name = ?')
@@ -498,19 +513,30 @@ export class AliasesRepository {
     return rows.map(mapRowToAlias);
   }
 
+  public listFullSyncAliasIds(accountId: string): Set<string> {
+    const rows = this.database.db
+      .prepare(
+        "SELECT alias_id FROM aliases WHERE account_id = ? AND source = 'auto' AND alias_name GLOB ?",
+      )
+      .all(accountId, FULL_SYNC_ALIAS_GLOB) as { alias_id: string }[];
+    return new Set(rows.map(row => row.alias_id));
+  }
+
   public countAutoByAccount(accountId: string): number {
     const row = this.database.db
-      .prepare("SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto'")
-      .get(accountId) as { cnt: number } | undefined;
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto' AND alias_name NOT GLOB ?",
+      )
+      .get(accountId, FULL_SYNC_ALIAS_GLOB) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
   }
 
   public countAutoCreatedSince(accountId: string, sinceIso: string): number {
     const row = this.database.db
       .prepare(
-        "SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto' AND created_at >= ?",
+        "SELECT COUNT(*) AS cnt FROM aliases WHERE account_id = ? AND source = 'auto' AND created_at >= ? AND alias_name NOT GLOB ?",
       )
-      .get(accountId, sinceIso) as { cnt: number } | undefined;
+      .get(accountId, sinceIso, FULL_SYNC_ALIAS_GLOB) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
   }
 
@@ -582,6 +608,13 @@ export class AliasesRepository {
       this.assertJidsAllowedForAccount(current.accountId, nextJid, nextAltJids);
 
       const nextAliasName = input.alias ?? current.alias;
+      if (
+        nextSource === 'auto' &&
+        (isFullSyncAlias(current.alias) || nextAliasName.trim().toLowerCase().startsWith(FULL_SYNC_ALIAS_PREFIX)) &&
+        (nextAliasName !== current.alias || input.allowlisted)
+      ) {
+        throw new GatewayError('ERR_VALIDATION', 'Sync aliases cannot be renamed or allowlisted without promotion');
+      }
       if (nextSource === 'owner' && nextAliasName.trim().toLowerCase().startsWith(AUTO_ALIAS_PREFIX)) {
         throw new GatewayError(
           'ERR_VALIDATION',

@@ -6,6 +6,7 @@ import {
   MessageOriginSchema,
   UntrustedInboundFieldsSchema,
   UntrustedMenuOptionsSchema,
+  isFullSyncAlias,
   normalizeJid,
   sanitizeMenuOptions,
   type UntrustedInboundFields,
@@ -340,7 +341,7 @@ export class MessagesRepository {
 
   /**
    * Appends a sanitized message with a strictly monotonic per-account sequence number,
-   * enforces the bounded per-chat retention cap (updating prune watermarks + min_retained_seq),
+   * limits the rolling buffer separately from owner-authorized full history,
    * and notifies reactive waiters AFTER commit.
    */
   public append(input: AppendMessageInput & { readonly history?: false }): AppendResult;
@@ -365,6 +366,26 @@ export class MessagesRepository {
     const now = input.now ?? new Date().toISOString();
 
     const outcome = this.database.transaction<HistoryAppendResult>(() => {
+      const account = this.database.db
+        .prepare(
+          `SELECT a.read_mode, al.alias_name FROM accounts a
+           LEFT JOIN aliases al ON al.account_id = a.id AND al.alias_id = ? AND al.source = 'auto'
+           WHERE a.id = ?`,
+        )
+        .get(input.aliasId, input.accountId) as {
+        read_mode: string;
+        alias_name: string | null;
+      } | undefined;
+      if (account === undefined) {
+        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+      }
+
+      const fullOnly = input.fullOnly === true ||
+        (account.alias_name !== null && isFullSyncAlias(account.alias_name));
+      if (fullOnly && account.read_mode !== 'full') {
+        throw new GatewayError('ERR_POLICY_DENIED', 'Message requires full read mode');
+      }
+
       const existing = this.database.db
         .prepare('SELECT * FROM messages WHERE account_id = ? AND message_id = ?')
         .get(input.accountId, input.messageId) as MessageRow | undefined;
@@ -376,21 +397,14 @@ export class MessagesRepository {
         };
       }
 
-      const accountExists = this.database.db
-        .prepare('SELECT read_mode FROM accounts WHERE id = ?')
-        .get(input.accountId) as { read_mode: string } | undefined;
-      if (accountExists === undefined) {
-        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
-      }
-
-      if (input.fullOnly && accountExists.read_mode !== 'full') {
-        throw new GatewayError('ERR_POLICY_DENIED', 'Message requires full read mode');
-      }
-
-      // Backfill only uses free slots. It cannot evict a row or advance the cursor at capacity.
-      if (input.history) {
+      // Only full-mode imports have a separate archive. Legacy history uses free rolling slots.
+      if (input.history && !fullOnly) {
         const full = this.database.db
-          .prepare('SELECT 1 FROM messages WHERE account_id = ? AND alias_id = ? LIMIT 1 OFFSET ?')
+          .prepare(
+            `SELECT 1 FROM messages
+             WHERE account_id = ? AND alias_id = ? AND (history = 0 OR full_only = 0)
+             LIMIT 1 OFFSET ?`,
+          )
           .get(input.accountId, input.aliasId, this.maxMessagesPerChat - 1);
         if (full !== undefined) {
           return { inserted: false, record: null };
@@ -443,7 +457,7 @@ export class MessagesRepository {
           validatedMenuOptions !== null ? JSON.stringify(validatedMenuOptions) : null,
           now,
           input.history ? 1 : 0,
-          input.fullOnly ? 1 : 0,
+          fullOnly ? 1 : 0,
         );
 
       // Only live appends enforce the existing cap. Preserve live sequence order and
@@ -452,7 +466,7 @@ export class MessagesRepository {
         const excess = this.database.db
           .prepare(
             `SELECT id, account_seq, history FROM messages
-             WHERE account_id = ? AND alias_id = ?
+             WHERE account_id = ? AND alias_id = ? AND (history = 0 OR full_only = 0)
              ORDER BY history ASC, CASE WHEN history = 1 THEN timestamp END DESC, account_seq DESC
              LIMIT -1 OFFSET ?`,
           )
