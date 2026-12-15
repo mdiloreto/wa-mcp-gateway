@@ -646,6 +646,7 @@ export interface CountAccountUsageOptions {
 
 export interface AccountUsageInWindow {
   readonly oldestAt?: string;
+  readonly oldestClaimedAt?: string;
   readonly count: number;
   readonly distinctAliases: number;
   readonly targetAliasAlreadyCounted: boolean;

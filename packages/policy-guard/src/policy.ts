@@ -266,6 +266,7 @@ export interface AuthorizeAgentToolInput {
 
 export interface AccountUsageInWindow {
   readonly oldestAt?: string;
+  readonly oldestClaimedAt?: string;
   readonly count: number;
   readonly distinctAliases: number;
   readonly targetAliasAlreadyCounted: boolean;
@@ -915,7 +916,7 @@ export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuota
         limit: distinctLimit,
         windowSeconds: 86400,
         usedInWindow: usage.distinctAliases,
-        oldestAt: usage.oldestAt,
+        oldestAt: usage.oldestClaimedAt,
       });
     }
   }

@@ -242,6 +242,7 @@ export class OutboxRepository {
         `SELECT
            COUNT(*) AS cnt,
            MIN(COALESCE(claimed_at, created_at)) AS oldest_at,
+           MIN(claimed_at) AS oldest_claimed_at,
            COUNT(DISTINCT alias_id) FILTER (WHERE ? = 0 OR claimed_at IS NOT NULL) AS distinct_aliases,
            COUNT(*) FILTER (WHERE alias_id = ? AND (? = 0 OR claimed_at IS NOT NULL)) AS target_count
          FROM outbox
@@ -252,10 +253,17 @@ export class OutboxRepository {
            AND (? IS NULL OR id != ?)`,
       )
       .get(atClaim, targetAliasId, atClaim, accountId, windowStartIso, exclude, exclude) as
-      | { cnt: number; oldest_at: string | null; distinct_aliases: number; target_count: number }
+      | {
+          cnt: number;
+          oldest_at: string | null;
+          oldest_claimed_at: string | null;
+          distinct_aliases: number;
+          target_count: number;
+        }
       | undefined;
     return {
       ...(atClaim && row?.oldest_at != null ? { oldestAt: row.oldest_at } : {}),
+      ...(atClaim && row?.oldest_claimed_at != null ? { oldestClaimedAt: row.oldest_claimed_at } : {}),
       count: row?.cnt ?? 0,
       distinctAliases: row?.distinct_aliases ?? 0,
       targetAliasAlreadyCounted: (row?.target_count ?? 0) > 0,
