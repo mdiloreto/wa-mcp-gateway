@@ -205,6 +205,61 @@ describe('Broker Agent HTTP API v1', () => {
     };
   }
 
+  it('scopes full history, names and own messages to the current read mode including in-flight media', async () => {
+    const { harness: h, fullToken, fullTokenId, slot1 } = await setupAgentWorld();
+    const accountId = 'acct-1';
+    const remoteJid = '15558889999@s.whatsapp.net';
+    const stamp = new Date().toISOString();
+    const token = h.broker.store.tokens.getById(fullTokenId)!;
+    h.broker.store.accounts.update(accountId, { lidJid: '99999@lid', readMode: 'full' });
+    h.broker.core.handleTransportEvent('slot-1', {
+      type: 'event', slotId: 'slot-1', event: 'knownChats', timestamp: stamp,
+      payload: { chats: [
+        { jid: remoteJid, chatType: 'dm', displayName: 'Known contact' },
+        { jid: '15550001111@s.whatsapp.net', chatType: 'dm', displayName: 'Self' },
+        { jid: '15550003333@s.whatsapp.net', chatType: 'dm', displayName: '15550003333@s.whatsapp.net' },
+      ] },
+    });
+    const aliases = h.broker.core.agentListAliases(token, accountId).aliases;
+    const known = aliases.find(a => a.untrustedName?.value === 'Known contact');
+    expect(aliases.filter(a => a.source === 'auto')).toHaveLength(2);
+    expect(known?.untrustedName?.untrusted).toBe(true);
+    expect(known?.displayName).toMatch(/^auto_sync_/);
+    expect(JSON.stringify(aliases)).not.toContain('@s.whatsapp.net');
+    expect(h.broker.core.agentListAliases({ ...token, identityAliasIds: [] }, accountId)
+      .aliases.every(a => !a.untrustedName)).toBe(true);
+    for (const [messageId, history] of [['old', true], ['own', false]] as const) {
+      h.broker.core.handleTransportEvent('slot-1', {
+        type: 'event', slotId: 'slot-1', event: 'inboundMessage', timestamp: stamp,
+        payload: {
+          messageId, remoteJid, fromMe: true, history, timestamp: stamp,
+          fields: sanitizeUntrustedInboundFields({ text: 'needle' }),
+          hasMedia: true, mediaMimeType: 'image/png',
+        },
+      });
+    }
+
+    const path = AGENT_API_V1_PATHS.messagesList + '?accountId=acct-1&search=needle&order=backward&limit=1';
+    const first = await agentFetch(h.baseUrl, 'GET', path, fullToken);
+    expect(first).toMatchObject({ status: 200, body: { messages: [{ messageId: 'own', direction: 'outbound' }] } });
+    const cursor = (first.body as { nextCursor: string }).nextCursor;
+    const second = await agentFetch(h.baseUrl, 'GET', path + '&cursor=' + cursor, fullToken);
+    expect(second.body).toMatchObject({ messages: [{ messageId: 'old', history: true }], nextCursor: null });
+    expect(h.broker.core.agentListMessages({ ...token, readAliasIds: [] }, {
+      accountId, cursor, search: 'needle',
+    }).messages).toEqual([]);
+
+    slot1.handlers.onDownloadMedia = () => {
+      h.broker.core.ownerUpdateAccount({ accountId, readMode: 'all_except_blacklist', stepUp: undefined });
+      return { bytes: createValidPngBytes(100), mimeType: 'image/png', fileName: 'image.png' };
+    };
+    await expect(h.broker.core.agentDownloadMedia(token, { accountId, messageId: 'own' }))
+      .rejects.toMatchObject({ code: 'ERR_NOT_FOUND' });
+    expect(h.broker.core.agentListAliases(token, accountId).aliases).toHaveLength(1);
+    expect(h.broker.core.agentListMessages(token, { accountId }).messages).toEqual([]);
+    expect((await agentFetch(h.baseUrl, 'GET', path, fullToken)).status).toBe(403);
+  });
+
   it('streams large inbound Ogg notes over slot RPC and rechecks the returned MIME', async () => {
     const limits = new Map<string, number>();
     const { harness: h, slot1, fullToken } = await setupAgentWorld(({ messageId, maxBytes }) => {

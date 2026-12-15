@@ -456,6 +456,7 @@ const OP_SUMMARY_FIELDS: Readonly<Record<string, readonly string[]>> = {
   'alias:remove': ['aliasId'],
   'group:create': ['allowlisted', 'accountId', 'subject', 'alias', 'participants'],
   'chat:backfill': ['count', 'accountId', 'alias'],
+  'chat:backfill-all': ['accountId', 'allAvailable', 'countPerChat'],
   'outbox:approve': ['payloadSha256', 'action', 'outboxId', 'aliasId'],
   'outbox:resolve': ['status', 'outboxId'],
   'blacklist:add': ['purge', 'scope', 'accountId', 'tokenId', 'aliasId', 'jids', 'reason'],

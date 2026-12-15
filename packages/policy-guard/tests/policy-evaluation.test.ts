@@ -2008,6 +2008,26 @@ describe('Policy Guard open-permission-axes: effective scope and open send path'
     };
   }
 
+  it('never turns history discovery into an open or broadly elevated write destination', () => {
+    const account = makeOpenAccount({ readMode: 'full' });
+    const alias = makeAlias({ alias: 'auto_sync_abcdef012345', source: 'auto' });
+    const token = makeOpenToken();
+    const input = { token, accountId: account.id, account, alias, mandates: [], now: NOW };
+    for (const action of ['send:text', 'send:media'] as const) {
+      expect(() => evaluateSendPolicy({ ...input, action })).toThrow();
+      expect(() => evaluateSendPolicy({
+        ...input, action,
+        elevationGrants: [makeOpenGrant({ targetMode: 'all_except_blacklist', aliasIds: [] })],
+      })).toThrow();
+    }
+    expect(evaluateSendPolicy({
+      ...input, action: 'send:text', elevationGrants: [makeOpenGrant()],
+    })).toMatchObject({ authPath: 'elevation', initialStatus: 'pending_approval' });
+    expect(evaluateSendPolicy({
+      ...input, action: 'send:text', mandates: [makeMandate()],
+    })).toMatchObject({ authPath: 'mandate' });
+  });
+
   it('resolveEffectiveWriteScope is the narrower of account and ceiling with narrow defaults', () => {
     expect(resolveEffectiveWriteScope({}, {})).toBe('mandate');
     expect(resolveEffectiveWriteScope(null, null)).toBe('mandate');

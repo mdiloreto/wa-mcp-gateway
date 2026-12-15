@@ -6,6 +6,7 @@ import {
   generateTotpCode,
   generateTotpSecret,
 } from '@wa-mcp-gateway/policy-guard';
+import { sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BATCH_OPERATION_PARAM_SCHEMAS, OWNER_GATED_ROUTE_BODY_SCHEMAS } from '../src/index.js';
 import {
@@ -1532,6 +1533,88 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(offlineRes.status).toBe(503);
     expect((offlineRes.body as { code: string }).code).toBe('ERR_SLOT_OFFLINE');
     expect(h.broker.store.aliases.getByName('acct_bot', 'alias_offline_group')).toBeNull();
+  });
+
+  it('binds full mode and all-available history separately, pages serially, and stops on downgrade', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    const accountId = 'acct_full';
+    const remoteJid = '15559990001@s.whatsapp.net';
+    let page = 0;
+    const slot = await h.connectSlot('slot-1', {
+      onFetchHistory: ({ count }) => {
+        page++;
+        if (page === 3) {
+          return { received: 0, timedOut: false };
+        }
+        const timestamp = new Date(Date.UTC(2025, 0, 5 - page)).toISOString();
+        h.broker.core.handleTransportEvent('slot-1', {
+          type: 'event', slotId: 'slot-1', event: 'inboundMessage', timestamp,
+          payload: {
+            messageId: 'page-' + page, remoteJid, fromMe: page === 1, history: true,
+            timestamp, hasMedia: false, fields: sanitizeUntrustedInboundFields({ text: 'import' }),
+          },
+        });
+        return {
+          received: count, timedOut: false,
+          oldest: { messageId: 'page-' + page, fromMe: page === 1, timestampMs: Date.parse(timestamp) },
+        };
+      },
+    });
+    h.broker.core.ownerAddAccount({
+      id: accountId, displayName: 'Full', slotId: 'slot-1',
+      pnJid: '15550001001@s.whatsapp.net', lidJid: '1001001001@lid',
+    });
+    h.broker.store.accounts.update(accountId, { status: 'connected' });
+    h.broker.store.knownChats.upsertBatch(accountId, [
+      { jid: remoteJid, chatType: 'dm', displayName: 'Known' },
+    ]);
+    const accountUrl = '/owner/accounts/' + accountId;
+    const path = '/owner/chats/backfill-all';
+    const full = { accountId, readMode: 'full' };
+    const all = { accountId, allAvailable: true };
+    const run = async () => ownerUnixRequest(h.socketPath, 'POST', path, {
+      ...all, stepUp: await createStepUpCred(h.socketPath, 'chat:backfill-all', all),
+    });
+    expect((await ownerUnixRequest(h.socketPath, 'PATCH', accountUrl, { readMode: 'full' })).status).toBe(403);
+    expect((await run()).status).toBe(403);
+    expect((await ownerUnixRequest(h.socketPath, 'PATCH', accountUrl, {
+      readMode: 'full', stepUp: await createStepUpCred(h.socketPath, 'account:update', full),
+    })).status).toBe(200);
+    expect(h.broker.store.aliases.listByAccount(accountId)[0]?.alias).toMatch(/^auto_sync_/);
+    expect((await ownerUnixRequest(h.socketPath, 'POST', path, all)).status).toBe(403);
+    expect((await ownerUnixRequest(h.socketPath, 'POST', path, { ...all, countPerChat: 1 })).status).toBe(400);
+    expect(slot.fetchedHistories).toHaveLength(0);
+    const result = await run();
+    expect(result).toMatchObject({ status: 200, body: {
+      accountId, chats: 1, received: 400, failed: 0, skipped: 0, incomplete: 0, timedOut: 0,
+    } });
+    expect(slot.fetchedHistories.map(p => p.count)).toEqual([200, 200, 200]);
+    expect(slot.fetchedHistories[1]?.anchor).toMatchObject({ messageId: 'page-1', fromMe: true });
+    expect(slot.fetchedHistories[2]?.anchor.messageId).toBe('page-2');
+    expect(h.broker.store.messages.list({ accountId }).messages).toHaveLength(2);
+    expect(h.broker.store.messages.listAfterSeq(accountId, 0, { liveOnly: true })).toEqual([]);
+    const audit = h.broker.store.audit.list({ accountId, eventType: 'chat_history_import_progress' });
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit)).not.toContain(remoteJid);
+
+    slot.handlers.onFetchHistory = () => ({
+      received: 200, timedOut: false,
+      oldest: { messageId: 'page-1', fromMe: true, timestampMs: Date.UTC(2025, 0, 4) },
+    });
+    expect((await run()).body).toMatchObject({ incomplete: 1 });
+    expect(slot.fetchedHistories[3]?.anchor.messageId).not.toBe('page-2');
+    expect(slot.fetchedHistories[4]?.anchor.messageId).toBe('page-1');
+    slot.handlers.onFetchHistory = () => ({ received: 0, timedOut: true });
+    expect((await run()).body).toMatchObject({ timedOut: 1 });
+    expect(slot.fetchedHistories.at(-1)?.anchor.messageId).toBe('page-1');
+    slot.handlers.onFetchHistory = () => {
+      h.broker.core.ownerUpdateAccount({ accountId, readMode: 'all_except_blacklist', stepUp: undefined });
+      return { received: 10, timedOut: false };
+    };
+    expect((await run()).status).toBe(403);
+    expect(h.broker.store.messages.list({ accountId }).messages).toEqual([]);
+    expect(slot.fetchedHistories).toHaveLength(8);
   });
 
   it('step-up gates owner chat backfill, resolves stored/synthetic anchors, forwards fetchHistory, and audits without JIDs or content', async () => {

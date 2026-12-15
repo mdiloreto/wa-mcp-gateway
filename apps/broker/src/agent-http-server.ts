@@ -171,6 +171,8 @@ export class AgentHttpServer {
             : undefined;
         const cursor = url.searchParams.get('cursor') ?? undefined;
         const parsed = WaMessagesListInputSchema.parse({
+          order: url.searchParams.get('order') ?? undefined,
+          search: url.searchParams.get('search') ?? undefined,
           accountId: url.searchParams.get('accountId') ?? '',
           ...(aliasId !== undefined ? { aliasId } : {}),
           ...(aliasIds !== undefined ? { aliasIds } : {}),

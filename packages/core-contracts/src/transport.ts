@@ -250,11 +250,14 @@ export const TransportFetchHistoryInputSchema = z.strictObject({
   remoteJid: z.string().min(1),
   count: z.number().int().min(1).max(MAX_CHAT_BACKFILL_COUNT),
   anchor: TransportFetchHistoryAnchorSchema,
+  includeOldest: z.boolean().optional(),
   altJids: z.array(z.string().min(1)).max(16).optional(),
 });
 export type TransportFetchHistoryInput = z.infer<typeof TransportFetchHistoryInputSchema>;
 
 export const TransportFetchHistoryResultSchema = z.strictObject({
+  oldest: TransportFetchHistoryAnchorSchema.optional(),
+  incomplete: z.boolean().optional(),
   received: z.number().int().min(0),
   timedOut: z.boolean(),
 });

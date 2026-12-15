@@ -2,6 +2,12 @@ import { statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import {
   AliasTypeSchema,
+  AUTO_ALIAS_PREFIX,
+  FULL_SYNC_ALIAS_PREFIX,
+  isFullSyncAlias,
+  OwnerBulkBackfillResponseSchema,
+  type OwnerBulkBackfillBody,
+  type OwnerBulkBackfillResponse,
   BATCH_STEP_UP_ALLOWED_OPS,
   BlacklistScopeSchema,
   ElevationActionSchema,
@@ -90,6 +96,7 @@ import {
   type TokenIntrospectResponse,
   type TokenScope,
   type TokenWriteCeiling,
+  type TransportFetchHistoryAnchor,
   type TransportSendResult,
   type WaAccountsListOutput,
   type WaAliasesListOutput,
@@ -839,6 +846,10 @@ export class BrokerCore {
   private readonly egress: BrokerEgressHealth | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
+  private readonly activeBulkBackfills = new Map<string, {
+    account: AccountRecord;
+    aliasId?: string;
+  }>();
   private readonly lastAutoAliasCapWarnAt = new Map<string, number>();
   private dispatchRunning = false;
   private dispatchPending = false;
@@ -990,6 +1001,19 @@ export class BrokerCore {
           return;
         }
 
+        const history = event.payload.history === true;
+        const bulk = history ? this.activeBulkBackfills.get(authenticatedSlotId) : undefined;
+        if (bulk) {
+          const target = this.store.aliases.resolveByJids(account.id, [
+            event.payload.remoteJid, event.payload.remoteJidAlt,
+          ]);
+          if (account.readMode !== 'full' || account.id !== bulk.account.id ||
+              account.pnJid !== bulk.account.pnJid || account.lidJid !== bulk.account.lidJid ||
+              target.status !== 'matched' || target.alias.id !== bulk.aliasId) {
+            return;
+          }
+        }
+
         // R4: Learn any observed PN <-> LID correspondence into global `jid_pairs`.
         this.recordObservedJidPair(
           account.id,
@@ -1055,13 +1079,14 @@ export class BrokerCore {
         }
 
         // Layer 2: Resolve chat alias, deterministically merging auto/owner conflicts (M2/R6)
-        // or creating an HMAC auto-alias when `readMode === 'all_except_blacklist'` (C2/C5/H4/M3/R13).
+        // or creating an HMAC auto-alias in an open read mode (C2/C5/H4/M3/R13).
         const alias = this.resolveOrCreateInboundChatAlias(account, event.payload);
         if (alias === null) {
           return;
         }
-        // #24 (C2.2): Never store owner phone-typed `fromMe` messages into auto-aliased chats.
-        if (event.payload.fromMe && alias.source === 'auto') {
+        const ownerOnAuto = event.payload.fromMe && alias.source === 'auto';
+        if ((ownerOnAuto || isFullSyncAlias(alias.alias)) &&
+            (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled)) {
           return;
         }
 
@@ -1129,6 +1154,8 @@ export class BrokerCore {
           aliasId: alias.id,
           messageId: event.payload.messageId,
           direction: event.payload.fromMe ? 'outbound' : 'inbound',
+          history,
+          fullOnly: ownerOnAuto || (history && account.readMode === 'full'),
           origin,
           ...(participantAliasId !== undefined ? { participantAliasId } : {}),
           ...(normalizedParticipantJid !== undefined
@@ -1279,6 +1306,7 @@ export class BrokerCore {
           return;
         }
         this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'transport', authenticatedSlotId);
+        this.syncKnownChatAliases(updated);
         this.store.audit.append({
           severity: 'info',
           eventType: 'account_connected',
@@ -1307,6 +1335,7 @@ export class BrokerCore {
             selfIdentities,
             event.timestamp,
           );
+          this.syncKnownChatAliases(account, event.payload.chats);
         } catch (err) {
           this.logger.warn(
             {
@@ -1474,6 +1503,66 @@ export class BrokerCore {
     });
   }
 
+  private canCreateAutoAlias(account: AccountRecord): boolean {
+    const autoCount = this.store.aliases.countAutoByAccount(account.id);
+    if (autoCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'account_cap', {
+        autoAliasCount: autoCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      });
+      return false;
+    }
+    const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
+    const hourlyCount = this.store.aliases.countAutoCreatedSince(account.id, oneHourAgoIso);
+    if (hourlyCount >= MAX_AUTO_ALIASES_PER_HOUR) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'hourly_cap', {
+        hourlyAutoAliasCount: hourlyCount,
+        hourlyAutoAliasCap: MAX_AUTO_ALIASES_PER_HOUR,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private syncKnownChatAliases(
+    account: AccountRecord,
+    chats?: readonly { readonly jid: string }[],
+  ): number {
+    if (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled) {
+      return 0;
+    }
+    let skipped = 0;
+    for (const chat of chats ?? this.store.knownChats.listByAccount(account.id)) {
+      if (!isAutoAliasAllowedJid(chat.jid)) {
+        skipped++;
+        continue;
+      }
+      const related = this.store.jidPairs.resolveRelatedJids(account.id, [chat.jid]);
+      if (
+        related.some(jid => isSelfChatTarget(jid, account)) ||
+        this.store.blacklists.hasActiveMatchByJids(account.id, [chat.jid], 'read', null)
+      ) {
+        skipped++;
+        continue;
+      }
+      const [alt, extra] = related.filter(jid => jid !== normalizeJid(chat.jid));
+      if (extra !== undefined) {
+        skipped++;
+        continue;
+      }
+      const alias = this.resolveOrCreateInboundChatAlias(account, {
+        messageId: 'known-chat',
+        remoteJid: chat.jid,
+        remoteJidAlt: alt,
+        fromMe: false,
+      }, true);
+      if (alias === null) {
+        skipped++;
+      }
+    }
+    return skipped;
+  }
+
   private resolveOrCreateInboundChatAlias(
     account: AccountRecord,
     payload: {
@@ -1482,6 +1571,7 @@ export class BrokerCore {
       readonly remoteJidAlt?: string;
       readonly fromMe: boolean;
     },
+    knownChat = false,
   ): AliasRecord | null {
     const chatResolution = this.store.aliases.resolveByJids(account.id, [
       payload.remoteJid,
@@ -1491,6 +1581,9 @@ export class BrokerCore {
       return chatResolution.alias;
     }
     if (chatResolution.status === 'conflict') {
+      if (knownChat) {
+        return null;
+      }
       const merged = this.resolveAliasConflict(account.id, chatResolution.aliases);
       if (merged !== null) {
         return merged;
@@ -1511,7 +1604,7 @@ export class BrokerCore {
     if (!eligibility.enabled) {
       return null;
     }
-    if (payload.fromMe) {
+    if (payload.fromMe && account.readMode !== 'full') {
       return null;
     }
     if (!isAutoAliasAllowedJid(payload.remoteJid)) {
@@ -1531,22 +1624,8 @@ export class BrokerCore {
       return null;
     }
 
-    // M3: Per-account and rolling hourly DoS caps.
-    const autoCount = this.store.aliases.countAutoByAccount(account.id);
-    if (autoCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
-      this.emitAutoAliasCapWarnOnce(account.id, 'account_cap', {
-        autoAliasCount: autoCount,
-        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
-      });
-      return null;
-    }
-    const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
-    const hourlyCount = this.store.aliases.countAutoCreatedSince(account.id, oneHourAgoIso);
-    if (hourlyCount >= MAX_AUTO_ALIASES_PER_HOUR) {
-      this.emitAutoAliasCapWarnOnce(account.id, 'hourly_cap', {
-        hourlyAutoAliasCount: hourlyCount,
-        hourlyAutoAliasCap: MAX_AUTO_ALIASES_PER_HOUR,
-      });
+    const syncOnly = knownChat || payload.fromMe;
+    if (!knownChat && !this.canCreateAutoAlias(account)) {
       return null;
     }
 
@@ -1571,8 +1650,11 @@ export class BrokerCore {
     const brokerHmacKey = this.store.brokerKeys.getOrCreateKey(AUTO_ALIAS_HMAC_KEY_NAME);
 
     // R13: Deterministic HMAC auto-alias naming with 12 -> 16 -> 24 hex collision fallback.
-    for (const hexLength of AUTO_ALIAS_HEX_LENGTH_FALLBACKS) {
-      const candidateName = computeAutoAliasName(brokerHmacKey, account.id, primaryJid, hexLength);
+    for (const hexLength of syncOnly ? [12] : AUTO_ALIAS_HEX_LENGTH_FALLBACKS) {
+      const autoName = computeAutoAliasName(brokerHmacKey, account.id, primaryJid, hexLength);
+      const candidateName = syncOnly
+        ? FULL_SYNC_ALIAS_PREFIX + autoName.slice(AUTO_ALIAS_PREFIX.length)
+        : autoName;
       if (this.store.aliases.getByName(account.id, candidateName) !== null) {
         continue;
       }
@@ -2135,7 +2217,7 @@ export class BrokerCore {
   private computeAutoAliasState(account: AccountRecord): AutoAliasState {
     const autoAliasCount = this.store.aliases.countAutoByAccount(account.id);
     const eligibility = isAccountAutoAliasEligible(account);
-    if (account.readMode !== 'all_except_blacklist') {
+    if (account.readMode !== 'all_except_blacklist' && account.readMode !== 'full') {
       return {
         enabled: false,
         disabledReason: null,
@@ -2381,8 +2463,11 @@ export class BrokerCore {
 
     const existingBeforeStepUp = this.store.accounts.getById(input.accountId);
 
+    const narrowingFromFull =
+      existingBeforeStepUp?.readMode === 'full' && normalizedReadMode === 'all_except_blacklist';
     const isWideningOrDestructive =
-      normalizedReadMode === 'all_except_blacklist' ||
+      normalizedReadMode === 'full' ||
+      (normalizedReadMode === 'all_except_blacklist' && !narrowingFromFull) ||
       input.allowUnresolvedLidAutoAlias === true ||
       input.purgeAutoAliases === true ||
       (normalizedRole !== undefined && normalizedRole !== existingBeforeStepUp?.role);
@@ -2391,7 +2476,7 @@ export class BrokerCore {
       !isWideningOrDestructive &&
       normalizedDisplayName === undefined &&
       normalizedRole === undefined &&
-      (normalizedReadMode === 'whitelist' || input.allowUnresolvedLidAutoAlias === false);
+      (normalizedReadMode === 'whitelist' || narrowingFromFull || input.allowUnresolvedLidAutoAlias === false);
 
     // Axis fields are compared against the stored account (never the client's claim). With no
     // axis field present the decision is exactly the pre-existing one. With axis fields, the
@@ -2476,6 +2561,9 @@ export class BrokerCore {
             ? { allowUnresolvedLidAutoAlias: input.allowUnresolvedLidAutoAlias }
             : {}),
         });
+        if (!input.purgeAutoAliases && (normalizedReadMode === 'full' || input.allowUnresolvedLidAutoAlias === true)) {
+          this.syncKnownChatAliases(nextAccount);
+        }
         let deletedAliases = 0;
         let deletedMessages = 0;
         if (input.purgeAutoAliases === true) {
@@ -2725,36 +2813,15 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', `Alias '${alias}' not found on account '${account.id}'`);
     }
 
-    const oldest = this.store.messages.getOldestForAlias(account.id, aliasRecord.id);
-    let anchor: { messageId: string; fromMe: boolean; timestampMs: number };
-    let anchorKind: 'stored' | 'synthetic';
-    if (oldest !== null) {
-      const parsedTs = Date.parse(oldest.timestamp);
-      anchor = {
-        messageId: oldest.messageId,
-        fromMe: oldest.direction === 'outbound',
-        timestampMs: Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : Date.now(),
-      };
-      anchorKind = 'stored';
-    } else {
-      // No stored message exists to anchor on. A synthetic key is best-effort: whether the
-      // phone honours it is being verified live, so this branch stays deliberately small.
-      anchor = {
-        messageId: randomBytes(10).toString('hex').toUpperCase(),
-        fromMe: true,
-        timestampMs: Date.now(),
-      };
-      anchorKind = 'synthetic';
+    if (this.activeBulkBackfills.has(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_UNAVAILABLE', 'History import already running');
     }
-
-    const { received, timedOut } = await this.slotRpc.fetchHistory(account.slotId, {
-      remoteJid: aliasRecord.jid,
-      ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
-        ? { altJids: aliasRecord.altJids.slice(0, 16) }
-        : {}),
-      count,
-      anchor,
-    });
+    if (isFullSyncAlias(aliasRecord.alias) && account.readMode !== 'full') {
+      throw new GatewayError('ERR_POLICY_DENIED', 'History alias requires full read mode');
+    }
+    const oldest = this.store.messages.getOldestForAlias(account.id, aliasRecord.id);
+    const { received, timedOut, anchorKind } =
+      await this.fetchHistoryPage(account.slotId, aliasRecord, oldest && this.historyAnchor(oldest), count);
 
     this.store.audit.append({
       severity: 'info',
@@ -2780,6 +2847,200 @@ export class BrokerCore {
       anchor: anchorKind,
       timedOut,
     });
+  }
+
+  private historyAnchor(record: StoredMessageRecord) {
+    const timestampMs = Date.parse(record.timestamp);
+    return {
+      messageId: record.messageId,
+      fromMe: record.direction === 'outbound',
+      timestampMs: Number.isFinite(timestampMs) && timestampMs >= 0 ? timestampMs : Date.now(),
+    };
+  }
+
+  private async fetchHistoryPage(
+    slotId: string,
+    aliasRecord: AliasRecord,
+    anchor: TransportFetchHistoryAnchor | null,
+    count: number,
+    includeOldest = false,
+  ) {
+    const result = await this.slotRpc.fetchHistory(slotId, {
+      remoteJid: aliasRecord.jid,
+      ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
+        ? { altJids: aliasRecord.altJids.slice(0, 16) }
+        : {}),
+      count,
+      ...(includeOldest ? { includeOldest: true } : {}),
+      anchor: anchor ?? {
+        messageId: randomBytes(10).toString('hex').toUpperCase(),
+        fromMe: true,
+        timestampMs: Date.now(),
+      },
+    });
+
+    return { ...result, anchorKind: anchor === null ? 'synthetic' : 'stored' };
+  }
+
+  private requireFullHistoryAccount(accountId: string, original?: AccountRecord) {
+    const account = this.store.accounts.getById(accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'History account not found');
+    }
+    if (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled ||
+        (original && (original.slotId !== account.slotId || original.pnJid !== account.pnJid ||
+          original.lidJid !== account.lidJid))) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'History import requires the same full-read account and both self identities');
+    }
+    if (account.slotId === null || !isAccountLinkedForGroupCreate(account)) {
+      throw new GatewayError('ERR_ACCOUNT_NOT_LINKED', 'Link the account before importing history');
+    }
+    if (!this.slotRpc.isSlotOnline(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_OFFLINE', 'History transport is offline');
+    }
+    return { ...account, slotId: account.slotId };
+  }
+
+  public async backfillAllChats(input: OwnerBulkBackfillBody): Promise<OwnerBulkBackfillResponse> {
+    const accountId = input.accountId;
+    const countPerChat = input.countPerChat ?? MAX_CHAT_BACKFILL_COUNT;
+    const params = input.allAvailable
+      ? { accountId, allAvailable: true }
+      : { accountId, countPerChat };
+    this.stepUp.verifyOperationStepUp({
+      operation: 'chat:backfill-all',
+      params,
+      stepUp: input.stepUp,
+    });
+    const account = this.requireFullHistoryAccount(accountId);
+    if (this.activeBulkBackfills.has(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_UNAVAILABLE', 'History import already running');
+    }
+    this.activeBulkBackfills.set(account.slotId, { account });
+    try {
+      const skipped = this.syncKnownChatAliases(account);
+      const aliases = this.store.aliases.listByAccount(accountId);
+      const summary = {
+        accountId, chats: aliases.length, received: 0, timedOut: 0, failed: 0, incomplete: 0, skipped,
+      };
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'chat_history_import_started',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: { ...params, chats: aliases.length },
+      });
+      for (const target of aliases) {
+        let remaining = input.allAvailable ? Infinity : countPerChat;
+        let received = 0;
+        let outcome: 'complete' | 'skipped' | 'timedOut' | 'failed' | 'incomplete' = 'complete';
+        // A stored cursor alone would skip gaps and owner messages from before full mode.
+        const start = input.allAvailable ? null : this.store.messages.getOldestForAlias(accountId, target.id);
+        let anchor = start && this.historyAnchor(start);
+        const seen = new Set<string>();
+        while (remaining > 0) {
+          const current = this.requireFullHistoryAccount(accountId, account);
+          const alias = this.store.aliases.getById(target.id);
+          if (alias === null || alias.accountId !== accountId || alias.jid !== target.jid ||
+              this.store.blacklists.resolveExcludedAliasIds(accountId, null, 'read').has(alias.id)) {
+            outcome = 'skipped';
+            break;
+          }
+          const jids = [alias.jid, ...(alias.altJids ?? [])];
+          const related = this.store.jidPairs.resolveRelatedJids(accountId, jids);
+          if (jids.some(jid => !isAutoAliasAllowedJid(jid)) ||
+              related.some(jid => isSelfChatTarget(jid, current)) ||
+              this.store.blacklists.hasActiveMatchByJids(accountId, jids, 'read', null)) {
+            outcome = 'skipped';
+            break;
+          }
+
+          this.activeBulkBackfills.set(account.slotId, { account, aliasId: alias.id });
+          let page;
+          try {
+            page = await this.fetchHistoryPage(
+              current.slotId, alias, anchor, Math.min(remaining, MAX_CHAT_BACKFILL_COUNT), true,
+            );
+          } catch (error) {
+            if (!isGatewayError(error)) {
+              throw error;
+            }
+            outcome = 'failed';
+          }
+          this.requireFullHistoryAccount(accountId, account);
+          received += page?.received ?? 0;
+          remaining -= page?.received ?? 0;
+          if (page?.incomplete) {
+            outcome = 'incomplete';
+          }
+          if (anchor === null && input.allAvailable && !page?.received) {
+            // Some phones require a real key. Retry once, reporting the possible gap.
+            const [latest] = this.store.messages.list({
+              accountId, aliasId: alias.id, order: 'backward', limit: 1,
+            }).messages;
+            if (latest) {
+              anchor = this.historyAnchor(latest);
+              outcome = 'incomplete';
+              continue;
+            }
+          }
+          if (page === undefined) {
+            break;
+          }
+          if (page.timedOut) {
+            outcome = 'timedOut';
+            break;
+          }
+          if (page.received === 0 || remaining === 0) {
+            break;
+          }
+          const next = page.oldest;
+          if (anchor) {
+            seen.add(anchor.messageId);
+          }
+          if (!next || seen.has(next.messageId) || (anchor && next.timestampMs > anchor.timestampMs)) {
+            outcome = 'incomplete';
+            break;
+          }
+          anchor = next;
+        }
+        if (outcome !== 'complete') {
+          summary[outcome]++;
+        }
+        summary.received += received;
+        this.store.audit.append({
+          severity: outcome === 'complete' ? 'info' : 'warn',
+          eventType: 'chat_history_import_progress',
+          actorType: 'owner',
+          actorId: 'owner',
+          accountId,
+          aliasId: target.id,
+          metadata: { received, outcome },
+        });
+      }
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'chat_history_import_finished',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: summary,
+      });
+      return OwnerBulkBackfillResponseSchema.parse(summary);
+    } catch (error) {
+      this.store.audit.append({
+        severity: 'warn',
+        eventType: 'chat_history_import_interrupted',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: { reason: isGatewayError(error) ? error.code : 'unexpected' },
+      });
+      throw error;
+    } finally {
+      this.activeBulkBackfills.delete(account.slotId);
+    }
   }
 
   public ownerListAccounts(): {
@@ -2830,6 +3091,7 @@ export class BrokerCore {
     );
 
     this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'owner', 'owner');
+    this.syncKnownChatAliases(updated);
     this.store.audit.append({
       severity: 'info',
       eventType: 'account_identity_updated',
@@ -5243,6 +5505,11 @@ export class BrokerCore {
       tokenId,
       'read',
     );
+    if (account.readMode !== 'full') {
+      for (const id of this.store.aliases.listFullSyncAliasIds(account.id)) {
+        excludedAliasIds.add(id);
+      }
+    }
     const excludedParticipantJids = new Set(
       this.store.blacklists.resolveExcludedJids(account.id, 'read', tokenId),
     );
@@ -5317,9 +5584,31 @@ export class BrokerCore {
       nextCursor = null;
     }
 
+    const names = new Map<string, string>();
+    if (account.readMode === 'full') {
+      for (const chat of this.store.knownChats.listByAccount(accountId)) {
+        const name = chat.displayName;
+        if (chat.registeredAliasId && !names.has(chat.registeredAliasId) &&
+            !name.includes('@') && !/^\+?[\d\s().-]+$/.test(name)) {
+          names.set(chat.registeredAliasId, name);
+        }
+      }
+    }
+    const aliases = filtered.map(alias => {
+      const name = names.get(alias.id);
+      return {
+        ...toAgentAlias(alias),
+        ...(name && canProjectParticipantAlias(token, alias.id)
+          ? { untrustedName: sanitizeUntrustedText(name, 256) }
+          : {}),
+      };
+    });
+    if (!token.tainted && aliases.some(alias => alias.untrustedName !== undefined)) {
+      this.store.tokens.markTainted(token.id);
+    }
     return {
       accountId,
-      aliases: filtered.map(toAgentAlias),
+      aliases,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
@@ -5342,6 +5631,9 @@ export class BrokerCore {
     const { excludedAliasIds, excludedParticipantJids, hideAutoAliases } =
       this.getAgentReadExclusionContext(account, token.id);
 
+    if (account.readMode !== 'full' && (input.search !== undefined || input.order === 'backward')) {
+      throw createOracleFreeForbiddenError();
+    }
     const requestedAliasIds = resolveRequestedAliasFilter(input);
     // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
     if (requestedAliasIds !== undefined) {
@@ -5367,20 +5659,6 @@ export class BrokerCore {
             }
           }
         }
-        if (effectiveAllowedAliasIds.length === 0) {
-          if (input.cursor !== undefined) {
-            decodeMessageCursor(input.cursor, input.accountId);
-          }
-          if (shouldTaintOnToolCall('wa_messages_list') && !token.tainted) {
-            this.store.tokens.markTainted(token.id);
-          }
-          return {
-            accountId: input.accountId,
-            messages: [],
-            nextCursor: input.cursor ?? null,
-            cursorExpired: false,
-          };
-        }
       }
     }
 
@@ -5390,6 +5668,8 @@ export class BrokerCore {
 
     const result = this.store.messages.list({
       accountId: input.accountId,
+      order: input.order,
+      search: input.search,
       ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
       ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
       ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
@@ -5538,6 +5818,10 @@ export class BrokerCore {
         : null;
 
       const filteredMessages = result.messages.filter((m) => {
+        if (m.history || (postToken.readAliasIds !== null && !postToken.readAliasIds.includes(m.aliasId)) ||
+            this.store.messages.getByMessageId(input.accountId, m.messageId)?.seq !== m.seq) {
+          return false;
+        }
         if (postExclusion.excludedAliasIds.has(m.aliasId)) {
           return false;
         }
@@ -6296,10 +6580,10 @@ export class BrokerCore {
     };
   }
 
-  public async agentDownloadMedia(
+  private authorizeMediaRead(
     token: TokenRecord,
     input: { readonly accountId: string; readonly messageId: string },
-  ): Promise<WaMediaDownloadOutput> {
+  ) {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
@@ -6372,7 +6656,15 @@ export class BrokerCore {
     const maxBytes = message.direction === 'inbound'
       ? agentDownloadByteCap(message.media.mimeType)
       : MAX_AGENT_MEDIA_BYTES;
-    const downloaded = await this.slotRpc.downloadMedia(account.slotId, {
+    return { slotId: account.slotId, message, alias, maxBytes };
+  }
+
+  public async agentDownloadMedia(
+    token: TokenRecord,
+    input: { readonly accountId: string; readonly messageId: string },
+  ): Promise<WaMediaDownloadOutput> {
+    const { slotId, message, alias, maxBytes } = this.authorizeMediaRead(token, input);
+    const downloaded = await this.slotRpc.downloadMedia(slotId, {
       messageId: input.messageId,
       remoteJid: alias.jid,
       ...(alias.altJids && alias.altJids.length > 0
@@ -6381,6 +6673,15 @@ export class BrokerCore {
       fromMe: message.direction === 'outbound',
       maxBytes,
     });
+
+    const current = this.store.tokens.getById(token.id);
+    if (current === null) {
+      throw createOracleFreeForbiddenError();
+    }
+    const post = this.authorizeMediaRead(current, input);
+    if (post.slotId !== slotId || post.message.seq !== message.seq || post.alias.id !== alias.id) {
+      throw createOracleFreeForbiddenError();
+    }
 
     const validated = validateMediaBytes({
       bytes: downloaded.bytes,
@@ -6517,6 +6818,7 @@ export class BrokerCore {
 
       return {
         messageId: record.messageId,
+        ...(record.history ? { history: true } : {}),
         accountId: record.accountId,
         aliasId: record.aliasId,
         direction: record.direction,

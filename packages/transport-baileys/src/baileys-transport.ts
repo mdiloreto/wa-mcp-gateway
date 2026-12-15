@@ -711,6 +711,9 @@ interface PendingHistoryFetch {
   /** Identifiers already sent to the mapping store, so each is looked up once per fetch. */
   readonly lookedUp: Set<string>;
   received: number;
+  readonly includeOldest: boolean;
+  oldest?: TransportFetchHistoryResult['oldest'];
+  incomplete: boolean;
   settleTimer: TimerHandle | null;
   timeoutTimer: TimerHandle | null;
   readonly resolve: (result: TransportFetchHistoryResult) => void;
@@ -1409,6 +1412,8 @@ export class BaileysAccountTransport implements AccountTransport {
         settleDueWhileBusy: false,
         lookedUp: new Set<string>(),
         received: 0,
+        includeOldest: parsed.data.includeOldest === true,
+        incomplete: false,
         settleTimer: null,
         timeoutTimer: null,
         resolve,
@@ -1467,20 +1472,25 @@ export class BaileysAccountTransport implements AccountTransport {
       clearTimeout(pending.timeoutTimer);
     }
     this.pendingHistoryFetch = null;
-    pending.resolve({ received: pending.received, timedOut });
+    pending.resolve({
+      received: pending.received,
+      timedOut,
+      ...(pending.includeOldest && pending.oldest ? { oldest: pending.oldest } : {}),
+      ...(pending.includeOldest && pending.incomplete ? { incomplete: true } : {}),
+    });
   }
 
   /**
    * Maps one WAMessage through the shared inbound pipeline and emits it.
    * Returns the mapped payload (or null when the message has no usable key/content).
    */
-  private emitMappedInboundMessage(msg: WAMessage): TransportInboundMessageEventPayload | null {
+  private emitMappedInboundMessage(msg: WAMessage, history = false): TransportInboundMessageEventPayload | null {
     this.cacheInboundMessageForLookup(msg);
     const mapped = mapInboundWAMessage(msg, this.now());
     if (mapped !== null) {
       this.emitEvent({
         event: 'inboundMessage',
-        payload: mapped,
+        payload: history ? { ...mapped, history: true } : mapped,
         timestamp: this.isoNow(),
       });
     }
@@ -1520,7 +1530,10 @@ export class BaileysAccountTransport implements AccountTransport {
       }
     }
     const accepted = payload.messages.filter((msg) => messageBelongsToJids(msg, pending.acceptedJids));
-    if (accepted.length > 0) {
+    // Empty history is conclusive only when the envelope identifies the requested chat.
+    const emptyRequestedChat = pending.includeOldest && payload.messages.length === 0 &&
+      payload.chats.some(chat => readChatIdentityCandidates(chat).some(jid => isAcceptedJid(jid, pending.acceptedJids)));
+    if (accepted.length > 0 || emptyRequestedChat) {
       pending.matched = true;
       pending.matchedInCurrentBusyPeriod = true;
     }
@@ -1538,10 +1551,20 @@ export class BaileysAccountTransport implements AccountTransport {
           skipped += 1;
           continue;
         }
-        if (this.emitMappedInboundMessage(resolved.message) !== null) {
-          pending.received += 1;
+        const row = this.emitMappedInboundMessage(resolved.message, true);
+        if (row === null) {
+          pending.incomplete = true;
+          continue;
+        }
+        pending.received += 1;
+        const timestampMs = Date.parse(row.timestamp);
+        if (msg.messageTimestamp == null || !Number.isFinite(timestampMs) || timestampMs < 0) {
+          pending.incomplete = true;
+        } else if (pending.oldest === undefined || timestampMs < pending.oldest.timestampMs) {
+          pending.oldest = { messageId: row.messageId, fromMe: row.fromMe, timestampMs };
         }
       } catch (error: unknown) {
+        pending.incomplete = true;
         this.logger.warn(
           { err: error instanceof Error ? error.message : 'unknown' },
           'Failed to emit on-demand history message',
@@ -1549,6 +1572,7 @@ export class BaileysAccountTransport implements AccountTransport {
       }
     }
     if (skipped > 0) {
+      pending.incomplete = true;
       this.logger.debug({ skipped }, 'Skipped on-demand history messages with unresolvable sender');
     }
   }
@@ -2466,6 +2490,7 @@ export class BaileysAccountTransport implements AccountTransport {
       pending.batchTail = pending.batchTail
         .then(() => this.processOnDemandBatch(sock, pending, payload))
         .catch((error: unknown) => {
+          pending.incomplete = true;
           this.logger.warn(
             { err: error instanceof Error ? error.message : 'unknown' },
             'Failed to process on-demand history batch',
