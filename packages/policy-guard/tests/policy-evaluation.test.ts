@@ -2008,6 +2008,26 @@ describe('Policy Guard open-permission-axes: effective scope and open send path'
     };
   }
 
+  it.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('blocks open and wildcard writes to %s', (name) => {
+    const account = makeOpenAccount({ readMode: name.startsWith('auto_live_') ? 'all_except_blacklist' : 'full' });
+    const alias = makeAlias({ alias: name, source: 'auto' });
+    const token = makeOpenToken();
+    const input = { token, accountId: account.id, account, alias, mandates: [], now: NOW };
+    for (const action of ['send:text', 'send:media'] as const) {
+      expect(() => evaluateSendPolicy({ ...input, action })).toThrow();
+      expect(() => evaluateSendPolicy({
+        ...input, action,
+        elevationGrants: [makeOpenGrant({ targetMode: 'all_except_blacklist', aliasIds: [] })],
+      })).toThrow();
+    }
+    expect(evaluateSendPolicy({
+      ...input, action: 'send:text', elevationGrants: [makeOpenGrant()],
+    })).toMatchObject({ authPath: 'elevation', initialStatus: 'pending_approval' });
+    expect(evaluateSendPolicy({
+      ...input, action: 'send:text', mandates: [makeMandate()],
+    })).toMatchObject({ authPath: 'mandate' });
+  });
+
   it('resolveEffectiveWriteScope is the narrower of account and ceiling with narrow defaults', () => {
     expect(resolveEffectiveWriteScope({}, {})).toBe('mandate');
     expect(resolveEffectiveWriteScope(null, null)).toBe('mandate');
@@ -2587,6 +2607,16 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
         ...input,
         openCandidates: { mandates: [{ ...mandate, revokedAt: NOW }], elevationGrants: [] },
       })).toEqual({ allowed: true });
+    }
+  });
+
+  it.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('blocks queued open writes to %s', (name) => {
+    for (const phase of ['approve', 'claim'] as const) {
+      expect(reevaluateOutboxAuthorization({
+        openCandidates: noCandidates,
+        phase, outbox: openOutbox(), token: reevalToken(), account: reevalAccount(),
+        alias: makeAlias({ alias: name, source: 'auto' }), now: NOW,
+      })).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
     }
   });
 

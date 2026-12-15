@@ -48,6 +48,220 @@ afterEach(() => {
 });
 
 describe('Messages repository & reactive MessageWaitBus', () => {
+  it('keeps late history out of both wait paths and never displaces live rows on backfill', async () => {
+    const store = createTestStore({ maxMessagesPerChat: 3 });
+    try {
+      const accountId = 'acc_1';
+      const aliasId = 'als_1';
+      const base = {
+        accountId, aliasId, direction: 'inbound' as const,
+        fields: sanitizeUntrustedInboundFields({ text: 'fixture' }),
+      };
+      const live = store.messages.append({
+        ...base, messageId: 'live', timestamp: '2026-06-01T00:00:03.000Z',
+      });
+      const waitInput = { accountId, tokenId: 'tok', cursor: live.record.cursor, timeoutMs: 1000 };
+      const waiting = store.waitBus.waitForMessages(waitInput);
+      const prior = {
+        ...base, messageId: 'prior', timestamp: '2026-06-01T00:00:02.000Z', history: true,
+      };
+      const older = {
+        ...base, messageId: 'older', timestamp: '2026-06-01T00:00:01.000Z', history: true,
+      };
+      expect(store.messages.append(prior).record?.history).toBe(true);
+      expect(store.messages.append(older).inserted).toBe(true);
+      expect(store.messages.append(older).inserted).toBe(false);
+      const replay = store.waitBus.waitForMessages(waitInput);
+      expect(store.waitBus.getActiveWaiterCounts('tok').token).toBe(2);
+      expect(store.messages.append({ ...older, messageId: 'over-cap' })).toEqual({
+        inserted: false, record: null,
+      });
+      expect(store.messages.getLastSeq(accountId)).toBe(3);
+      expect(store.messages.list({ accountId }).messages.map(m => m.messageId)).toEqual([
+        'live', 'prior', 'older',
+      ]);
+      store.messages.append({
+        ...base, messageId: 'new', timestamp: '2026-06-01T00:00:04.000Z',
+      });
+      for (const result of await Promise.all([waiting, replay])) {
+        expect(result.messages.map(m => m.messageId)).toEqual(['new']);
+        expect(result.cursorExpired).toBe(false);
+      }
+      expect(store.messages.getAliasPruneWatermark(accountId, aliasId)).toBe(0);
+      expect(store.messages.getByMessageId(accountId, 'older')).toBeNull();
+      expect(store.messages.getByMessageId(accountId, 'live')).not.toBeNull();
+      expect(store.messages.list({ accountId, search: 'fixture' }).messages.map(m => m.messageId))
+        .toEqual(['new', 'live', 'prior']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps authorized full history outside the rolling cap and respects downgrade and purge', async () => {
+    const store = createTestStore({ maxMessagesPerChat: 2 });
+    try {
+      const accountId = 'acc_1';
+      const aliasId = 'als_1';
+      const base = {
+        accountId, aliasId, direction: 'inbound' as const,
+        fields: sanitizeUntrustedInboundFields({ text: 'live' }),
+        timestamp: '2026-06-01T00:00:00.000Z',
+        now: '2026-06-01T00:00:00.000Z',
+      };
+      const archive = {
+        ...base, history: true, fullOnly: true, timestamp: '2001-01-01T00:00:00.000Z',
+        fields: sanitizeUntrustedInboundFields({ text: 'archive' }),
+      };
+      expect(() => store.messages.append({ ...archive, messageId: 'unapproved' })).toThrow();
+      store.accounts.update(accountId, { readMode: 'full' });
+      const first = store.messages.append({ ...base, messageId: 'first' });
+      for (let i = 0; i < 5; i++) {
+        expect(store.messages.append({ ...archive, messageId: `old_${i}` }).inserted).toBe(true);
+      }
+      expect(store.messages.append({ ...archive, messageId: 'old_0' }).inserted).toBe(false);
+      expect(store.messages.purgeOlderThan('2026-01-01T00:00:00.000Z', accountId)).toBe(0);
+      expect(store.messages.getByMessageId(accountId, 'first')).not.toBeNull();
+      expect(store.messages.append({ ...base, messageId: 'legacy', history: true }).inserted).toBe(true);
+      expect(store.messages.append({ ...base, messageId: 'over', history: true }).inserted).toBe(false);
+      const waiting = store.waitBus.waitForMessages({
+        accountId, tokenId: 'tok', cursor: first.record.cursor, timeoutMs: 1000,
+      });
+      store.messages.append({ ...base, messageId: 'second' });
+      const result = await waiting;
+      expect(result.messages.map(m => m.messageId)).toEqual(['second']);
+      expect(result.cursorExpired).toBe(false);
+      expect(store.messages.getByMessageId(accountId, 'legacy')).toBeNull();
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toHaveLength(5);
+
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      store.messages.append({ ...base, messageId: 'third' });
+      expect(store.messages.getAliasPruneWatermark(accountId, aliasId)).toBe(first.record.seq);
+      expect(store.messages.list({ accountId }).messages.map(m => m.messageId)).toEqual(['second', 'third']);
+      expect(store.messages.getByMessageId(accountId, 'old_0')).toBeNull();
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toEqual([]);
+
+      store.accounts.update(accountId, { readMode: 'full' });
+      expect(store.messages.list({ accountId, search: 'archive' }).messages).toHaveLength(5);
+      expect(store.messages.purgeForBlacklist(accountId, { aliasIds: [aliasId] })).toBe(7);
+      expect(store.database.db.prepare('SELECT count(*) AS n FROM message_search').get()?.n).toBe(0);
+      expect(store.database.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('pages timestamp ties backwards with opaque, account-bound cursors and literal FTS', () => {
+    const store = createTestStore();
+    try {
+      const accountId = 'acc_1';
+      const base = {
+        accountId, aliasId: 'als_1', direction: 'inbound' as const,
+        fields: sanitizeUntrustedInboundFields({ text: 'café con leche' }),
+        timestamp: '2026-06-01T00:00:03.000Z',
+      };
+      const live = store.messages.append({ ...base, messageId: 'first' });
+      store.messages.append({
+        ...base, messageId: 'second', fields: sanitizeUntrustedInboundFields({ caption: 'Cafe con' }),
+      });
+      store.messages.append({
+        ...base, messageId: 'old', history: true, timestamp: '2026-06-01T00:00:01.000Z',
+      });
+      const opts = { accountId, search: 'cafe con', limit: 1 };
+      const first = store.messages.list(opts);
+      expect(first.messages.map(m => m.messageId)).toEqual(['second']);
+      const cursor = first.nextCursor ?? '';
+      const second = store.messages.list({ ...opts, cursor });
+      expect(second.messages.map(m => m.messageId)).toEqual(['first']);
+      const last = store.messages.list({ ...opts, cursor: second.nextCursor ?? '' });
+      expect(last.messages.map(m => m.messageId)).toEqual(['old']);
+      expect(last.nextCursor).toBeNull();
+      expect(store.messages.list({ accountId, order: 'backward' }).messages)
+        .toEqual([...first.messages, ...second.messages, ...last.messages]);
+      expect(store.messages.list({ ...opts, search: 'cafe" OR "leche' }).messages).toEqual([]);
+      expect(() => store.messages.list({ ...opts, cursor, accountId: 'acc_2' })).toThrow();
+      expect(() => store.messages.list({ accountId, cursor })).toThrow();
+      expect(() => store.messages.list({ ...opts, cursor: live.record.cursor })).toThrow();
+      expect(() => store.messages.list({ ...opts, order: 'forward' })).toThrow();
+      for (const search of [' ', '*', 'x'.repeat(257), 'bad\0term']) {
+        expect(() => store.messages.list({ ...opts, search })).toThrow();
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it('enforces alias, participant and account filters before paginating search results', () => {
+    const store = createTestStore();
+    try {
+      const accountId = 'acc_1';
+      const base = {
+        accountId, aliasId: 'group', direction: 'inbound' as const,
+        fields: sanitizeUntrustedInboundFields({ text: 'meeting' }),
+        timestamp: '2026-06-01T00:00:00.000Z',
+      };
+      const jid = '15550001234@s.whatsapp.net';
+      store.messages.append({ ...base, messageId: 'visible' });
+      store.messages.append({ ...base, messageId: 'other-account', accountId: 'acc_2' });
+      store.messages.append({ ...base, messageId: 'other-chat', aliasId: 'other' });
+      store.messages.append({ ...base, messageId: 'blocked-chat', aliasId: 'blocked' });
+      store.messages.append({ ...base, messageId: 'blocked-participant', participantAliasId: 'blocked' });
+      store.messages.append({ ...base, messageId: 'blocked-jid', participantJid: jid });
+      const options = {
+        accountId, search: 'meeting', allowedAliasIds: ['group', 'blocked'],
+        excludedAliasIds: ['blocked'], excludedParticipantJids: [jid], limit: 1,
+      };
+      const page = store.messages.list(options);
+      expect(page.messages.map(m => m.messageId)).toEqual(['visible']);
+      expect(page.nextCursor).toBeNull();
+      expect(JSON.stringify(page)).not.toContain(jid);
+      expect(store.messages.list({ ...options, allowedAliasIds: [] }).messages).toEqual([]);
+      expect(store.messages.list({ ...options, aliasId: 'other' }).messages).toEqual([]);
+      store.messages.purgeForBlacklist(accountId, { aliasIds: ['group'] });
+      expect(store.messages.list(options).messages).toEqual([]);
+      const indexed = store.database.db.prepare(
+        "SELECT count(*) AS n FROM message_search WHERE message_search MATCH 'meeting'",
+      ).get();
+      expect(indexed?.n).toBe(3);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('hides full-only messages from media, history, quote and wait reads after downgrade', async () => {
+    const store = createTestStore();
+    try {
+      const accountId = 'acc_1';
+      const aliasId = 'auto_1';
+      const cursor = store.messages.getCurrentCursor(accountId);
+      const row = {
+        accountId, aliasId, direction: 'outbound' as const, messageId: 'mine', fullOnly: true,
+        fields: sanitizeUntrustedInboundFields({ text: 'meeting' }),
+        timestamp: '2026-06-01T00:00:00.000Z',
+        media: { hasMedia: true as const, mimeType: 'image/jpeg' },
+      };
+      expect(() => store.messages.append(row)).toThrow();
+      store.accounts.update(accountId, { readMode: 'full' });
+      store.messages.append(row);
+      expect(store.messages.getByMessageId(accountId, row.messageId)?.media?.hasMedia).toBe(true);
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      expect(store.messages.getByMessageId(accountId, row.messageId)).toBeNull();
+      expect(store.messages.getOldestForAlias(accountId, aliasId)).toBeNull();
+      expect(store.messages.list({ accountId }).messages).toEqual([]);
+      expect(store.messages.list({ accountId, search: 'meeting' }).messages).toEqual([]);
+      expect(store.messages.verifySameChatQuotedMessageIds(accountId, [
+        { aliasId, quotedMessageId: row.messageId },
+      ]).size).toBe(0);
+      const wait = await store.waitBus.waitForMessages({
+        accountId, tokenId: 'tok', cursor, timeoutMs: 20,
+      });
+      expect(wait.timedOut).toBe(true);
+      store.accounts.update(accountId, { readMode: 'full' });
+      expect(store.messages.list({ accountId, search: 'meeting' }).messages).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
   it('captures concurrent commit between waiter subscription and initial query without losing or duplicating events', async () => {
     const store = createTestStore();
     try {

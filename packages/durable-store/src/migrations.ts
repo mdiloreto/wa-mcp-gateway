@@ -759,6 +759,55 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       CREATE INDEX idx_outbox_account_window ON outbox (account_id, COALESCE(claimed_at, created_at));
     `,
   },
+  {
+    version: 7,
+    name: 'v7_full_read_history',
+    upSql: `
+      ALTER TABLE accounts RENAME COLUMN read_mode TO read_mode_v6;
+      ALTER TABLE accounts ADD COLUMN read_mode TEXT NOT NULL DEFAULT 'whitelist'
+        CHECK (read_mode IN ('whitelist', 'all_except_blacklist', 'full'));
+      UPDATE accounts SET read_mode = read_mode_v6;
+      ALTER TABLE accounts DROP COLUMN read_mode_v6;
+
+      ALTER TABLE messages ADD COLUMN history INTEGER NOT NULL DEFAULT 0 CHECK (history IN (0, 1));
+      ALTER TABLE messages ADD COLUMN full_only INTEGER NOT NULL DEFAULT 0 CHECK (full_only IN (0, 1));
+      CREATE INDEX idx_messages_chat_time ON messages (account_id, alias_id, timestamp, account_seq);
+      CREATE INDEX idx_messages_account_time ON messages (account_id, timestamp, account_seq);
+      CREATE INDEX idx_messages_rolling ON messages (
+        account_id, alias_id, history ASC, CASE WHEN history = 1 THEN timestamp END DESC, account_seq DESC
+      ) WHERE history = 0 OR full_only = 0;
+      CREATE INDEX idx_messages_live_seq ON messages (account_id, account_seq) WHERE history = 0;
+
+      -- messages has a TEXT primary key. Give FTS stable integer keys across VACUUM and backups.
+      CREATE TABLE message_search_keys (
+        id INTEGER PRIMARY KEY,
+        message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
+      );
+      CREATE VIRTUAL TABLE message_search USING fts5(
+        body, caption, content='', contentless_delete=1
+      );
+      INSERT INTO message_search(message_search, rank) VALUES ('secure-delete', 1);
+      INSERT INTO message_search_keys(message_id) SELECT id FROM messages;
+      INSERT INTO message_search(rowid, body, caption)
+        SELECT k.id, json_extract(m.fields_json, '$.text.value'), json_extract(m.fields_json, '$.caption.value')
+        FROM messages m JOIN message_search_keys k ON k.message_id = m.id;
+
+      CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO message_search_keys(message_id) VALUES (NEW.id);
+        INSERT INTO message_search(rowid, body, caption)
+          VALUES (last_insert_rowid(), json_extract(NEW.fields_json, '$.text.value'),
+                  json_extract(NEW.fields_json, '$.caption.value'));
+      END;
+      CREATE TRIGGER message_search_delete AFTER DELETE ON message_search_keys BEGIN
+        DELETE FROM message_search WHERE rowid = OLD.id;
+      END;
+      CREATE TRIGGER message_search_update AFTER UPDATE OF fields_json ON messages BEGIN
+        UPDATE message_search SET body = json_extract(NEW.fields_json, '$.text.value'),
+                                  caption = json_extract(NEW.fields_json, '$.caption.value')
+          WHERE rowid = (SELECT id FROM message_search_keys WHERE message_id = NEW.id);
+      END;
+    `,
+  },
 ]);
 
 export function applyMigrations(

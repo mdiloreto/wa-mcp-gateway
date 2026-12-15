@@ -24,6 +24,7 @@ import {
   ElevationRateLimitSchema,
   ElevationTargetModeSchema,
   GatewayError,
+  MAX_BULK_BACKFILL_COUNT_PER_CHAT,
   MAX_CHAT_BACKFILL_COUNT,
   MAX_ELEVATION_BUDGET,
   MAX_ELEVATION_TTL_SECONDS,
@@ -37,6 +38,7 @@ import {
   MandateApprovalModeSchema,
   MandateRateLimitSchema,
   OwnerBatchStepUpBodySchema,
+  OwnerBulkBackfillResponseSchema,
   PN_JID_DOMAIN,
   PermissionTierSchema,
   TokenScopeSchema,
@@ -157,6 +159,7 @@ const BOOLEAN_FLAGS = new Set([
   'clear-rate-limit',
   'clear-send-quota',
   'confirm-open',
+  'all-available',
   'allow-multi-alias-personal',
   'allow-unthrottled-personal',
   'stepup-passkey',
@@ -219,6 +222,7 @@ const VALUE_FLAGS = new Set([
   'jid',
   'alt-jid',
   'count',
+  'count-per-chat',
   'profiles',
   'profile',
   'approval-default',
@@ -329,6 +333,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'allowlisted',
   ]),
   'chats list': new Set(['account']),
+  'chats backfill-all': new Set([...STEPUP_FLAGS, 'account', 'count-per-chat', 'all-available']),
   'chats backfill': new Set([...STEPUP_FLAGS, 'account', 'alias', 'count']),
   'alias add': new Set([
     ...STEPUP_FLAGS,
@@ -1692,6 +1697,7 @@ const MEDIA_APPROVAL_RANK: Readonly<Record<AccountMediaApproval, number>> = {
 const READ_MODE_RANK: Readonly<Record<AccountReadMode, number>> = {
   whitelist: 0,
   all_except_blacklist: 1,
+  full: 2,
 };
 const SEND_QUOTA_LIMIT_KEYS = [
   'perMinute',
@@ -1929,6 +1935,7 @@ export async function runOwnerCli(
         '  blacklist add|list|remove              Manage account-wide and token-specific hard-deny chat blacklists',
         '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
         '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
+        '  chats backfill-all                     Import history for eligible chats in full read mode (step-up gated)',
         '  chats backfill                         Fetch older messages for one registered alias chat (step-up gated)',
         '  alias add|update|remove|list           Manage WhatsApp recipient/group aliases',
         '  policy set|get                         Configure account/alias policy profiles',
@@ -1957,7 +1964,7 @@ export async function runOwnerCli(
         '  account add|update|identity:',
         '    --role <bot|personal>                Account role (default: bot on add; step-up gated on update)',
         '    --display-name <name>                (update) Updated account display name',
-        '    --read-mode <whitelist|all_except_blacklist> (update) Account inbound read mode (widening step-up gated)',
+        '    --read-mode <whitelist|all_except_blacklist|full> (update) Account inbound read mode (widening step-up gated)',
         '    --write-scope <none|mandate|known_chats> (update) Account outbound write scope (widening step-up gated)',
         '    --open-approval <required|elevation|auto> (update) Open-path approval mode (widening step-up gated)',
         '    --media-approval <required|auto>     (update) Media open-path approval mode (widening step-up gated)',
@@ -1985,6 +1992,10 @@ export async function runOwnerCli(
         '    --allowlisted                        Optionally mark created group alias as allowlisted',
         '  chats list:',
         '    --account <id>                       Account ID whose known chats should be listed',
+        '  chats backfill-all:',
+        '    --account <id>                       Linked account in full read mode',
+        '    --all-available                      Request all available pages instead of a per-chat limit',
+        `    --count-per-chat <n>                 Per-chat limit (1..${MAX_BULK_BACKFILL_COUNT_PER_CHAT}, default ${MAX_CHAT_BACKFILL_COUNT})`,
         '  chats backfill:',
         '    --account <id>                       Linked account ID owning the alias',
         '    --alias <aliasName>                  Registered alias chat to backfill',
@@ -2505,17 +2516,6 @@ export async function runOwnerCli(
           );
         }
 
-        const isWideningOrDestructive =
-          readMode === 'all_except_blacklist' ||
-          allowUnresolvedLidAutoAlias === true ||
-          purgeAutoAliases === true ||
-          role !== undefined;
-
-        const isStrictlyNarrowing =
-          !isWideningOrDestructive &&
-          displayName === undefined &&
-          (readMode === 'whitelist' || allowUnresolvedLidAutoAlias === false);
-
         // Axis fields compare against the stored account; an unknown account has
         // nothing to compare against and stays gated. Legacy fields keep today's
         // rules, and the broker makes the authoritative decision either way.
@@ -2530,9 +2530,21 @@ export async function runOwnerCli(
           readMode !== undefined ||
           allowUnresolvedLidAutoAlias !== undefined ||
           purgeAutoAliases !== undefined;
+        const storedAxes =
+          hasAxisFields || readMode === 'all_except_blacklist'
+            ? await fetchStoredAccountAxes(client, accountId)
+            : undefined;
+        const narrowsReadMode =
+          readMode === 'whitelist' ||
+          (readMode === 'all_except_blacklist' && storedAxes?.readMode === 'full');
+        const isStrictlyNarrowing =
+          displayName === undefined &&
+          role === undefined &&
+          purgeAutoAliases !== true &&
+          allowUnresolvedLidAutoAlias !== true &&
+          (narrowsReadMode || (readMode === undefined && allowUnresolvedLidAutoAlias === false));
         let axesWiden = false;
         if (hasAxisFields) {
-          const storedAxes = await fetchStoredAccountAxes(client, accountId);
           axesWiden =
             storedAxes === undefined
               ? true
@@ -2683,9 +2695,9 @@ export async function runOwnerCli(
                 mediaApproval: preset.mediaApproval,
                 ...(presetSendQuota !== undefined ? { sendQuota: presetSendQuota } : {}),
               }).length > 0;
-        const presetLegacyWidens = preset.readMode === 'all_except_blacklist';
         const presetLegacyNarrowing =
-          !presetLegacyWidens && preset.readMode === 'whitelist';
+          preset.readMode === 'whitelist' ||
+          (preset.readMode === 'all_except_blacklist' && storedAxes?.readMode === 'full');
         const requiresStepUp =
           axesWiden || (preset.readMode !== undefined && !presetLegacyNarrowing);
 
@@ -3109,6 +3121,44 @@ export async function runOwnerCli(
           })),
         };
         return emitSuccess(sanitized, formatHumanChatsList(sanitized));
+      }
+
+      if (action === 'backfill-all') {
+        assertAllowedFlags(parsed, 'chats backfill-all');
+        const accountId = requireFlag(parsed, 'account');
+        const allAvailable = parsed.booleans.has('all-available');
+        const raw = parseIntFlag(parsed, 'count-per-chat');
+        if (allAvailable && raw !== undefined) {
+          throw new GatewayError('ERR_VALIDATION', 'Choose --all-available or --count-per-chat');
+        }
+        const countPerChat = raw ?? MAX_CHAT_BACKFILL_COUNT;
+        if (countPerChat < 1 || countPerChat > MAX_BULK_BACKFILL_COUNT_PER_CHAT) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `--count-per-chat must be an integer between 1 and ${MAX_BULK_BACKFILL_COUNT_PER_CHAT}`,
+          );
+        }
+        const params = allAvailable ? { accountId, allAvailable } : { accountId, countPerChat };
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'chat:backfill-all',
+          params,
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
+        }
+        const data = OwnerBulkBackfillResponseSchema.parse(
+          await client.post('/owner/chats/backfill-all', { ...params, stepUp: stepUpRes.stepUp }),
+        );
+        const partial = data.incomplete + data.failed + data.timedOut > 0;
+        const summary =
+          `History import ${partial ? 'incomplete' : 'finished'} for ${data.chats} chats. ` +
+          `Received ${data.received} messages before deduplication. ` +
+          `Skipped ${data.skipped}, timed out ${data.timedOut}, failed ${data.failed}, ` +
+          `stalled ${data.incomplete}.\n`;
+        return { ...emitSuccess(data, summary), exitCode: partial ? 1 : 0 };
       }
 
       if (action === 'backfill') {

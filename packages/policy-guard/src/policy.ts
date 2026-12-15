@@ -20,6 +20,7 @@ import {
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   getJidKind,
+  isHistoryAlias,
   normalizeAccountMediaApproval,
   normalizeAccountOpenApproval,
   normalizeAccountRole,
@@ -141,8 +142,7 @@ export function isAutoAliasAllowedJid(jid: string): boolean {
 }
 
 /**
- * Evaluates the C2 self-identity precondition for `all_except_blacklist` auto-aliasing:
- * auto-aliasing is enabled strictly when `readMode === 'all_except_blacklist'` AND both
+ * Auto-aliasing needs an open read mode and both
  * `account.pnJid` and `account.lidJid` are known.
  */
 export function isAccountAutoAliasEligible(
@@ -150,7 +150,7 @@ export function isAccountAutoAliasEligible(
     readonly readMode?: AccountReadMode;
   },
 ): { readonly enabled: boolean; readonly disabledReason: 'missing_self_identity' | null } {
-  if (account.readMode !== 'all_except_blacklist') {
+  if (account.readMode !== 'all_except_blacklist' && account.readMode !== 'full') {
     return { enabled: false, disabledReason: null };
   }
   const hasPn = typeof account.pnJid === 'string' && account.pnJid.trim().length > 0;
@@ -990,7 +990,7 @@ function isElevationExpired(grant: Pick<ElevationGrant, 'expiresAt'>, nowMs: num
 
 function isAliasCoveredByElevationGrant(
   grant: Pick<ElevationGrant, 'targetMode' | 'aliasIds'>,
-  alias: Pick<PolicyAliasRecord, 'id' | 'source'>,
+  alias: Pick<PolicyAliasRecord, 'id' | 'source' | 'alias'>,
   accountWriteScope?: AccountWriteScope | null,
 ): boolean {
   if (grant.targetMode === 'whitelist') {
@@ -1001,6 +1001,7 @@ function isAliasCoveredByElevationGrant(
   }
   return (
     alias.source === 'auto' &&
+    !isHistoryAlias(alias.alias) &&
     normalizeAccountWriteScope(accountWriteScope ?? null) === 'known_chats'
   );
 }
@@ -1406,7 +1407,7 @@ function selectActiveElevationGrant(params: {
   readonly grants: readonly ElevationGrant[];
   readonly accountId: string;
   readonly tokenId: string;
-  readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source'>;
+  readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source' | 'alias'>;
   readonly action: ElevationAction;
   readonly nowMs: number;
   readonly accountWriteScope?: AccountWriteScope | null;
@@ -1804,6 +1805,10 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     }
   }
 
+  if (isHistoryAlias(input.alias.alias) && matchedMandate === null && matchedElevationGrant === null) {
+    throw createOracleFreeWriteDeniedError();
+  }
+
   const tainted = isTokenEffectivelyTainted(input.token);
   // #7: L3/L4 tokens may auto-queue ONLY via a bound mandate (or L4 elevation grant);
   // policy.approvalDefault auto-queueing applies only to legacy (permissionTier === null) tokens.
@@ -2019,7 +2024,8 @@ export function evaluateMediaDownloadPolicy(
         (err.code === 'ERR_POLICY_DENIED' ||
           err.code === 'ERR_MANDATE_EXPIRED' ||
           err.code === 'ERR_MANDATE_REVOKED');
-      if (mandateMayFallThrough && input.account.readMode === 'all_except_blacklist') {
+      if (mandateMayFallThrough &&
+          (input.account.readMode === 'all_except_blacklist' || input.account.readMode === 'full')) {
         matchedMandate = null;
       } else {
         throw err;
@@ -2028,7 +2034,8 @@ export function evaluateMediaDownloadPolicy(
   } else if (
     profiles.includes('read-only') &&
     input.policy?.allowMediaDownload !== true &&
-    input.account.readMode !== 'all_except_blacklist'
+    input.account.readMode !== 'all_except_blacklist' &&
+    input.account.readMode !== 'full'
   ) {
     throw new GatewayError(
       'ERR_POLICY_DENIED',
@@ -2194,6 +2201,9 @@ export function reevaluateOutboxAuthorization(
   }
 
   const elevationGrantId = outbox.elevationGrantId ?? null;
+  if (isHistoryAlias(alias.alias) && outbox.mandateId === null && elevationGrantId === null) {
+    return failReeval('ERR_POLICY_DENIED', 'History alias requires an explicit mandate or grant');
+  }
   if (outbox.mandateId !== null && elevationGrantId !== null) {
     return failReeval(
       'ERR_POLICY_DENIED',

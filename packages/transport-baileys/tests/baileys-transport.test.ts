@@ -2069,7 +2069,7 @@ describe('BaileysAccountTransport', () => {
     expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
 
     // 3. Fetch sends the ms timestamp + message key through Baileys.
-    const fetchPromise = transport.fetchHistory(request);
+    const fetchPromise = transport.fetchHistory({ ...request, includeOldest: true });
     expect(fakeSocket.fetchMessageHistoryCalls).toEqual([
       {
         count: 25,
@@ -2103,16 +2103,28 @@ describe('BaileysAccountTransport', () => {
         {
           key: { id: 'HIST-2', remoteJid: '1001001@lid', remoteJidAlt: requestedJid, fromMe: true },
           message: { conversation: 'older outbound' },
+          messageTimestamp: 1_695_000_000,
         },
       ],
       syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
     });
 
-    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+    await expect(fetchPromise).resolves.toEqual({
+      received: 2, timedOut: false,
+      oldest: { messageId: 'HIST-1', fromMe: false, timestampMs: 1_690_000_000_000 },
+    });
     const emittedIds = events.flatMap((event) =>
       event.event === 'inboundMessage' ? [event.payload.messageId] : [],
     );
     expect(emittedIds).toEqual(['HIST-1', 'HIST-2']);
+    expect(events.every(event => event.event !== 'inboundMessage' || event.payload.history)).toBe(true);
+
+    const emptyPage = transport.fetchHistory({ ...request, includeOldest: true });
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: requestedJid }], contacts: [], messages: [],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await expect(emptyPage).resolves.toEqual({ received: 0, timedOut: false });
 
     // 6. Unsolicited ON_DEMAND after the fetch settled is ignored by the listener.
     fakeSocket.emit('messaging-history.set', {

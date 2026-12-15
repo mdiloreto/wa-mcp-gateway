@@ -395,6 +395,8 @@ export interface StoredMessageRecord extends AgentMessage {
 }
 
 export interface AppendMessageInput {
+  readonly history?: boolean;
+  readonly fullOnly?: boolean;
   readonly accountId: string;
   readonly aliasId: string;
   readonly messageId: string;

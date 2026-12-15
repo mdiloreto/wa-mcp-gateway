@@ -14,6 +14,7 @@ import {
   OutboxStatusSchema,
   OwnerAccountUpdateBodySchema,
   OwnerBatchStepUpBodySchema,
+  OwnerBulkBackfillBodySchema,
   OwnerChatBackfillBodySchema,
   OwnerGroupCreateBodySchema,
   OwnerMandateCreateBodySchema,
@@ -290,6 +291,7 @@ export const OWNER_GATED_ROUTE_BODY_SCHEMAS = Object.freeze({
   'token:update_ceiling': OwnerTokenCeilingUpdateBodySchema,
   'account:identity': OwnerAccountIdentityBodySchema,
   'chat:backfill': OwnerChatBackfillBodySchema,
+  'chat:backfill-all': OwnerBulkBackfillBodySchema,
 });
 
 const AuditSeveritySchema = z.enum(['info', 'warn', 'high', 'critical']);
@@ -585,6 +587,14 @@ export class OwnerSocketServer {
           stepUp: body.stepUp,
         });
         sendJson(res, 201, created);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/owner/chats/backfill-all') {
+        const body = OwnerBulkBackfillBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        sendJson(res, 200, await this.core.backfillAllChats(body));
         return;
       }
 

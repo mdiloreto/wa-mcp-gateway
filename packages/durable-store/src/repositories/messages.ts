@@ -1,10 +1,12 @@
 import {
   AgentMessageMediaMetaSchema,
   GatewayError,
+  MAX_MESSAGE_SEARCH_LENGTH,
   MAX_WAIT_MESSAGES,
   MessageOriginSchema,
   UntrustedInboundFieldsSchema,
   UntrustedMenuOptionsSchema,
+  isFullSyncAlias,
   normalizeJid,
   sanitizeMenuOptions,
   type UntrustedInboundFields,
@@ -21,6 +23,9 @@ import type {
 } from '../types.js';
 
 export const DEFAULT_MAX_MESSAGES_PER_CHAT = 500;
+
+const VISIBLE_MESSAGE = `(m.full_only = 0 OR
+  EXISTS (SELECT 1 FROM accounts a WHERE a.id = m.account_id AND a.read_mode = 'full'))`;
 
 export function formatSameChatQuoteKey(aliasId: string, quotedMessageId: string): string {
   return `${aliasId}\0${quotedMessageId}`;
@@ -120,7 +125,7 @@ export function encodeMessageCursor(accountId: string, seq: number): string {
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
-export function decodeMessageCursor(cursor: string, expectedAccountId: string): number {
+function parseCursor(cursor: string, expectedAccountId: string): Record<string, unknown> {
   if (cursor.length === 0 || cursor.length > 512) {
     throw new GatewayError('ERR_VALIDATION', 'Invalid opaque message cursor', { field: 'cursor' });
   }
@@ -142,18 +147,6 @@ export function decodeMessageCursor(cursor: string, expectedAccountId: string): 
   }
 
   const candidate = parsed as Record<string, unknown>;
-  if (
-    candidate.v !== 1 ||
-    typeof candidate.accountId !== 'string' ||
-    typeof candidate.seq !== 'number' ||
-    !Number.isInteger(candidate.seq) ||
-    candidate.seq < 0
-  ) {
-    throw new GatewayError('ERR_VALIDATION', 'Invalid opaque message cursor payload', {
-      field: 'cursor',
-    });
-  }
-
   if (candidate.accountId !== expectedAccountId) {
     throw new GatewayError(
       'ERR_VALIDATION',
@@ -162,7 +155,37 @@ export function decodeMessageCursor(cursor: string, expectedAccountId: string): 
     );
   }
 
+  return candidate;
+}
+
+export function decodeMessageCursor(cursor: string, expectedAccountId: string): number {
+  const candidate = parseCursor(cursor, expectedAccountId);
+  if (
+    candidate.v !== 1 ||
+    typeof candidate.seq !== 'number' ||
+    !Number.isSafeInteger(candidate.seq) ||
+    candidate.seq < 0
+  ) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid opaque message cursor payload', {
+      field: 'cursor',
+    });
+  }
   return candidate.seq;
+}
+
+function decodeHistoryCursor(cursor: string, accountId: string): { timestamp: string; seq: number } {
+  const { v, timestamp, seq } = parseCursor(cursor, accountId);
+  if (
+    v !== 2 ||
+    typeof timestamp !== 'string' ||
+    !timestamp ||
+    typeof seq !== 'number' ||
+    !Number.isSafeInteger(seq) ||
+    seq < 1
+  ) {
+    throw new GatewayError('ERR_VALIDATION', 'Invalid history cursor', { field: 'cursor' });
+  }
+  return { timestamp, seq };
 }
 
 interface MessageRow {
@@ -171,6 +194,7 @@ interface MessageRow {
   readonly alias_id: string;
   readonly message_id: string;
   readonly account_seq: number;
+  readonly history: number;
   readonly direction: string;
   readonly origin: string;
   readonly participant_alias_id: string | null;
@@ -203,6 +227,7 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
 
   const base: StoredMessageRecord = {
     seq: row.account_seq,
+    ...(row.history === 1 ? { history: true } : {}),
     messageId: row.message_id,
     accountId: row.account_id,
     aliasId: row.alias_id,
@@ -221,6 +246,13 @@ function mapRowToMessage(row: MessageRow): StoredMessageRecord {
 
   return base;
 }
+
+interface AppendResult {
+  readonly record: StoredMessageRecord;
+  readonly inserted: boolean;
+}
+
+type HistoryAppendResult = AppendResult | { readonly record: null; readonly inserted: false };
 
 export interface MessagesRepositoryOptions {
   readonly maxMessagesPerChat?: number;
@@ -309,13 +341,12 @@ export class MessagesRepository {
 
   /**
    * Appends a sanitized message with a strictly monotonic per-account sequence number,
-   * enforces the bounded per-chat retention cap (updating prune watermarks + min_retained_seq),
+   * limits the rolling buffer separately from owner-authorized full history,
    * and notifies reactive waiters AFTER commit.
    */
-  public append(input: AppendMessageInput): {
-    readonly record: StoredMessageRecord;
-    readonly inserted: boolean;
-  } {
+  public append(input: AppendMessageInput & { readonly history?: false }): AppendResult;
+  public append(input: AppendMessageInput): HistoryAppendResult;
+  public append(input: AppendMessageInput): HistoryAppendResult {
     const validatedFields = UntrustedInboundFieldsSchema.parse(input.fields);
     const validatedMedia =
       input.media !== undefined ? AgentMessageMediaMetaSchema.parse(input.media) : null;
@@ -334,7 +365,27 @@ export class MessagesRepository {
     const quotedMessageId = input.quotedMessageId ?? null;
     const now = input.now ?? new Date().toISOString();
 
-    const outcome = this.database.transaction(() => {
+    const outcome = this.database.transaction<HistoryAppendResult>(() => {
+      const account = this.database.db
+        .prepare(
+          `SELECT a.read_mode, al.alias_name FROM accounts a
+           LEFT JOIN aliases al ON al.account_id = a.id AND al.alias_id = ? AND al.source = 'auto'
+           WHERE a.id = ?`,
+        )
+        .get(input.aliasId, input.accountId) as {
+        read_mode: string;
+        alias_name: string | null;
+      } | undefined;
+      if (account === undefined) {
+        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+      }
+
+      const fullOnly = input.fullOnly === true ||
+        (account.alias_name !== null && isFullSyncAlias(account.alias_name));
+      if (fullOnly && account.read_mode !== 'full') {
+        throw new GatewayError('ERR_POLICY_DENIED', 'Message requires full read mode');
+      }
+
       const existing = this.database.db
         .prepare('SELECT * FROM messages WHERE account_id = ? AND message_id = ?')
         .get(input.accountId, input.messageId) as MessageRow | undefined;
@@ -346,11 +397,18 @@ export class MessagesRepository {
         };
       }
 
-      const accountExists = this.database.db
-        .prepare('SELECT id FROM accounts WHERE id = ?')
-        .get(input.accountId) as { id: string } | undefined;
-      if (accountExists === undefined) {
-        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+      // Only full-mode imports have a separate archive. Legacy history uses free rolling slots.
+      if (input.history && !fullOnly) {
+        const full = this.database.db
+          .prepare(
+            `SELECT 1 FROM messages
+             WHERE account_id = ? AND alias_id = ? AND (history = 0 OR full_only = 0)
+             LIMIT 1 OFFSET ?`,
+          )
+          .get(input.accountId, input.aliasId, this.maxMessagesPerChat - 1);
+        if (full !== undefined) {
+          return { inserted: false, record: null };
+        }
       }
 
       this.database.db
@@ -377,8 +435,9 @@ export class MessagesRepository {
           `INSERT INTO messages (
             id, account_id, alias_id, message_id, account_seq, direction,
             origin, participant_alias_id, participant_jid, quoted_message_id,
-            timestamp, fields_json, media_meta_json, interactive_menu_json, menu_options_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            timestamp, fields_json, media_meta_json, interactive_menu_json, menu_options_json, created_at,
+            history, full_only
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           rowId,
@@ -397,46 +456,40 @@ export class MessagesRepository {
           input.interactiveMenu !== undefined ? JSON.stringify(input.interactiveMenu) : null,
           validatedMenuOptions !== null ? JSON.stringify(validatedMenuOptions) : null,
           now,
+          input.history ? 1 : 0,
+          fullOnly ? 1 : 0,
         );
 
-      // Enforce bounded per-chat message retention while keeping account_seq strictly monotonic
-      // and advancing per-alias prune watermarks + min_retained_seq atomically.
-      const prunedMaxRow = this.database.db
-        .prepare(
-          `SELECT MAX(account_seq) AS max_seq
-           FROM messages
-           WHERE account_id = ?
-             AND alias_id = ?
-             AND id NOT IN (
-               SELECT id FROM messages
-               WHERE account_id = ? AND alias_id = ?
-               ORDER BY account_seq DESC
-               LIMIT ?
-             )`,
-        )
-        .get(
-          input.accountId,
-          input.aliasId,
-          input.accountId,
-          input.aliasId,
-          this.maxMessagesPerChat,
-        ) as { max_seq: number | null } | undefined;
-
-      if (prunedMaxRow !== undefined && prunedMaxRow.max_seq !== null) {
-        this.database.db
+      // Only live appends enforce the existing cap. Preserve live sequence order and
+      // release imported slots oldest timestamp first, without changing live watermarks.
+      if (!input.history) {
+        const excess = this.database.db
           .prepare(
-            `DELETE FROM messages
-             WHERE account_id = ? AND alias_id = ? AND account_seq <= ?`,
+            `SELECT id, account_seq, history FROM messages
+             WHERE account_id = ? AND alias_id = ? AND (history = 0 OR full_only = 0)
+             ORDER BY history ASC, CASE WHEN history = 1 THEN timestamp END DESC, account_seq DESC
+             LIMIT -1 OFFSET ?`,
           )
-          .run(input.accountId, input.aliasId, prunedMaxRow.max_seq);
-
-        this.recordPrunedWatermarks([
-          {
-            accountId: input.accountId,
-            aliasId: input.aliasId,
-            maxSeq: prunedMaxRow.max_seq,
-          },
-        ]);
+          .all(input.accountId, input.aliasId, this.maxMessagesPerChat) as {
+          id: string;
+          account_seq: number;
+          history: number;
+        }[];
+        if (excess.length > 0) {
+          const remove = this.database.db.prepare(
+            'DELETE FROM messages WHERE account_id = ? AND alias_id = ? AND id = ?',
+          );
+          let maxSeq = 0;
+          for (const row of excess) {
+            remove.run(input.accountId, input.aliasId, row.id);
+            if (row.history === 0) {
+              maxSeq = Math.max(maxSeq, row.account_seq);
+            }
+          }
+          this.recordPrunedWatermarks([
+            { accountId: input.accountId, aliasId: input.aliasId, maxSeq },
+          ]);
+        }
       }
 
       const created = this.database.db
@@ -453,7 +506,7 @@ export class MessagesRepository {
       };
     });
 
-    if (outcome.inserted && this.onMessageCommitted !== undefined) {
+    if (outcome.inserted && !outcome.record.history && this.onMessageCommitted !== undefined) {
       this.onMessageCommitted(outcome.record, { participantJid });
     }
 
@@ -468,7 +521,7 @@ export class MessagesRepository {
     return this.database.transaction(() => {
       const grouped = this.database.db
         .prepare(
-          `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+          `SELECT account_id, alias_id, MAX(CASE WHEN history = 0 THEN account_seq ELSE 0 END) AS max_seq
            FROM messages
            WHERE created_at < ?
              AND (? IS NULL OR account_id = ?)
@@ -532,7 +585,7 @@ export class MessagesRepository {
         const aliasPlaceholders = uniqueAliasIds.map(() => '?').join(', ');
         grouped = this.database.db
           .prepare(
-            `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+            `SELECT account_id, alias_id, MAX(CASE WHEN history = 0 THEN account_seq ELSE 0 END) AS max_seq
              FROM messages
              WHERE account_id = ? AND alias_id IN (${aliasPlaceholders})
              GROUP BY account_id, alias_id`,
@@ -617,7 +670,7 @@ export class MessagesRepository {
 
       const grouped = this.database.db
         .prepare(
-          `SELECT account_id, alias_id, MAX(account_seq) AS max_seq
+          `SELECT account_id, alias_id, MAX(CASE WHEN history = 0 THEN account_seq ELSE 0 END) AS max_seq
            FROM messages
            WHERE account_id = ? AND alias_id IN (${placeholders})
            GROUP BY account_id, alias_id`,
@@ -678,9 +731,16 @@ export class MessagesRepository {
     return encodeMessageCursor(accountId, this.getLastSeq(accountId));
   }
 
+  // Ingest deduplication must also catch hidden history after a downgrade.
+  public hasStoredMessage(accountId: string, messageId: string): boolean {
+    return this.database.db
+      .prepare('SELECT 1 FROM messages WHERE account_id = ? AND message_id = ?')
+      .get(accountId, messageId) !== undefined;
+  }
+
   public getByMessageId(accountId: string, messageId: string): StoredMessageRecord | null {
     const row = this.database.db
-      .prepare('SELECT * FROM messages WHERE account_id = ? AND message_id = ?')
+      .prepare(`SELECT * FROM messages m WHERE account_id = ? AND message_id = ? AND ${VISIBLE_MESSAGE}`)
       .get(accountId, messageId) as MessageRow | undefined;
     return row === undefined ? null : mapRowToMessage(row);
   }
@@ -692,8 +752,8 @@ export class MessagesRepository {
   public getOldestForAlias(accountId: string, aliasId: string): StoredMessageRecord | null {
     const row = this.database.db
       .prepare(
-        `SELECT * FROM messages
-         WHERE account_id = ? AND alias_id = ?
+        `SELECT * FROM messages m
+         WHERE account_id = ? AND alias_id = ? AND ${VISIBLE_MESSAGE}
          ORDER BY timestamp ASC, account_seq ASC
          LIMIT 1`,
       )
@@ -707,7 +767,7 @@ export class MessagesRepository {
    */
   public getParticipantJidByMessageId(accountId: string, messageId: string): string | null {
     const row = this.database.db
-      .prepare('SELECT participant_jid FROM messages WHERE account_id = ? AND message_id = ?')
+      .prepare(`SELECT participant_jid FROM messages m WHERE account_id = ? AND message_id = ? AND ${VISIBLE_MESSAGE}`)
       .get(accountId, messageId) as { participant_jid: string | null } | undefined;
     return row?.participant_jid ?? null;
   }
@@ -762,9 +822,20 @@ export class MessagesRepository {
   public listAfterSeq(
     accountId: string,
     afterSeq: number,
-    options?: AliasScopeFilterOptions & { readonly limit?: number },
+    options?: AliasScopeFilterOptions & { readonly limit?: number; readonly liveOnly?: boolean },
   ): StoredMessageRecord[] {
     const limit = Math.min(Math.max(options?.limit ?? MAX_WAIT_MESSAGES, 1), MAX_WAIT_MESSAGES);
+    return this.readPage(accountId, { afterSeq, liveOnly: options?.liveOnly }, limit, options);
+  }
+
+  private readPage(
+    accountId: string,
+    page:
+      | { afterSeq: number; liveOnly?: boolean }
+      | { before?: { timestamp: string; seq: number }; search?: string },
+    limit: number,
+    options?: AliasScopeFilterOptions,
+  ): StoredMessageRecord[] {
     const effectiveAliasIds = resolveEffectiveAliasIds(options);
 
     if (effectiveAliasIds !== null && effectiveAliasIds.length === 0) {
@@ -778,8 +849,29 @@ export class MessagesRepository {
     const excludedParticipantJids = normalizeParticipantJidList(options?.excludedParticipantJids);
     const hideAutoAliases = options?.hideAutoAliases === true;
 
-    const clauses: string[] = ['m.account_id = ?', 'm.account_seq > ?'];
-    const params: (string | number)[] = [accountId, afterSeq];
+    const clauses: string[] = ['m.account_id = ?', VISIBLE_MESSAGE];
+    const params: (string | number)[] = [accountId];
+    if ('afterSeq' in page) {
+      clauses.push('m.account_seq > ?');
+      params.push(page.afterSeq);
+      if (page.liveOnly) {
+        clauses.push('m.history = 0');
+      }
+    } else {
+      if (page.before !== undefined) {
+        clauses.push('(m.timestamp, m.account_seq) < (?, ?)');
+        params.push(page.before.timestamp, page.before.seq);
+      }
+      if (page.search !== undefined) {
+        clauses.push(`m.id IN (
+          SELECT k.message_id FROM message_search_keys k
+          JOIN message_search ON message_search.rowid = k.id
+          WHERE message_search MATCH ?
+        )`);
+        // Quote user input as a single FTS literal, never an expression.
+        params.push(`"${page.search.replaceAll('"', '""')}"`);
+      }
+    }
 
     if (effectiveAliasIds !== null) {
       clauses.push(`m.alias_id IN (${effectiveAliasIds.map(() => '?').join(', ')})`);
@@ -817,7 +909,7 @@ export class MessagesRepository {
         `SELECT m.*
          FROM messages m
          WHERE ${clauses.join(' AND ')}
-         ORDER BY m.account_seq ASC
+         ORDER BY ${'afterSeq' in page ? 'm.account_seq ASC' : 'm.timestamp DESC, m.account_seq DESC'}
          LIMIT ?`,
       )
       .all(...params) as unknown as MessageRow[];
@@ -828,6 +920,8 @@ export class MessagesRepository {
   public list(
     options: AliasScopeFilterOptions & {
       readonly accountId: string;
+      readonly order?: 'forward' | 'backward';
+      readonly search?: string;
       readonly cursor?: string;
       readonly limit?: number;
     },
@@ -836,6 +930,33 @@ export class MessagesRepository {
     readonly nextCursor: string | null;
     readonly cursorExpired: boolean;
   } {
+    if (options.order === 'backward' || options.search !== undefined) {
+      const { accountId, cursor, search, limit = MAX_WAIT_MESSAGES } = options;
+      if (
+        options.order === 'forward' ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_WAIT_MESSAGES ||
+        (search !== undefined &&
+          (search.length > MAX_MESSAGE_SEARCH_LENGTH ||
+            search.includes('\0') ||
+            !/[\p{L}\p{N}]/u.test(search)))
+      ) {
+        throw new GatewayError('ERR_VALIDATION', 'Invalid history search or page size');
+      }
+      const before = cursor === undefined ? undefined : decodeHistoryCursor(cursor, accountId);
+      const messages = this.readPage(accountId, { before, search }, limit + 1, options);
+      let nextCursor: string | null = null;
+      const last = messages[limit - 1];
+      if (messages.length > limit && last !== undefined) {
+        messages.pop();
+        nextCursor = Buffer.from(JSON.stringify({
+          v: 2, accountId, timestamp: last.timestamp, seq: last.seq,
+        })).toString('base64url');
+      }
+      return { messages, nextCursor, cursorExpired: false };
+    }
+
     const effectiveAliasIds = resolveEffectiveAliasIds(options);
     const afterSeq =
       options.cursor !== undefined ? decodeMessageCursor(options.cursor, options.accountId) : 0;
@@ -847,28 +968,12 @@ export class MessagesRepository {
       options.excludedAliasIds,
     );
 
-    const messages = this.listAfterSeq(options.accountId, afterSeq, {
-      ...(options.aliasId !== undefined ? { aliasId: options.aliasId } : {}),
-      ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
-      ...(options.allowedAliasIds !== undefined
-        ? { allowedAliasIds: options.allowedAliasIds }
-        : {}),
-      ...(options.excludedAliasIds !== undefined
-        ? { excludedAliasIds: options.excludedAliasIds }
-        : {}),
-      ...(options.excludedParticipantJids !== undefined
-        ? { excludedParticipantJids: options.excludedParticipantJids }
-        : {}),
-      ...(options.hideAutoAliases !== undefined
-        ? { hideAutoAliases: options.hideAutoAliases }
-        : {}),
-      ...(options.limit !== undefined ? { limit: options.limit } : {}),
-    });
+    const messages = this.listAfterSeq(options.accountId, afterSeq, options);
 
     const lastMessage = messages[messages.length - 1];
     let nextCursor: string | null;
-    if (cursorExpired) {
-      const advancedSeq = Math.max(afterSeq, effectiveMaxPrunedSeq, lastMessage?.seq ?? 0);
+    if (cursorExpired && lastMessage === undefined) {
+      const advancedSeq = Math.max(afterSeq, effectiveMaxPrunedSeq);
       nextCursor = encodeMessageCursor(options.accountId, advancedSeq);
     } else if (lastMessage !== undefined) {
       nextCursor = lastMessage.cursor;
@@ -942,8 +1047,8 @@ export class MessagesRepository {
 
       const conditionSql = aliasPredicates.join(' OR ');
       const sql = `
-        SELECT alias_id, message_id FROM messages
-        WHERE account_id = ? AND (${conditionSql})
+        SELECT alias_id, message_id FROM messages m
+        WHERE account_id = ? AND ${VISIBLE_MESSAGE} AND (${conditionSql})
         UNION
         SELECT alias_id, message_id FROM outbox
         WHERE account_id = ? AND (${conditionSql})
