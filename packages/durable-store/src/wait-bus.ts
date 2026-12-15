@@ -84,6 +84,9 @@ export class MessageWaitBus {
    * on the same account experience zero spurious wakeups.
    */
   public notify(record: StoredMessageRecord, internalMeta?: MessageCommitInternalMeta): void {
+    if (record.history) {
+      return;
+    }
     const waiters = this.waitersByAccount.get(record.accountId);
     if (waiters === undefined || waiters.size === 0) {
       return;
@@ -269,6 +272,7 @@ export class MessageWaitBus {
         );
 
         const rows = this.messages.listAfterSeq(options.accountId, afterSeq, {
+          liveOnly: true,
           ...(options.aliasId !== undefined ? { aliasId: options.aliasId } : {}),
           ...(options.aliasIds !== undefined ? { aliasIds: options.aliasIds } : {}),
           ...(options.allowedAliasIds !== undefined
@@ -287,10 +291,7 @@ export class MessageWaitBus {
         });
 
         if (cursorExpired || rows.length > 0) {
-          const lastReturnedSeq = rows[rows.length - 1]?.seq ?? 0;
-          const nextSeq = cursorExpired
-            ? Math.max(afterSeq, effectiveMaxPrunedSeq, lastReturnedSeq)
-            : Math.max(afterSeq, lastReturnedSeq);
+          const nextSeq = rows[rows.length - 1]?.seq ?? Math.max(afterSeq, effectiveMaxPrunedSeq);
           finishResolve({
             accountId: options.accountId,
             messages: rows,

@@ -291,6 +291,7 @@ export type TransportPairingCodeEventPayload = z.infer<
 >;
 
 export const TransportInboundMessageEventPayloadSchema = z.strictObject({
+  history: z.boolean().optional(),
   messageId: z.string().min(1),
   remoteJid: z.string().min(1),
   remoteJidAlt: z.string().min(1).optional(),

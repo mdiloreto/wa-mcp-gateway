@@ -64,6 +64,8 @@ import {
   OutboxStatusViewSchema,
   OwnerAccountUpdateBodySchema,
   OwnerBatchStepUpBodySchema,
+  OwnerBulkBackfillBodySchema,
+  OwnerBulkBackfillResponseSchema,
   OwnerChatBackfillBodySchema,
   OwnerChatBackfillResponseSchema,
   OwnerChatsListResponseSchema,
@@ -564,6 +566,11 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       allowlisted: true,
     };
     expect(AgentAliasSchema.parse(agentAlias)).toEqual(agentAlias);
+    expect(AgentAliasSchema.safeParse({ ...agentAlias, untrustedName: 'raw' }).success).toBe(false);
+    expect(AgentAliasSchema.safeParse({
+      ...agentAlias,
+      untrustedName: { untrusted: true, value: 'friend', truncated: false },
+    }).success).toBe(true);
     expect(AgentAliasSchema.safeParse({ ...agentAlias, altJids: ['987654321@lid'] }).success).toBe(
       false,
     );
@@ -585,6 +592,7 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       fields: sanitizeUntrustedInboundFields({ text: 'hi group' }),
     };
     expect(AgentMessageSchema.parse(groupMsg)).toEqual(groupMsg);
+    expect(AgentMessageSchema.parse({ ...groupMsg, history: true }).history).toBe(true);
     expect(
       AgentMessageSchema.safeParse({ ...groupMsg, origin: 'gateway' }).success,
     ).toBe(true);
@@ -1095,9 +1103,27 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
     }
   });
 
+  it('bounds list search and owner bulk history without changing the wait contract', () => {
+    const input = { accountId: 'acc_1', order: 'backward', search: 'hello' };
+    expect(WaMessagesListInputSchema.parse(input)).toEqual(input);
+    expect(WaMessagesWaitInputSchema.safeParse(input).success).toBe(false);
+    for (const search of ['', 'x'.repeat(257)]) {
+      expect(WaMessagesListInputSchema.safeParse({ ...input, search }).success).toBe(false);
+    }
+    const bulk = { accountId: 'acc_1', countPerChat: 500 };
+    expect(OwnerBulkBackfillBodySchema.parse(bulk)).toEqual(bulk);
+    for (const countPerChat of [0, 501, 0.5]) {
+      expect(OwnerBulkBackfillBodySchema.safeParse({ ...bulk, countPerChat }).success).toBe(false);
+    }
+    const result = { accountId: 'acc_1', chats: 1, received: 5, timedOut: 0, failed: 0, skipped: 0 };
+    expect(OwnerBulkBackfillResponseSchema.parse(result)).toEqual(result);
+    expect(OwnerBulkBackfillResponseSchema.safeParse({ ...result, failed: -1 }).success).toBe(false);
+  });
+
   it('validates V1.3 permission tiers, read modes, auto-alias constants, blacklists, passkey WebAuthn, elevations, and batch step-up schemas', () => {
     // Read modes & auto-alias constants
-    expect(ACCOUNT_READ_MODES).toEqual(['whitelist', 'all_except_blacklist']);
+    expect(ACCOUNT_READ_MODES).toEqual(['whitelist', 'all_except_blacklist', 'full']);
+    expect(normalizeAccountReadMode('full')).toBe('full');
     expect(DEFAULT_ACCOUNT_READ_MODE).toBe('whitelist');
     expect(normalizeAccountReadMode()).toBe('whitelist');
     expect(normalizeAccountReadMode(null)).toBe('whitelist');

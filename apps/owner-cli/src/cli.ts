@@ -1692,6 +1692,7 @@ const MEDIA_APPROVAL_RANK: Readonly<Record<AccountMediaApproval, number>> = {
 const READ_MODE_RANK: Readonly<Record<AccountReadMode, number>> = {
   whitelist: 0,
   all_except_blacklist: 1,
+  full: 2,
 };
 const SEND_QUOTA_LIMIT_KEYS = [
   'perMinute',
