@@ -378,9 +378,9 @@ wa-owner chats backfill-all --account work --all-available --wait-passkey --json
 
 Choose `--count-per-chat N` (1–500, default 200) instead of `--all-available` for a bounded run. The broker requests at most 200 messages per page, one page at a time. A run can take hours. The CLI keeps the import connection open and the broker records per-chat progress as `chat_history_import_progress`.
 
-In all-available mode the broker starts at a synthetic current anchor and walks toward older messages. If the phone ignores that anchor, starting from a stored message may miss newer messages. Inspect `timedOut`, `failed` and `incomplete` even when `received` is positive. Any of those three counts above zero gives exit status 1 with the summary intact. `skipped` includes ineligible chats. The phone determines how much history is available.
+With `--all-available`, the broker starts at a synthetic anchor for the current time and pages toward older messages. If the first request returns no messages, the broker retries once from the newest stored message when available. It flags the possible gap because that fallback can miss newer messages. Inspect `timedOut`, `failed` and `incomplete` even when `received` is positive. Any of those three counts above zero gives exit status 1 with the summary intact. `skipped` includes ineligible chats. The phone determines how much history is available.
 
-Full mode also includes eligible owner messages and synchronized aliases. The `open` preset still selects `all_except_blacklist`. A downgrade to that mode hides full-only data without deleting it. Explicit purges still apply.
+Use [`wa_messages_list`](mcp-clients.md#searching-imported-history) with `search` to find a literal phrase in message text or captions. Full mode also includes eligible owner messages and synchronized aliases. The `open` preset still selects `all_except_blacklist`. A downgrade to that mode hides full-only data without deleting it. Explicit purges still apply.
 
 #### Single chat
 
