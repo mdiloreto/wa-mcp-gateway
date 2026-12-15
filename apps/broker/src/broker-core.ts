@@ -5,6 +5,7 @@ import {
   AUTO_ALIAS_PREFIX,
   FULL_SYNC_ALIAS_PREFIX,
   isFullSyncAlias,
+  isHistoryAlias,
   OwnerBulkBackfillResponseSchema,
   type OwnerBulkBackfillBody,
   type OwnerBulkBackfillResponse,
@@ -1415,7 +1416,8 @@ export class BrokerCore {
     const ownerAliases = aliases.filter((a) => a.source === 'owner');
     const autoAliases = aliases.filter((a) => a.source === 'auto');
 
-    if (ownerAliases.length >= 2) {
+    // Never inherit a different alias's permissions through an observed JID pair.
+    if (ownerAliases.length >= 2 || aliases.some((a) => isHistoryAlias(a.alias))) {
       return null;
     }
 
@@ -1570,6 +1572,7 @@ export class BrokerCore {
       readonly remoteJid: string;
       readonly remoteJidAlt?: string;
       readonly fromMe: boolean;
+      readonly history?: boolean;
     },
     knownChat = false,
   ): AliasRecord | null {
@@ -1578,7 +1581,14 @@ export class BrokerCore {
       payload.remoteJidAlt,
     ]);
     if (chatResolution.status === 'matched') {
-      return chatResolution.alias;
+      if (!isFullSyncAlias(chatResolution.alias.alias) || account.readMode !== 'all_except_blacklist') {
+        return chatResolution.alias;
+      }
+      if (knownChat || payload.history || payload.fromMe ||
+          this.store.messages.hasStoredMessage(account.id, payload.messageId) ||
+          this.store.blacklists.resolveExcludedAliasIds(account.id, null, 'read').has(chatResolution.alias.id)) {
+        return null;
+      }
     }
     if (chatResolution.status === 'conflict') {
       if (knownChat) {
@@ -1599,7 +1609,7 @@ export class BrokerCore {
       return null;
     }
 
-    // `not_found` -> evaluate Layer 2 auto-alias eligibility & fail-closed guards (C2, C5, H4, M3, R13).
+    // Live activation after a downgrade must pass the same guards as new discovery.
     const eligibility = isAccountAutoAliasEligible(account);
     if (!eligibility.enabled) {
       return null;
@@ -1627,6 +1637,15 @@ export class BrokerCore {
     const syncOnly = knownChat || payload.fromMe;
     if (!knownChat && !this.canCreateAutoAlias(account)) {
       return null;
+    }
+
+    if (chatResolution.status === 'matched') {
+      try {
+        return this.store.aliases.activateFullSyncAlias(chatResolution.alias.id);
+      } catch {
+        this.logger.warn({ accountId: account.id }, 'Failed to activate history alias for live reads');
+        return null;
+      }
     }
 
     const normalizedRemote = normalizeJid(payload.remoteJid);
@@ -2935,6 +2954,7 @@ export class BrokerCore {
         let remaining = input.allAvailable ? Infinity : countPerChat;
         let received = 0;
         let outcome: 'complete' | 'skipped' | 'timedOut' | 'failed' | 'incomplete' = 'complete';
+        let initialFailure: 'timedOut' | 'failed' | undefined;
         // A stored cursor alone would skip gaps and owner messages from before full mode.
         const start = input.allAvailable ? null : this.store.messages.getOldestForAlias(accountId, target.id);
         let anchor = start && this.historyAnchor(start);
@@ -2942,7 +2962,7 @@ export class BrokerCore {
         while (remaining > 0) {
           const current = this.requireFullHistoryAccount(accountId, account);
           const alias = this.store.aliases.getById(target.id);
-          if (alias === null || alias.accountId !== accountId || alias.jid !== target.jid ||
+          if (alias?.accountId !== accountId || alias.jid !== target.jid ||
               this.store.blacklists.resolveExcludedAliasIds(accountId, null, 'read').has(alias.id)) {
             outcome = 'skipped';
             break;
@@ -2980,6 +3000,7 @@ export class BrokerCore {
               accountId, aliasId: alias.id, order: 'backward', limit: 1,
             }).messages;
             if (latest) {
+              initialFailure = page === undefined ? 'failed' : page.timedOut ? 'timedOut' : undefined;
               anchor = this.historyAnchor(latest);
               outcome = 'incomplete';
               continue;
@@ -3005,6 +3026,7 @@ export class BrokerCore {
           }
           anchor = next;
         }
+        outcome = initialFailure ?? outcome;
         if (outcome !== 'complete') {
           summary[outcome]++;
         }
@@ -5505,11 +5527,6 @@ export class BrokerCore {
       tokenId,
       'read',
     );
-    if (account.readMode !== 'full') {
-      for (const id of this.store.aliases.listFullSyncAliasIds(account.id)) {
-        excludedAliasIds.add(id);
-      }
-    }
     const excludedParticipantJids = new Set(
       this.store.blacklists.resolveExcludedJids(account.id, 'read', tokenId),
     );
@@ -5531,7 +5548,8 @@ export class BrokerCore {
     if (excludedAliasIds.has(alias.id)) {
       return true;
     }
-    return account.readMode === 'whitelist' && alias.source === 'auto';
+    return (account.readMode === 'whitelist' && alias.source === 'auto') ||
+      (account.readMode !== 'full' && isFullSyncAlias(alias.alias));
   }
 
   public agentListAliases(
@@ -5545,13 +5563,10 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
     const visibleAliases = this.store.aliases
       .listByAccount(accountId)
-      .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+      .filter((a) => !this.isAliasHiddenFromAgentRead(account, excludedAliasIds, a));
 
     const authorizedAliasIds = resolveAuthorizedReadAliases(
       token,
@@ -5644,7 +5659,7 @@ export class BrokerCore {
     if (token.readAliasIds !== null) {
       const visibleAliases = this.store.aliases
         .listByAccount(input.accountId)
-        .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+        .filter((a) => !this.isAliasHiddenFromAgentRead(account, excludedAliasIds, a));
       effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
         token,
         input.accountId,
@@ -5686,10 +5701,9 @@ export class BrokerCore {
       accountId: input.accountId,
       messages: this.projectAgentMessages(
         token,
-        input.accountId,
+        account,
         result.messages,
         excludedAliasIds,
-        hideAutoAliases,
         excludedParticipantJids,
       ),
       nextCursor: result.nextCursor,
@@ -5746,7 +5760,7 @@ export class BrokerCore {
       if (freshToken.readAliasIds !== null) {
         const visibleAliases = this.store.aliases
           .listByAccount(input.accountId)
-          .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+          .filter((a) => !this.isAliasHiddenFromAgentRead(freshAccount, excludedAliasIds, a));
         effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
           freshToken,
           input.accountId,
@@ -5808,14 +5822,7 @@ export class BrokerCore {
       }
 
       const postExclusion = this.getAgentReadExclusionContext(postAccount, postToken.id);
-      const autoAliasIds = postExclusion.hideAutoAliases
-        ? new Set(
-            this.store.aliases
-              .listByAccount(input.accountId)
-              .filter((a) => a.source === 'auto')
-              .map((a) => a.id),
-          )
-        : null;
+      const autoAliasIds = this.hiddenAutoAliasIds(postAccount);
 
       const filteredMessages = result.messages.filter((m) => {
         if (m.history || (postToken.readAliasIds !== null && !postToken.readAliasIds.includes(m.aliasId)) ||
@@ -5859,10 +5866,9 @@ export class BrokerCore {
           accountId: result.accountId,
           messages: this.projectAgentMessages(
             postToken,
-            result.accountId,
+            postAccount,
             filteredMessages,
             postExclusion.excludedAliasIds,
-            postExclusion.hideAutoAliases,
             postExclusion.excludedParticipantJids,
           ),
           cursor: result.cursor,
@@ -6324,20 +6330,14 @@ export class BrokerCore {
     account: AccountRecord,
     outboxId: string,
   ): OutboxRecord {
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
     const item = this.store.outbox.getById(outboxId, account.id);
     if (item === null) {
       assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
     const itemAlias = this.store.aliases.getById(item.aliasId);
-    if (
-      excludedAliasIds.has(item.aliasId) ||
-      (hideAutoAliases && itemAlias?.source === 'auto')
-    ) {
+    if (this.isAliasHiddenFromAgentRead(account, excludedAliasIds, itemAlias)) {
       // M4: Oracle-free parity — identical response as nonexistent outbox item.
       assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
@@ -6419,18 +6419,8 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
-    const hiddenAutoAliasIds = hideAutoAliases
-      ? new Set(
-          this.store.aliases
-            .listByAccount(accountId)
-            .filter((a) => a.source === 'auto')
-            .map((a) => a.id),
-        )
-      : null;
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
+    const hiddenAutoAliasIds = this.hiddenAutoAliasIds(account);
 
     const isVisibleAliasId = (aliasId: string): boolean =>
       !excludedAliasIds.has(aliasId) && !hiddenAutoAliasIds?.has(aliasId);
@@ -6719,26 +6709,31 @@ export class BrokerCore {
     };
   }
 
+  private hiddenAutoAliasIds(account: AccountRecord): ReadonlySet<string> | null {
+    if (account.readMode === 'full') {
+      return null;
+    }
+    if (account.readMode === 'all_except_blacklist') {
+      return this.store.aliases.listFullSyncAliasIds(account.id);
+    }
+    return new Set(
+      this.store.aliases.listByAccount(account.id).filter((a) => a.source === 'auto').map((a) => a.id),
+    );
+  }
+
   private projectAgentMessages(
     token: TokenRecord,
-    accountId: string,
+    account: AccountRecord,
     records: readonly StoredMessageRecord[],
     excludedAliasIds?: ReadonlySet<string>,
-    hideAutoAliases = false,
     excludedParticipantJids?: ReadonlySet<string>,
   ): AgentMessage[] {
+    const accountId = account.id;
     if (records.length === 0) {
       return [];
     }
 
-    const hiddenAutoAliasIds = hideAutoAliases
-      ? new Set(
-          this.store.aliases
-            .listByAccount(accountId)
-            .filter((a) => a.source === 'auto')
-            .map((a) => a.id),
-        )
-      : null;
+    const hiddenAutoAliasIds = this.hiddenAutoAliasIds(account);
 
     const isParticipantHidden = (participantId: string): boolean =>
       Boolean(excludedAliasIds?.has(participantId)) || Boolean(hiddenAutoAliasIds?.has(participantId));

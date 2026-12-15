@@ -1551,13 +1551,13 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
         h.broker.core.handleTransportEvent('slot-1', {
           type: 'event', slotId: 'slot-1', event: 'inboundMessage', timestamp,
           payload: {
-            messageId: 'page-' + page, remoteJid, fromMe: page === 1, history: true,
+            messageId: `page-${String(page)}`, remoteJid, fromMe: page === 1, history: true,
             timestamp, hasMedia: false, fields: sanitizeUntrustedInboundFields({ text: 'import' }),
           },
         });
         return {
           received: count, timedOut: false,
-          oldest: { messageId: 'page-' + page, fromMe: page === 1, timestampMs: Date.parse(timestamp) },
+          oldest: { messageId: `page-${String(page)}`, fromMe: page === 1, timestampMs: Date.parse(timestamp) },
         };
       },
     });
@@ -1605,8 +1605,16 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect((await run()).body).toMatchObject({ incomplete: 1 });
     expect(slot.fetchedHistories[3]?.anchor.messageId).not.toBe('page-2');
     expect(slot.fetchedHistories[4]?.anchor.messageId).toBe('page-1');
-    slot.handlers.onFetchHistory = () => ({ received: 0, timedOut: true });
-    expect((await run()).body).toMatchObject({ timedOut: 1 });
+    slot.handlers.onFetchHistory = ({ anchor }) => ({ received: 0, timedOut: anchor.messageId !== 'page-1' });
+    expect((await run()).body).toMatchObject({ timedOut: 1, incomplete: 0 });
+    expect(slot.fetchedHistories.at(-1)?.anchor.messageId).toBe('page-1');
+    slot.handlers.onFetchHistory = ({ anchor }) => {
+      if (anchor.messageId !== 'page-1') {
+        throw new Error('Synthetic anchor unsupported');
+      }
+      return { received: 0, timedOut: false };
+    };
+    expect((await run()).body).toMatchObject({ failed: 1, incomplete: 0 });
     expect(slot.fetchedHistories.at(-1)?.anchor.messageId).toBe('page-1');
     slot.handlers.onFetchHistory = () => {
       h.broker.core.ownerUpdateAccount({ accountId, readMode: 'all_except_blacklist', stepUp: undefined });
@@ -1614,7 +1622,7 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     };
     expect((await run()).status).toBe(403);
     expect(h.broker.store.messages.list({ accountId }).messages).toEqual([]);
-    expect(slot.fetchedHistories).toHaveLength(8);
+    expect(slot.fetchedHistories).toHaveLength(10);
   });
 
   it('step-up gates owner chat backfill, resolves stored/synthetic anchors, forwards fetchHistory, and audits without JIDs or content', async () => {

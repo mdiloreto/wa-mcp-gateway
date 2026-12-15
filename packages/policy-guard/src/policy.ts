@@ -20,7 +20,7 @@ import {
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   getJidKind,
-  isFullSyncAlias,
+  isHistoryAlias,
   normalizeAccountMediaApproval,
   normalizeAccountOpenApproval,
   normalizeAccountRole,
@@ -1001,7 +1001,7 @@ function isAliasCoveredByElevationGrant(
   }
   return (
     alias.source === 'auto' &&
-    !isFullSyncAlias(alias.alias) &&
+    !isHistoryAlias(alias.alias) &&
     normalizeAccountWriteScope(accountWriteScope ?? null) === 'known_chats'
   );
 }
@@ -1805,7 +1805,7 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     }
   }
 
-  if (isFullSyncAlias(input.alias.alias) && matchedMandate === null && matchedElevationGrant === null) {
+  if (isHistoryAlias(input.alias.alias) && matchedMandate === null && matchedElevationGrant === null) {
     throw createOracleFreeWriteDeniedError();
   }
 
@@ -2201,7 +2201,7 @@ export function reevaluateOutboxAuthorization(
   }
 
   const elevationGrantId = outbox.elevationGrantId ?? null;
-  if (isFullSyncAlias(alias.alias) && outbox.mandateId === null && elevationGrantId === null) {
+  if (isHistoryAlias(alias.alias) && outbox.mandateId === null && elevationGrantId === null) {
     return failReeval('ERR_POLICY_DENIED', 'History alias requires an explicit mandate or grant');
   }
   if (outbox.mandateId !== null && elevationGrantId !== null) {

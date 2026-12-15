@@ -4,10 +4,11 @@ import {
   GATEWAY_CAPABILITIES,
   MAX_AGENT_AUDIO_DOWNLOAD_BYTES,
   MAX_AGENT_MEDIA_BYTES,
+  MAX_AUTO_ALIASES_PER_HOUR,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
 } from '@wa-mcp-gateway/core-contracts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createStepUpCred,
   createTestBroker,
@@ -210,7 +211,10 @@ describe('Broker Agent HTTP API v1', () => {
     const accountId = 'acct-1';
     const remoteJid = '15558889999@s.whatsapp.net';
     const stamp = new Date().toISOString();
-    const token = h.broker.store.tokens.getById(fullTokenId)!;
+    const token = h.broker.store.tokens.getById(fullTokenId);
+    if (!token) {
+      throw new Error('Missing test token');
+    }
     h.broker.store.accounts.update(accountId, { lidJid: '99999@lid', readMode: 'full' });
     h.broker.core.handleTransportEvent('slot-1', {
       type: 'event', slotId: 'slot-1', event: 'knownChats', timestamp: stamp,
@@ -258,6 +262,69 @@ describe('Broker Agent HTTP API v1', () => {
     expect(h.broker.core.agentListAliases(token, accountId).aliases).toHaveLength(1);
     expect(h.broker.core.agentListMessages(token, { accountId }).messages).toEqual([]);
     expect((await agentFetch(h.baseUrl, 'GET', path, fullToken)).status).toBe(403);
+  });
+
+  it('redacts sync participants but keeps group messages and activates only eligible live chats after downgrade', async () => {
+    const { harness: h, fullTokenId } = await setupAgentWorld();
+    const { core, store } = h.broker;
+    const token = store.tokens.getById(fullTokenId);
+    if (!token) {
+      throw new Error('Missing test token');
+    }
+    const accountId = 'acct-1';
+    const jid = '15558889999@s.whatsapp.net';
+    const blocked = '15558880000@s.whatsapp.net';
+    const timestamp = new Date().toISOString();
+    const group = store.aliases.create({
+      accountId, alias: 'team', jid: '120363888888888@g.us', type: 'group',
+      displayName: 'Team', allowlisted: true,
+    });
+    store.accounts.update(accountId, { lidJid: '99999@lid', readMode: 'full' });
+    core.handleTransportEvent('slot-1', {
+      type: 'event', slotId: 'slot-1', event: 'knownChats', timestamp,
+      payload: { chats: [jid, blocked].map(remote => ({
+        jid: remote, chatType: 'dm' as const, displayName: 'Known contact',
+      })) },
+    });
+    const sync = store.aliases.listByAccount(accountId).find(a => a.jid === jid);
+    if (!sync) {
+      throw new Error('Missing synchronized chat');
+    }
+    const inbound = (messageId: string, remoteJid = jid, history = false, fromMe = false) => {
+      core.handleTransportEvent('slot-1', {
+        type: 'event', slotId: 'slot-1', event: 'inboundMessage', timestamp,
+        payload: {
+          messageId, remoteJid, fromMe, history, timestamp, hasMedia: false,
+          ...(remoteJid === group.jid ? { participantJid: jid } : {}),
+          fields: sanitizeUntrustedInboundFields({ text: 'test' }),
+        },
+      });
+    };
+    inbound('old', jid, true);
+    inbound('group', group.jid);
+    const team = () => core.agentListMessages(token, { accountId, aliasId: group.id }).messages;
+    expect(team()).toMatchObject([{ participantAliasId: sync.id }]);
+    core.ownerUpdateAccount({ accountId, readMode: 'all_except_blacklist', stepUp: undefined });
+    expect(team()).toMatchObject([{ messageId: 'group' }]);
+    expect(team()[0]).not.toHaveProperty('participantAliasId');
+    store.blacklists.create({ accountId, jids: [blocked], scope: 'read' });
+    inbound('blocked', blocked);
+    inbound('old');
+    inbound('own', jid, false, true);
+    inbound('late', jid, true);
+    const cap = vi.spyOn(store.aliases, 'countAutoCreatedSince').mockReturnValue(MAX_AUTO_ALIASES_PER_HOUR);
+    try {
+      inbound('capped');
+    } finally {
+      cap.mockRestore();
+    }
+    expect(store.aliases.countAutoByAccount(accountId)).toBe(0);
+    inbound('live');
+    expect(store.aliases.countAutoByAccount(accountId)).toBe(1);
+    expect(store.aliases.getById(sync.id)?.alias).toMatch(/^auto_live_/);
+    expect(core.agentListAliases(token, accountId).aliases.filter(a => a.source === 'auto')).toHaveLength(1);
+    expect(core.agentListMessages(token, { accountId, aliasId: sync.id }).messages)
+      .toMatchObject([{ messageId: 'live' }]);
   });
 
   it('streams large inbound Ogg notes over slot RPC and rechecks the returned MIME', async () => {
