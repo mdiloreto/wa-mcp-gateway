@@ -28,7 +28,7 @@ The Agent Plane MCP surface remains **strictly locked at 12 tools** across V1, V
 
 Read-tainting scopes (fail-closed taint at token issuance): `read`, `media:download`.
 
-## 2. Canonical Error Code Registry (32 Codes)
+## 2. Canonical Error Code Registry (33 Codes)
 
 All gateway boundaries emit `{ code, message, retryable, details? }` via `GatewayError.toEnvelope()` without leaking stack traces or secrets. V1.3 adds 4 error codes (`ERR_ELEVATION_EXPIRED`, `ERR_ELEVATION_REVOKED`, `ERR_ELEVATION_BUDGET_EXCEEDED`, `ERR_STEP_UP_ASSURANCE_TOO_LOW`):
 
@@ -61,6 +61,7 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_PAYLOAD_TOO_LARGE` | 413 | `false` |
 | `ERR_SECRET_TRIPWIRE` | 422 | `false` |
 | `ERR_MEDIA_TOO_LARGE` | 422 | `false` |
+| `ERR_MEDIA_UPLOAD_FAILED` | 502 | `true` |
 | `ERR_MEDIA_QUOTA_EXCEEDED` | 429 | `false` |
 | `ERR_RATE_LIMITED` | 429 | `true` |
 | `ERR_UNSUPPORTED_OPERATION` | 501 | `false` |

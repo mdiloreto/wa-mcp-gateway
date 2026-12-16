@@ -1058,10 +1058,16 @@ export class BaileysAccountTransport implements AccountTransport {
           options: this.getFetchRequestInit(),
         });
       } catch (error) {
-        return {
-          outcome: 'failed_prewrite',
-          errorCode: mapSendErrorCode(error, 'ERR_TRANSPORT_DISCONNECTED'),
-        };
+        const errorCode = mapSendErrorCode(error, 'ERR_MEDIA_UPLOAD_FAILED');
+        this.logger.warn(
+          {
+            outboxId: input.outboxId,
+            errorName: error instanceof Error ? error.name : 'unknown',
+            errorMessage: error instanceof Error ? error.message : 'unknown',
+          },
+          'Media message generation or upload failed',
+        );
+        return { outcome: 'failed_prewrite', errorCode };
       }
 
       if (builtMessage.message === null || builtMessage.message === undefined) {
@@ -1970,8 +1976,8 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   private getFetchRequestInit(): RequestInit {
-    // Undici's dispatcher option routes native fetch requests through `fetchAgent`
-    const dispatcher: unknown = this.proxyAgents.fetchAgent;
+    // Undici's dispatcher option routes native fetch requests through the egress proxy
+    const dispatcher: unknown = this.proxyAgents.fetchDispatcher;
     return {
       dispatcher: dispatcher as NonNullable<RequestInit['dispatcher']>,
     };
@@ -2344,12 +2350,13 @@ export class BaileysAccountTransport implements AccountTransport {
     }
 
     const wsAgent: unknown = this.proxyAgents.agent;
-    const fetchDispatcher: unknown = this.proxyAgents.fetchAgent;
     const socketConfig: UserFacingSocketConfig = {
       version,
       agent: wsAgent as Agent,
-      // Undici ProxyAgent exposes `.dispatch()` consumed by Baileys native fetch media calls
-      fetchAgent: fetchDispatcher as Agent,
+      // Baileys uploads media with `https.request`, which needs a Node agent; the undici dispatcher
+      // is not one, so uploads reuse the HttpsProxyAgent. Native fetch calls (downloads, version
+      // lookup) use the undici dispatcher via `options`.
+      fetchAgent: wsAgent as Agent,
       options: this.getFetchRequestInit(),
       auth: this.authStore.getState(),
       logger: this.logger.child({ component: 'baileys' }),

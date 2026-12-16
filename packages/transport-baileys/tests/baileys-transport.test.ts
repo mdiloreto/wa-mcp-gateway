@@ -353,8 +353,10 @@ describe('BaileysAccountTransport', () => {
     expect(cfg).toBeDefined();
     expect(cfg?.version).toEqual([2, 3000, 1020000000]);
     expect(cfg?.agent).toBeInstanceOf(HttpsProxyAgent);
-    expect(cfg?.fetchAgent).toBeInstanceOf(ProxyAgent);
-    expect(typeof (cfg?.fetchAgent as unknown as { dispatch?: unknown }).dispatch).toBe('function');
+    // Baileys uploads media with https.request, which only accepts a Node agent.
+    expect(cfg?.fetchAgent).toBeInstanceOf(HttpsProxyAgent);
+    // Native fetch (downloads, version lookup) needs the undici dispatcher.
+    expect(cfg?.options?.dispatcher).toBeInstanceOf(ProxyAgent);
     expect(cfg?.generateHighQualityLinkPreview).toBe(false);
     expect(cfg?.syncFullHistory).toBe(false);
     expect(cfg?.markOnlineOnConnect).toBe(false);
@@ -1096,7 +1098,70 @@ describe('BaileysAccountTransport', () => {
     expect((await download('reverse', lid)).sha256).toBe(sha256Hex(Buffer.from(pn)));
   });
 
-  it('verifies SHA-256 on blobStream upload, downloads media on demand via fetchAgent, and handles best-effort menu replies', async () => {
+  it('reports a failed media upload as ERR_MEDIA_UPLOAD_FAILED and leaves text send errors unchanged', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const logLines: string[] = [];
+    const logger = pino(
+      { level: 'trace' },
+      new Writable({
+        write(chunk: Buffer, _encoding, cb) {
+          logLines.push(chunk.toString('utf8'));
+          cb();
+        },
+      }),
+    );
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      logger,
+      socketFactory: () => fakeSocket.socket,
+      generateMessage: () => Promise.reject(new Error('Media upload failed on all hosts')),
+    });
+    transports.push(transport);
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const bytes = Buffer.from('fake-attachment-bytes');
+    const mediaResult = await transport.sendMedia({
+      outboxId: 'out-upload-fail',
+      messageId: 'MSG-UPLOAD-FAIL',
+      recipientJid: '15551234567@s.whatsapp.net',
+      blobStream: streamFromChunks([bytes]),
+      sha256: sha256Hex(bytes),
+      mimeType: 'application/pdf',
+      fileName: 'secret-name.pdf',
+      sizeBytes: bytes.byteLength,
+    });
+    expect(mediaResult).toEqual({ outcome: 'failed_prewrite', errorCode: 'ERR_MEDIA_UPLOAD_FAILED' });
+    expect(fakeSocket.relayed).toHaveLength(0);
+
+    const warnings = logLines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.level === 40 && entry.outboxId === 'out-upload-fail');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      errorName: 'Error',
+      errorMessage: 'Media upload failed on all hosts',
+    });
+    const warningText = JSON.stringify(warnings[0]);
+    expect(warningText).not.toContain('15551234567');
+    expect(warningText).not.toContain('secret-name');
+    expect(warningText).not.toContain('stack');
+
+    // Text sends keep the previous fallback code.
+    const textResult = await transport.sendText({
+      outboxId: 'out-text-fail',
+      messageId: 'MSG-TEXT-FAIL',
+      recipientJid: '15551234567@s.whatsapp.net',
+      text: 'hello',
+    });
+    expect(textResult).toEqual({ outcome: 'failed_prewrite', errorCode: 'ERR_TRANSPORT_DISCONNECTED' });
+  });
+
+  it('verifies SHA-256 on blobStream upload, downloads media on demand via fetchDispatcher, and handles best-effort menu replies', async () => {
     const authDir = await makeTempDir();
     const fakeSocket = createFakeSocket();
     const fakeGen = makeFakeGenerateMessage();
@@ -1229,7 +1294,7 @@ describe('BaileysAccountTransport', () => {
       expect(inboundEv.payload.fields.untrusted).toBe(true);
     }
 
-    // 5. On-demand downloadMedia enforces maxBytes and uses fetchAgent dispatcher
+    // 5. On-demand downloadMedia enforces maxBytes and uses fetchDispatcher
     await expect(
       transport.downloadMedia({
         messageId: 'IN-MEDIA-1',
@@ -1247,7 +1312,7 @@ describe('BaileysAccountTransport', () => {
     expect(downloadCalls).toHaveLength(1);
     expect(
       (downloadCalls[0]?.options.options as unknown as { dispatcher?: unknown }).dispatcher,
-    ).toBe(transport.getProxyAgents().fetchAgent);
+    ).toBe(transport.getProxyAgents().fetchDispatcher);
     expect(downloaded.mimeType).toBe('application/pdf');
     expect(downloaded.fileName).toBe('report\u200B.pdf');
     expect(downloaded.sizeBytes).toBe(22);
