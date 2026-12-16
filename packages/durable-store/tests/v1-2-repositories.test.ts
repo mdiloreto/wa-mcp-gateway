@@ -327,6 +327,16 @@ describe('V1.2 durable-store repositories (account role, menuOptions, known_chat
         },
       ]);
 
+      const groupJid = '120363000111222@g.us';
+      store.knownChats.upsertBatch('acc_1', [
+        { jid: groupJid, chatType: 'group', displayName: groupJid },
+      ]);
+      expect(store.knownChats.listByAccount('acc_1')[0]?.displayName).toBe('Household Savings');
+      store.knownChats.upsertBatch('acc_1', [
+        { jid: groupJid, chatType: 'group', displayName: 'Renamed' },
+      ]);
+      expect(store.knownChats.listByAccount('acc_1')[0]?.displayName).toBe('Renamed');
+
       // Passing extra selfJids to listByAccount also filters dynamically.
       const filtered = store.knownChats.listByAccount('acc_1', {
         pnJid: '15556667777:2@s.whatsapp.net',

@@ -3323,6 +3323,52 @@ describe('BaileysAccountTransport', () => {
     expect(fakeSocket.relayed).toHaveLength(0);
   });
 
+  it('refreshes group subjects once per socket and ignores a late snapshot after disconnect', async () => {
+    const fake = createFakeSocket();
+    const events: TransportPushEvent[] = [];
+    const group: GroupMetadata = {
+      id: '120363000000000020@g.us',
+      owner: undefined,
+      subject: 'Group\u202E Info',
+      participants: [{ id: '15550009999@s.whatsapp.net', admin: null }],
+    };
+    const fetchGroups = vi.fn(async () => {
+      await Promise.resolve();
+      fake.emit('groups.update', [group]);
+      return { [group.id]: group };
+    });
+    fake.socket.groupFetchAllParticipating = fetchGroups;
+    const transport = await BaileysAccountTransport.create({
+      authDir: await makeTempDir(),
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fake.socket,
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+    await transport.connect();
+    expect(fetchGroups).not.toHaveBeenCalled();
+    fake.emit('connection.update', { connection: 'open' });
+    fake.emit('connection.update', { connection: 'open' });
+    await Promise.resolve();
+    expect(fetchGroups).toHaveBeenCalledTimes(1);
+    const snapshots = () => events.filter(e => e.event === 'knownChats').map(e => e.payload);
+    expect(snapshots()).toEqual([{ chats: [
+      { jid: group.id, chatType: 'group', displayName: 'Group Info' },
+    ] }]);
+    await transport.disconnect();
+    fake.emit('groups.update', [{ ...group, subject: 'Stale' }]);
+    expect(snapshots()).toHaveLength(1);
+
+    fetchGroups.mockRejectedValueOnce(new Error('Unavailable'));
+    await transport.connect();
+    fake.emit('connection.update', { connection: 'open' });
+    await Promise.resolve();
+    expect(fetchGroups).toHaveBeenCalledTimes(2);
+    expect(events.filter(e => e.event === 'connected')).toHaveLength(3);
+    expect(snapshots()).toHaveLength(1);
+  });
+
   it('emits sanitized normalized knownChats metadata batches from chat, contact, group, and inbound events while keeping syncFullHistory: false', async () => {
     const authDir = await makeTempDir();
     const createdConfigs: UserFacingSocketConfig[] = [];
