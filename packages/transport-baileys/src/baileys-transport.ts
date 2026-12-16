@@ -125,6 +125,7 @@ export interface BaileysSocketLike {
   ): Promise<string>;
   sendNode?(frame: BinaryNode): Promise<void>;
   requestPairingCode(phoneNumber: string, customPairingCode?: string): Promise<string>;
+  groupFetchAllParticipating?(): Promise<Record<string, GroupMetadata>>;
   groupCreate?(subject: string, participants: string[]): Promise<GroupMetadata>;
   fetchMessageHistory?(
     count: number,
@@ -2404,6 +2405,18 @@ export class BaileysAccountTransport implements AccountTransport {
       });
     };
 
+    // Baileys emits groups.update with the snapshot, handled by the same socket guard as live updates.
+    let requestedGroups = false;
+    const refreshGroupNames = async (): Promise<void> => {
+      try {
+        await sock.groupFetchAllParticipating?.();
+      } catch {
+        if (this.socket === sock) {
+          this.logger.warn('Failed to refresh participating group names');
+        }
+      }
+    };
+
     const onConnectionUpdate = (update: {
       connection?: 'close' | 'connecting' | 'open';
       qr?: string;
@@ -2428,6 +2441,10 @@ export class BaileysAccountTransport implements AccountTransport {
         this.state = 'open';
         this.reconnectAttempt = 0;
         this.emitConnected(sock);
+        if (!requestedGroups && this.socket === sock) {
+          requestedGroups = true;
+          void refreshGroupNames();
+        }
         return;
       }
 

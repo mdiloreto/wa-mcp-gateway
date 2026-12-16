@@ -134,7 +134,11 @@ export class KnownChatsRepository {
         ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, jid) DO UPDATE SET
           chat_type = excluded.chat_type,
-          display_name = excluded.display_name,
+          display_name = CASE
+            WHEN excluded.chat_type = 'group' AND excluded.display_name = excluded.jid
+              THEN known_chats.display_name
+            ELSE excluded.display_name
+          END,
           last_activity_at = CASE
             WHEN excluded.last_activity_at IS NULL THEN known_chats.last_activity_at
             WHEN known_chats.last_activity_at IS NULL THEN excluded.last_activity_at
