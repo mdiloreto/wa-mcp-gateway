@@ -1174,6 +1174,7 @@ export const BATCH_STEP_UP_ALLOWED_OPS = [
   'mandate:renew',
   'elevation:grant',
   'outbox:approve',
+  'outbox:send',
 ] as const;
 
 export const BatchStepUpAllowedOpSchema = z.enum(BATCH_STEP_UP_ALLOWED_OPS);

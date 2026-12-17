@@ -9,6 +9,7 @@ import {
   OwnerBulkBackfillResponseSchema,
   type OwnerBulkBackfillBody,
   type OwnerBulkBackfillResponse,
+  AllowedMediaMimeTypeSchema,
   BATCH_STEP_UP_ALLOWED_OPS,
   BlacklistScopeSchema,
   ElevationActionSchema,
@@ -36,6 +37,8 @@ import {
   PERMISSION_TIER_RANK,
   QUOTED_MESSAGE_ID_REGEX,
   TokenScopeSchema,
+  WaSendMediaInputSchema,
+  WaSendTextInputSchema,
   agentDownloadByteCap,
   normalizeDownloadMime,
   canonicalSha256Hex,
@@ -698,6 +701,33 @@ const BatchOutboxApproveParamsSchema = z.strictObject({
   outboxId: z.string().min(1),
 });
 
+// The signed parameters name the exact recipient and content, so the owner approval
+// recorded by `outbox:send` can never cover anything other than what was displayed.
+const BatchOutboxSendCommonShape = {
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  recipientJid: z.string().min(1),
+  tokenId: z.string().min(1),
+  idempotencyKey: WaSendTextInputSchema.shape.idempotencyKey,
+};
+
+const BatchOutboxSendParamsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('send:text'),
+    ...BatchOutboxSendCommonShape,
+    text: WaSendTextInputSchema.shape.text,
+  }),
+  z.strictObject({
+    action: z.literal('send:media'),
+    ...BatchOutboxSendCommonShape,
+    mediaRef: WaSendMediaInputSchema.shape.mediaRef,
+    mediaSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    mimeType: AllowedMediaMimeTypeSchema,
+    fileName: z.string().min(1).max(255),
+    caption: WaSendMediaInputSchema.shape.caption,
+  }),
+]);
+
 export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'alias:add': BatchAliasAddParamsSchema,
   'alias:update': BatchAliasUpdateParamsSchema,
@@ -708,6 +738,7 @@ export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'mandate:renew': BatchMandateRenewParamsSchema,
   'elevation:grant': BatchElevationGrantParamsSchema,
   'outbox:approve': BatchOutboxApproveParamsSchema,
+  'outbox:send': BatchOutboxSendParamsSchema,
 });
 
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
@@ -4813,6 +4844,92 @@ export class BrokerCore {
     };
   }
 
+  /**
+   * Batch-only: creates the outbox row through the agent send path (same policy, blacklist,
+   * quota, secret scan and grant/mandate checks) and records the owner approval in one step.
+   * Dispatch is left to the caller so it can run after the batch transaction commits.
+   */
+  private sendApprovedOutboxForBatch(
+    p: z.infer<typeof BatchOutboxSendParamsSchema>,
+  ): { readonly view: OwnerOutboxView; readonly shouldDispatch: boolean } {
+    const token = this.store.tokens.getById(p.tokenId);
+    if (token === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${p.tokenId}' not found`);
+    }
+    const alias = this.store.aliases.getById(p.aliasId);
+    if (alias?.accountId !== p.accountId || alias.jid !== normalizeJid(p.recipientJid)) {
+      throw new GatewayError(
+        'ERR_POLICY_DENIED',
+        'Alias does not match the signed account and recipient',
+        { aliasId: p.aliasId },
+      );
+    }
+
+    let sent: WaSendTextOutput | WaSendMediaOutput;
+    if (p.action === 'send:text') {
+      sent = this.agentSendText(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          text: p.text,
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    } else {
+      const staged = this.resolveStagedMediaRef(token.id, p.accountId, p.mediaRef);
+      if (
+        staged.sha256 !== p.mediaSha256 ||
+        staged.mimeType !== p.mimeType ||
+        staged.fileName !== p.fileName
+      ) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Staged media does not match the signed sha256, mimeType and fileName',
+          { field: 'mediaRef' },
+        );
+      }
+      sent = this.agentSendMedia(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          mediaRef: p.mediaRef,
+          ...(p.caption !== undefined ? { caption: p.caption } : {}),
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    }
+
+    // A signature must never approve or resend something that was already handled.
+    if (sent.replayed) {
+      throw new GatewayError(
+        'ERR_IDEMPOTENCY_CONFLICT',
+        `Idempotency key '${p.idempotencyKey}' was already used`,
+        { outboxId: sent.outboxId },
+      );
+    }
+
+    const row = this.store.outbox.getById(sent.outboxId);
+    if (row === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Outbox item '${sent.outboxId}' not found`);
+    }
+    if (row.status !== 'pending_approval') {
+      return { view: toOwnerOutboxView(row), shouldDispatch: row.status === 'queued' };
+    }
+    const approved = this.approveOutboxNoStepUp(row.id);
+    if (approved.view.status === 'cancelled') {
+      throw new GatewayError(
+        approved.view.errorCode ?? 'ERR_POLICY_DENIED',
+        approved.view.cancelReason ?? 'Outbox approval was cancelled by policy re-evaluation',
+        { outboxId: row.id },
+      );
+    }
+    return approved;
+  }
+
   public ownerRejectOutbox(outboxId: string): OwnerOutboxView {
     const rejected = this.store.outbox.reject(outboxId);
     this.store.audit.append({
@@ -4955,6 +5072,11 @@ export class BrokerCore {
           parsedOps.push({ op: entry.op, parsedParams: parsed });
           break;
         }
+        case 'outbox:send': {
+          const parsed = BatchOutboxSendParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
       }
     }
 
@@ -5054,6 +5176,26 @@ export class BrokerCore {
       assertBatchAllowedForAcr(input.operations, verified.achievedAcr, {
         resolvedMandateRenewals,
       });
+      // The secret scan audit event must outlive a rollback of the batch transaction, so the
+      // scan runs here as well as inside the send path.
+      for (const entry of parsedOps) {
+        if (entry.op !== 'outbox:send') {
+          continue;
+        }
+        const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+        this.checkOutboundSecretsWithAudit({
+          tokenId: p.tokenId,
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          fields:
+            p.action === 'send:text'
+              ? { text: p.text }
+              : {
+                  ...(p.caption !== undefined ? { caption: p.caption } : {}),
+                  fileName: p.fileName,
+                },
+        });
+      }
     } catch (err) {
       recordFailedBatchExecution(err);
       throw err;
@@ -5300,6 +5442,22 @@ export class BrokerCore {
               index: i,
               op: entry.op,
               resourceId: approved.view.outboxId,
+            });
+            break;
+          }
+          case 'outbox:send': {
+            const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+            const sent = this.sendApprovedOutboxForBatch(p);
+            if (sent.shouldDispatch) {
+              postCommitCallbacks.push(() => {
+                this.triggerOutboxDispatch();
+              });
+            }
+            opResults.push({ index: i, op: entry.op, result: { item: sent.view } });
+            sanitizedSummaryItems.push({
+              index: i,
+              op: entry.op,
+              resourceId: sent.view.outboxId,
             });
             break;
           }
@@ -5910,7 +6068,11 @@ export class BrokerCore {
     }
   }
 
-  public agentSendText(token: TokenRecord, input: WaSendTextInput): WaSendTextOutput {
+  public agentSendText(
+    token: TokenRecord,
+    input: WaSendTextInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendTextOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_send_text', accountId: input.accountId, account });
 
@@ -6033,7 +6195,7 @@ export class BrokerCore {
             : {}),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -6045,7 +6207,11 @@ export class BrokerCore {
     );
   }
 
-  public agentSendMedia(token: TokenRecord, input: WaSendMediaInput): WaSendMediaOutput {
+  public agentSendMedia(
+    token: TokenRecord,
+    input: WaSendMediaInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendMediaOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
@@ -6071,19 +6237,7 @@ export class BrokerCore {
       );
     }
 
-    // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
-    let mediaRefRecord;
-    try {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: token.id,
-        accountId: input.accountId,
-      });
-    } catch {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: 'owner',
-        accountId: input.accountId,
-      });
-    }
+    const mediaRefRecord = this.resolveStagedMediaRef(token.id, input.accountId, input.mediaRef);
 
     this.checkOutboundSecretsWithAudit({
       tokenId: token.id,
@@ -6191,7 +6345,7 @@ export class BrokerCore {
           ...sendAuthAuditMetadata(decision),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -6917,6 +7071,15 @@ export class BrokerCore {
       ...(messageId !== undefined ? { messageId } : {}),
       replayed,
     };
+  }
+
+  // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
+  private resolveStagedMediaRef(tokenId: string, accountId: string, mediaRef: string) {
+    try {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId, accountId });
+    } catch {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId: 'owner', accountId });
+    }
   }
 
   private checkOutboundSecretsWithAudit(params: {
