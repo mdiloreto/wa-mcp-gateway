@@ -63,6 +63,7 @@ export interface OwnerStepUpChallengeResponse {
   readonly summary?: string;
   readonly verifiedAt?: string | null;
   readonly verifiedAcr?: StepUpAcr | null;
+  readonly ownerNotified?: boolean;
 }
 
 export interface OwnerStepUpChallengeDetails {
@@ -581,6 +582,7 @@ export class OwnerSocketClient {
     readonly mode?: 'factor' | 'oob_self_chat';
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly notifyOwner?: boolean;
   }): Promise<OwnerStepUpChallengeResponse> {
     return this.post<OwnerStepUpChallengeResponse>('/owner/stepup/challenges', input);
   }

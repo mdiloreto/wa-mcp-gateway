@@ -4789,3 +4789,123 @@ describe('owner bulk history CLI', () => {
     }
   });
 });
+
+describe('wa-owner approval link notice', () => {
+  const passkeyChallenge = (ownerNotified?: boolean, expiresAt = '2026-01-01T00:30:00.000Z') => ({
+    challengeId: 'chl_notice_1',
+    factorId: 'fac_pk',
+    factorType: 'passkey' as const,
+    mode: 'factor' as const,
+    operation: 'backup:create',
+    opHash: 'h'.repeat(64),
+    expiresAt,
+    summary: 'backup:create filename=x.db',
+    params: { filename: 'x.db' },
+    ...(ownerNotified !== undefined ? { ownerNotified } : {}),
+  });
+  const details = (verifiedAt: string | null) => ({
+    challengeId: 'chl_notice_1',
+    summary: 'backup:create filename=x.db',
+    params: { filename: 'x.db' },
+    expiresAt: '2026-01-01T00:30:00.000Z',
+    verifiedAt,
+    invalidatedAt: null,
+    consumedAt: null,
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('asks the broker to notify the owner when a passkey challenge is created, and prints the result', async () => {
+    const create = vi
+      .spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge')
+      .mockResolvedValue(passkeyChallenge(true));
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockResolvedValue(
+      details(null) as never,
+    );
+
+    const gated = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--stepup-passkey']);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: 'factor', notifyOwner: true }),
+    );
+    expect(gated.stdout).toContain('  Sent to your WhatsApp: yes');
+
+    create.mockResolvedValue(passkeyChallenge(false));
+    const gatedJson = await execCli('/tmp/unused.sock', [
+      'backup', '--out', 'x.db', '--stepup-passkey', '--json',
+    ]);
+    expect(gatedJson.json).toMatchObject({ ownerNotified: false });
+    const gatedHuman = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--stepup-passkey']);
+    expect(gatedHuman.stdout).toContain(
+      '  Sent to your WhatsApp: no (open the link from this terminal)',
+    );
+
+    const direct = await execCli('/tmp/unused.sock', ['stepup', 'challenge', '--op', 'backup:create']);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: 'factor', notifyOwner: true }),
+    );
+    expect(direct.stdout).toContain('Sent to your WhatsApp: no');
+
+    create.mockResolvedValue(passkeyChallenge(true));
+    const directJson = await execCli('/tmp/unused.sock', [
+      'stepup', 'challenge', '--op', 'backup:create', '--json',
+    ]);
+    expect(directJson.json).toMatchObject({ ownerNotified: true });
+  });
+
+  it('prints the notice line while waiting for the passkey', async () => {
+    vi.spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge').mockResolvedValue(
+      passkeyChallenge(true),
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockResolvedValue(
+      details('2026-01-01T00:01:00.000Z') as never,
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+    const res = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--wait-passkey']);
+    expect(res.result.exitCode).toBe(0);
+    expect(res.stderr).toContain('  Sent to your WhatsApp: yes');
+  });
+
+  it('does not ask for a notice when a code or passphrase is given, and prints no line', async () => {
+    const create = vi
+      .spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge')
+      .mockResolvedValue({ ...passkeyChallenge(), factorType: 'totp' });
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+    for (const flags of [['--stepup-code', '123456'], ['--stepup-passphrase', 'pw']]) {
+      const res = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', ...flags]);
+      expect(res.result.exitCode).toBe(0);
+      expect(res.stdout).not.toContain('Sent to your WhatsApp');
+    }
+    expect(create).toHaveBeenCalledTimes(2);
+    for (const call of create.mock.calls) {
+      expect(call[0]).not.toHaveProperty('notifyOwner');
+    }
+  });
+
+  it('waits for the passkey until the challenge expiresAt when no deadline override is given', async () => {
+    vi.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00.000Z') });
+    const verifiedAtMs = Date.parse('2026-01-01T00:20:00.000Z');
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockImplementation(() =>
+      Promise.resolve(
+        details(Date.now() >= verifiedAtMs ? new Date(verifiedAtMs).toISOString() : null) as never,
+      ),
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+
+    const outChunks: string[] = [];
+    const run = runOwnerCli(
+      ['--socket', '/tmp/unused.sock', 'backup', '--out', 'x.db', '--stepup-challenge-id', 'chl_notice_1', '--wait-passkey', '--json'],
+      {
+        stdout: (t) => outChunks.push(t),
+        stderr: () => undefined,
+        env: {},
+        passkeyPollIntervalMs: 30_000,
+      },
+    );
+    await vi.advanceTimersByTimeAsync(21 * 60 * 1000);
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+  });
+});

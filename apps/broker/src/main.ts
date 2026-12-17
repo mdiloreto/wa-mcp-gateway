@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GatewayError } from '@wa-mcp-gateway/core-contracts';
 import { z } from 'zod';
+import { parseApprovalUrlBase, type ApprovalNoticeConfig } from './approval-notice.js';
 import { createBrokerDaemon, type BrokerDaemonOptions } from './broker.js';
 import type { BrokerEgressHealth } from './broker-core.js';
 import {
@@ -56,6 +57,46 @@ function parsePositiveIntegerEnv(
     throw new GatewayError('ERR_VALIDATION', `Invalid positive integer in ${name}`);
   }
   return num;
+}
+
+function parseBoundedIntegerEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+  name: string,
+): number {
+  if (raw === undefined || raw.trim().length === 0) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  const num = Number(trimmed);
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(num) || num < min || num > max) {
+    throw new GatewayError('ERR_VALIDATION', `${name} must be an integer from ${min} to ${max}`);
+  }
+  return num;
+}
+
+function loadApprovalNoticeFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): ApprovalNoticeConfig | undefined {
+  const urlBase = env.BROKER_APPROVAL_URL_BASE?.trim() ?? '';
+  const fromAccountId = env.BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID?.trim() ?? '';
+  const toAccountId = env.BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID?.trim() ?? '';
+  if (urlBase === '' && fromAccountId === '' && toAccountId === '') {
+    return undefined;
+  }
+  if (urlBase === '' || fromAccountId === '' || toAccountId === '') {
+    throw new GatewayError(
+      'ERR_VALIDATION',
+      'BROKER_APPROVAL_URL_BASE, BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID and BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID must be set together or not at all',
+    );
+  }
+  return {
+    urlBase: parseApprovalUrlBase(urlBase, 'BROKER_APPROVAL_URL_BASE'),
+    fromAccountId,
+    toAccountId,
+  };
 }
 
 function parseBooleanEnv(
@@ -236,6 +277,14 @@ export function buildBrokerOptionsFromEnv(
     600_000,
     'BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS',
   );
+  const passkeyChallengeTtlSeconds = parseBoundedIntegerEnv(
+    env.BROKER_STEPUP_CHALLENGE_TTL_SECONDS,
+    300,
+    60,
+    3600,
+    'BROKER_STEPUP_CHALLENGE_TTL_SECONDS',
+  );
+  const approvalNotice = loadApprovalNoticeFromEnv(env);
   const ownerHttpBridge = loadOwnerHttpBridgeConfigFromEnv(env);
   const egress = loadEgressHealthFromEnv(env);
   const allowAcrFallback = parseBooleanEnv(
@@ -276,6 +325,8 @@ export function buildBrokerOptionsFromEnv(
     allowAcrFallback,
     requireDeviceBoundPasskey,
     resetLocksOnStartup,
+    passkeyChallengeTtlMs: passkeyChallengeTtlSeconds * 1000,
+    ...(approvalNotice !== undefined ? { approvalNotice } : {}),
     ...(configuredPasskeyOrigins !== undefined
       ? { passkeyAllowedOrigins: configuredPasskeyOrigins }
       : {}),

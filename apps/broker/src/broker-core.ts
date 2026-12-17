@@ -9,6 +9,7 @@ import {
   OwnerBulkBackfillResponseSchema,
   type OwnerBulkBackfillBody,
   type OwnerBulkBackfillResponse,
+  AllowedMediaMimeTypeSchema,
   BATCH_STEP_UP_ALLOWED_OPS,
   BlacklistScopeSchema,
   ElevationActionSchema,
@@ -36,6 +37,8 @@ import {
   PERMISSION_TIER_RANK,
   QUOTED_MESSAGE_ID_REGEX,
   TokenScopeSchema,
+  WaSendMediaInputSchema,
+  WaSendTextInputSchema,
   agentDownloadByteCap,
   normalizeDownloadMime,
   canonicalSha256Hex,
@@ -186,6 +189,7 @@ import {
 } from '@wa-mcp-gateway/policy-guard';
 import type { Logger } from 'pino';
 import { z } from 'zod';
+import type { ApprovalNotifier } from './approval-notice.js';
 import type { SlidingWindowRateLimiter } from './rate-limiter.js';
 import type { SlotEndpointInfo, SlotRpcServer, SlotSecurityViolation } from './slot-rpc-server.js';
 import type {
@@ -280,8 +284,26 @@ export interface BrokerCoreOptions {
   readonly logger: Logger;
   readonly backupsDir: string;
   readonly egress?: BrokerEgressHealth;
+  readonly approvalNotifier?: ApprovalNotifier;
+  /** Waits before each retry of a send proven not to have been written. Tests only. */
+  readonly outboxRetryDelaysMs?: readonly number[];
 }
 
+type PrewriteFailure = Extract<TransportSendResult, { outcome: 'failed_prewrite' }>;
+
+interface PendingOutboxRetry {
+  attempts: number;
+  dueAtMs: number;
+  lastOutcome: PrewriteFailure;
+  /** Where the first attempt went; a retry never goes anywhere else. */
+  recipientJid: string;
+}
+
+const OUTBOX_RETRY_DELAYS_MS: readonly number[] = [5_000, 20_000, 60_000];
+const OUTBOX_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ERR_TRANSPORT_DISCONNECTED',
+  'ERR_MEDIA_UPLOAD_FAILED',
+]);
 const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
 const DEFERRED_DISPATCH_MIN_DELAY_MS = 50;
 const DEFERRED_DISPATCH_MAX_DELAY_MS = 60_000;
@@ -696,6 +718,33 @@ const BatchOutboxApproveParamsSchema = z.strictObject({
   outboxId: z.string().min(1),
 });
 
+// The signed parameters name the exact recipient and content, so the owner approval
+// recorded by `outbox:send` can never cover anything other than what was displayed.
+const BatchOutboxSendCommonShape = {
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  recipientJid: z.string().min(1),
+  tokenId: z.string().min(1),
+  idempotencyKey: WaSendTextInputSchema.shape.idempotencyKey,
+};
+
+const BatchOutboxSendParamsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('send:text'),
+    ...BatchOutboxSendCommonShape,
+    text: WaSendTextInputSchema.shape.text,
+  }),
+  z.strictObject({
+    action: z.literal('send:media'),
+    ...BatchOutboxSendCommonShape,
+    mediaRef: WaSendMediaInputSchema.shape.mediaRef,
+    mediaSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    mimeType: AllowedMediaMimeTypeSchema,
+    fileName: z.string().min(1).max(255),
+    caption: WaSendMediaInputSchema.shape.caption,
+  }),
+]);
+
 export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'alias:add': BatchAliasAddParamsSchema,
   'alias:update': BatchAliasUpdateParamsSchema,
@@ -706,6 +755,7 @@ export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'mandate:renew': BatchMandateRenewParamsSchema,
   'elevation:grant': BatchElevationGrantParamsSchema,
   'outbox:approve': BatchOutboxApproveParamsSchema,
+  'outbox:send': BatchOutboxSendParamsSchema,
 });
 
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
@@ -845,6 +895,7 @@ export class BrokerCore {
   public readonly logger: Logger;
   public readonly backupsDir: string;
   private readonly egress: BrokerEgressHealth | undefined;
+  private readonly approvalNotifier: ApprovalNotifier | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
   private readonly activeBulkBackfills = new Map<string, {
@@ -856,6 +907,9 @@ export class BrokerCore {
   private dispatchPending = false;
   private deferredDispatchTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredDispatchDueAtMs: number | null = null;
+  private readonly outboxRetryDelaysMs: readonly number[];
+  private readonly pendingOutboxRetries = new Map<string, PendingOutboxRetry>();
+  private readonly outboxRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
 
   public constructor(options: BrokerCoreOptions) {
@@ -866,11 +920,22 @@ export class BrokerCore {
     this.logger = options.logger;
     this.backupsDir = options.backupsDir;
     this.egress = options.egress;
+    this.approvalNotifier = options.approvalNotifier;
+    this.outboxRetryDelaysMs = options.outboxRetryDelaysMs ?? OUTBOX_RETRY_DELAYS_MS;
   }
 
   public stop(): void {
     this.stopped = true;
     this.clearDeferredDispatchTimer();
+    for (const timer of this.outboxRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.outboxRetryTimers.clear();
+    // A retry that never started was proven unsent, so close it here instead of leaving
+    // the row `claimed` for the next start to mark `uncertain`.
+    for (const outboxId of [...this.pendingOutboxRetries.keys()]) {
+      this.endPendingOutboxRetry(outboxId);
+    }
   }
 
   private isStopped(): boolean {
@@ -2005,46 +2070,249 @@ export class BrokerCore {
               continue;
             }
 
-            // Single-shot dispatch with ZERO retries!
+            // A send is retried only when it is proven that nothing reached WhatsApp:
+            // the transport answered `failed_prewrite` with a transient code, and before
+            // each new attempt the slot has no record of the outbox id. Every other
+            // outcome, including `uncertain` and RPC errors, is final after one attempt.
             const outcome = await this.dispatchClaimedOnce(
               account.slotId,
               claimed,
               messageId,
               alias,
             );
-            const updated = this.store.outbox.recordDispatchOutcome(claimed.id, outcome);
-
-            this.store.audit.append({
-              severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
-              eventType: `outbox_${updated.status}`,
-              actorType: 'broker',
-              actorId: 'broker',
-              accountId: updated.accountId,
-              aliasId: updated.aliasId,
-              outboxId: updated.id,
-              mandateId: updated.mandateId,
-              metadata: {
-                action: updated.action,
-                status: updated.status,
-                messageId: updated.messageId,
-                ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
-                ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
-                  ? { fallback: outcome.fallback }
-                  : {}),
-              },
-            });
+            this.settleDispatchAttempt(claimed, 1, outcome, alias.jid);
           }
         }
 
         if (skippedRateLimitedIds.size > 0 && !this.isStopped()) {
           this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds, quotaRetries);
         }
+
+        // Last in the pass: the first claim above must stay synchronous, because the send
+        // response reports the messageId that the claim assigns.
+        processed += await this.dispatchDueOutboxRetries();
       } while (this.hasPendingDispatch() && !this.isStopped());
     } finally {
       this.dispatchRunning = false;
     }
 
     return processed;
+  }
+
+  private recordOutboxOutcome(
+    item: OutboxRecord,
+    outcome: TransportSendResult,
+    auditErrorCode?: string,
+  ): void {
+    const updated = this.store.outbox.recordDispatchOutcome(item.id, outcome);
+
+    this.store.audit.append({
+      severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
+      eventType: `outbox_${updated.status}`,
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: updated.accountId,
+      aliasId: updated.aliasId,
+      outboxId: updated.id,
+      mandateId: updated.mandateId,
+      metadata: {
+        action: updated.action,
+        status: updated.status,
+        messageId: updated.messageId,
+        ...(auditErrorCode !== undefined
+          ? { errorCode: auditErrorCode }
+          : updated.errorCode !== undefined
+            ? { errorCode: updated.errorCode }
+            : {}),
+        ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
+          ? { fallback: outcome.fallback }
+          : {}),
+      },
+    });
+  }
+
+  /**
+   * Records the outcome of the `attempts`-th attempt, or keeps the row `claimed` and
+   * schedules the next one. The budget is refunded once, when the outcome is recorded.
+   */
+  private settleDispatchAttempt(
+    item: OutboxRecord,
+    attempts: number,
+    outcome: TransportSendResult,
+    recipientJid: string,
+  ): void {
+    const delayMs = this.outboxRetryDelaysMs[attempts - 1];
+    if (
+      outcome.outcome !== 'failed_prewrite' ||
+      !OUTBOX_RETRYABLE_ERROR_CODES.has(outcome.errorCode) ||
+      delayMs === undefined ||
+      this.isStopped()
+    ) {
+      this.pendingOutboxRetries.delete(item.id);
+      this.recordOutboxOutcome(item, outcome);
+      return;
+    }
+
+    const state: PendingOutboxRetry = {
+      attempts,
+      dueAtMs: Date.now() + delayMs,
+      lastOutcome: outcome,
+      recipientJid,
+    };
+    this.pendingOutboxRetries.set(item.id, state);
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'outbox_retry_scheduled',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: item.accountId,
+      aliasId: item.aliasId,
+      outboxId: item.id,
+      mandateId: item.mandateId,
+      metadata: {
+        action: item.action,
+        attempt: attempts,
+        delayMs,
+        errorCode: outcome.errorCode,
+      },
+    });
+
+    const timer = setTimeout(() => {
+      this.outboxRetryTimers.delete(item.id);
+      // Timers can fire a hair before Date.now() reaches the due time.
+      state.dueAtMs = Math.min(state.dueAtMs, Date.now());
+      this.triggerOutboxDispatch();
+    }, delayMs);
+    timer.unref();
+    this.outboxRetryTimers.set(item.id, timer);
+  }
+
+  private forgetOutboxRetry(outboxId: string): void {
+    const timer = this.outboxRetryTimers.get(outboxId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.outboxRetryTimers.delete(outboxId);
+    }
+    this.pendingOutboxRetries.delete(outboxId);
+  }
+
+  /**
+   * Drops a waiting retry and records its last outcome as final. Used when the retry
+   * must not run any more: an orderly stop, or the owner or agent asking to cancel.
+   * A failure is logged so that it never blocks the caller or the other retries.
+   */
+  private endPendingOutboxRetry(outboxId: string): void {
+    const state = this.pendingOutboxRetries.get(outboxId);
+    this.forgetOutboxRetry(outboxId);
+    if (state === undefined) {
+      return;
+    }
+    try {
+      const row = this.store.outbox.getById(outboxId);
+      if (row?.status === 'claimed') {
+        this.recordOutboxOutcome(row, state.lastOutcome);
+      }
+    } catch (err) {
+      this.logger.error(
+        { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+        'Closing a pending outbox retry failed',
+      );
+    }
+  }
+
+  private async dispatchDueOutboxRetries(): Promise<number> {
+    let handled = 0;
+    const nowMs = Date.now();
+    const dueIds = [...this.pendingOutboxRetries]
+      .filter(([, state]) => state.dueAtMs <= nowMs)
+      .map(([outboxId]) => outboxId);
+
+    for (const outboxId of dueIds) {
+      if (this.isStopped()) {
+        break;
+      }
+      const state = this.pendingOutboxRetries.get(outboxId);
+      if (state === undefined) {
+        continue;
+      }
+      // Own the retry while it runs so that nothing else can pick it up.
+      this.forgetOutboxRetry(outboxId);
+      handled += 1;
+      try {
+        await this.runOutboxRetry(outboxId, state);
+      } catch (err) {
+        // The row stays `claimed`; startup recovery resolves it.
+        this.logger.error(
+          { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+          'Outbox retry failed',
+        );
+      }
+    }
+    return handled;
+  }
+
+  private async runOutboxRetry(outboxId: string, state: PendingOutboxRetry): Promise<void> {
+    // A receipt or a recovery may have moved the row while it waited.
+    const row = this.store.outbox.getById(outboxId);
+    if (row?.status !== 'claimed' || row.messageId === null) {
+      return;
+    }
+    const messageId = row.messageId;
+    const consumeAttempt = (): void => {
+      this.settleDispatchAttempt(row, state.attempts + 1, state.lastOutcome, state.recipientJid);
+    };
+
+    const slotId = this.store.accounts.getById(row.accountId)?.slotId;
+    if (!slotId || !this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+
+    let seen: boolean;
+    try {
+      seen = (await this.slotRpc.queryOutboxSeen(slotId, outboxId)).seen;
+    } catch {
+      seen = true;
+    }
+    if (seen) {
+      this.recordOutboxOutcome(row, state.lastOutcome);
+      return;
+    }
+    if (this.isStopped()) {
+      return;
+    }
+
+    // Authorization is judged after the query, with nothing awaited before the send, so
+    // that a revocation during the query is seen.
+    const current = this.store.outbox.getById(outboxId);
+    if (current?.status !== 'claimed' || current.messageId !== messageId) {
+      return;
+    }
+    if (!this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+    const reeval = this.reevaluateOutboxRow('claim', current);
+    if (!reeval.allowed && reeval.defer !== true) {
+      this.recordOutboxOutcome(current, state.lastOutcome, reeval.errorCode);
+      return;
+    }
+    if (!reeval.allowed) {
+      consumeAttempt();
+      return;
+    }
+    const alias = this.store.aliases.getById(current.aliasId);
+    if (alias === null) {
+      this.recordOutboxOutcome(current, { outcome: 'failed_prewrite', errorCode: 'ERR_NOT_FOUND' });
+      return;
+    }
+    if (alias.jid !== state.recipientJid) {
+      this.recordOutboxOutcome(current, state.lastOutcome, 'ERR_POLICY_DENIED');
+      return;
+    }
+
+    const outcome = await this.dispatchClaimedOnce(slotId, current, messageId, alias);
+    this.settleDispatchAttempt(current, state.attempts + 1, outcome, state.recipientJid);
   }
 
   private windowRetryDelay(expiresAtMs: number, nowMs: number): number {
@@ -2314,14 +2582,26 @@ export class BrokerCore {
     return this.stepUp.bootstrapInit(input);
   }
 
-  public ownerCreateStepUpChallenge(input: {
+  public async ownerCreateStepUpChallenge(input: {
     readonly operation: StepUpGatedOp;
     readonly params: unknown;
     readonly mode?: StepUpChallengeMode;
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly notifyOwner?: boolean;
   }): Promise<StepUpChallengeResponse> {
-    return this.stepUp.createChallenge(input);
+    const { notifyOwner, ...challengeInput } = input;
+    const challenge = await this.stepUp.createChallenge(challengeInput);
+    if (notifyOwner !== true) {
+      return challenge;
+    }
+    // Only a passkey challenge in factor mode carries a link the owner can approve.
+    const ownerNotified =
+      this.approvalNotifier !== undefined &&
+      challenge.mode === 'factor' &&
+      challenge.factorType === 'passkey' &&
+      (await this.approvalNotifier.notify(challenge));
+    return { ...challenge, ownerNotified };
   }
 
   public ownerGetStepUpChallengeDetails(challengeId: string): StepUpChallengeDetailsView {
@@ -4797,7 +5077,95 @@ export class BrokerCore {
     };
   }
 
+  /**
+   * Batch-only: creates the outbox row through the agent send path (same policy, blacklist,
+   * quota, secret scan and grant/mandate checks) and records the owner approval in one step.
+   * Dispatch is left to the caller so it can run after the batch transaction commits.
+   */
+  private sendApprovedOutboxForBatch(
+    p: z.infer<typeof BatchOutboxSendParamsSchema>,
+  ): { readonly view: OwnerOutboxView; readonly shouldDispatch: boolean } {
+    const token = this.store.tokens.getById(p.tokenId);
+    if (token === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${p.tokenId}' not found`);
+    }
+    const alias = this.store.aliases.getById(p.aliasId);
+    if (alias?.accountId !== p.accountId || alias.jid !== normalizeJid(p.recipientJid)) {
+      throw new GatewayError(
+        'ERR_POLICY_DENIED',
+        'Alias does not match the signed account and recipient',
+        { aliasId: p.aliasId },
+      );
+    }
+
+    let sent: WaSendTextOutput | WaSendMediaOutput;
+    if (p.action === 'send:text') {
+      sent = this.agentSendText(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          text: p.text,
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    } else {
+      const staged = this.resolveStagedMediaRef(token.id, p.accountId, p.mediaRef);
+      if (
+        staged.sha256 !== p.mediaSha256 ||
+        staged.mimeType !== p.mimeType ||
+        staged.fileName !== p.fileName
+      ) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Staged media does not match the signed sha256, mimeType and fileName',
+          { field: 'mediaRef' },
+        );
+      }
+      sent = this.agentSendMedia(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          mediaRef: p.mediaRef,
+          ...(p.caption !== undefined ? { caption: p.caption } : {}),
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    }
+
+    // A signature must never approve or resend something that was already handled.
+    if (sent.replayed) {
+      throw new GatewayError(
+        'ERR_IDEMPOTENCY_CONFLICT',
+        `Idempotency key '${p.idempotencyKey}' was already used`,
+        { outboxId: sent.outboxId },
+      );
+    }
+
+    const row = this.store.outbox.getById(sent.outboxId);
+    if (row === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Outbox item '${sent.outboxId}' not found`);
+    }
+    if (row.status !== 'pending_approval') {
+      return { view: toOwnerOutboxView(row), shouldDispatch: row.status === 'queued' };
+    }
+    const approved = this.approveOutboxNoStepUp(row.id);
+    if (approved.view.status === 'cancelled') {
+      throw new GatewayError(
+        approved.view.errorCode ?? 'ERR_POLICY_DENIED',
+        approved.view.cancelReason ?? 'Outbox approval was cancelled by policy re-evaluation',
+        { outboxId: row.id },
+      );
+    }
+    return approved;
+  }
+
   public ownerRejectOutbox(outboxId: string): OwnerOutboxView {
+    // A claimed row cannot be rejected, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const rejected = this.store.outbox.reject(outboxId);
     this.store.audit.append({
       severity: 'info',
@@ -4939,6 +5307,11 @@ export class BrokerCore {
           parsedOps.push({ op: entry.op, parsedParams: parsed });
           break;
         }
+        case 'outbox:send': {
+          const parsed = BatchOutboxSendParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
       }
     }
 
@@ -4988,9 +5361,6 @@ export class BrokerCore {
       if (input.batchId === undefined) {
         return;
       }
-      if (isGatewayError(err) && err.code === 'ERR_IDEMPOTENCY_CONFLICT') {
-        return;
-      }
       if (this.store.stepUp.getBatchExecution(input.batchId) !== null) {
         return;
       }
@@ -5038,6 +5408,26 @@ export class BrokerCore {
       assertBatchAllowedForAcr(input.operations, verified.achievedAcr, {
         resolvedMandateRenewals,
       });
+      // The secret scan audit event must outlive a rollback of the batch transaction, so the
+      // scan runs here as well as inside the send path.
+      for (const entry of parsedOps) {
+        if (entry.op !== 'outbox:send') {
+          continue;
+        }
+        const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+        this.checkOutboundSecretsWithAudit({
+          tokenId: p.tokenId,
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          fields:
+            p.action === 'send:text'
+              ? { text: p.text }
+              : {
+                  ...(p.caption !== undefined ? { caption: p.caption } : {}),
+                  fileName: p.fileName,
+                },
+        });
+      }
     } catch (err) {
       recordFailedBatchExecution(err);
       throw err;
@@ -5284,6 +5674,22 @@ export class BrokerCore {
               index: i,
               op: entry.op,
               resourceId: approved.view.outboxId,
+            });
+            break;
+          }
+          case 'outbox:send': {
+            const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+            const sent = this.sendApprovedOutboxForBatch(p);
+            if (sent.shouldDispatch) {
+              postCommitCallbacks.push(() => {
+                this.triggerOutboxDispatch();
+              });
+            }
+            opResults.push({ index: i, op: entry.op, result: { item: sent.view } });
+            sanitizedSummaryItems.push({
+              index: i,
+              op: entry.op,
+              resourceId: sent.view.outboxId,
             });
             break;
           }
@@ -5894,7 +6300,11 @@ export class BrokerCore {
     }
   }
 
-  public agentSendText(token: TokenRecord, input: WaSendTextInput): WaSendTextOutput {
+  public agentSendText(
+    token: TokenRecord,
+    input: WaSendTextInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendTextOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_send_text', accountId: input.accountId, account });
 
@@ -6017,7 +6427,7 @@ export class BrokerCore {
             : {}),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -6029,7 +6439,11 @@ export class BrokerCore {
     );
   }
 
-  public agentSendMedia(token: TokenRecord, input: WaSendMediaInput): WaSendMediaOutput {
+  public agentSendMedia(
+    token: TokenRecord,
+    input: WaSendMediaInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendMediaOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
@@ -6055,19 +6469,7 @@ export class BrokerCore {
       );
     }
 
-    // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
-    let mediaRefRecord;
-    try {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: token.id,
-        accountId: input.accountId,
-      });
-    } catch {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: 'owner',
-        accountId: input.accountId,
-      });
-    }
+    const mediaRefRecord = this.resolveStagedMediaRef(token.id, input.accountId, input.mediaRef);
 
     this.checkOutboundSecretsWithAudit({
       tokenId: token.id,
@@ -6175,7 +6577,7 @@ export class BrokerCore {
           ...sendAuthAuditMetadata(decision),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -6388,6 +6790,8 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
+    // A claimed row cannot be cancelled, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const cancelled = this.store.outbox.cancel(outboxId, {
       accountId,
       cancelReason: 'agent_cancelled',
@@ -6901,6 +7305,15 @@ export class BrokerCore {
       ...(messageId !== undefined ? { messageId } : {}),
       replayed,
     };
+  }
+
+  // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
+  private resolveStagedMediaRef(tokenId: string, accountId: string, mediaRef: string) {
+    try {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId, accountId });
+    } catch {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId: 'owner', accountId });
+    }
   }
 
   private checkOutboundSecretsWithAudit(params: {

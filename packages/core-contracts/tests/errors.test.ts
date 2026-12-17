@@ -40,6 +40,7 @@ describe('canonical error code registry', () => {
       ERR_PAYLOAD_TOO_LARGE: { httpStatus: 413, retryable: false },
       ERR_SECRET_TRIPWIRE: { httpStatus: 422, retryable: false },
       ERR_MEDIA_TOO_LARGE: { httpStatus: 422, retryable: false },
+      ERR_MEDIA_UPLOAD_FAILED: { httpStatus: 502, retryable: true },
       ERR_MEDIA_QUOTA_EXCEEDED: { httpStatus: 429, retryable: false },
       ERR_RATE_LIMITED: { httpStatus: 429, retryable: true },
       ERR_UNSUPPORTED_OPERATION: { httpStatus: 501, retryable: false },
@@ -47,10 +48,10 @@ describe('canonical error code registry', () => {
       ERR_TRANSPORT_DISCONNECTED: { httpStatus: 503, retryable: true },
     };
 
-  it('defines exactly 32 canonical error codes with deterministic HTTP status and retryable flags', () => {
-    expect(ERROR_CODES).toHaveLength(32);
-    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(32);
-    expect(Object.keys(expectedMappings)).toHaveLength(32);
+  it('defines exactly 33 canonical error codes with deterministic HTTP status and retryable flags', () => {
+    expect(ERROR_CODES).toHaveLength(33);
+    expect(Object.keys(ERROR_REGISTRY)).toHaveLength(33);
+    expect(Object.keys(expectedMappings)).toHaveLength(33);
 
     for (const code of ERROR_CODES) {
       expect(ErrorCodeSchema.parse(code)).toBe(code);

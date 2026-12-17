@@ -28,6 +28,7 @@ export const ERROR_CODES = [
   'ERR_PAYLOAD_TOO_LARGE',
   'ERR_SECRET_TRIPWIRE',
   'ERR_MEDIA_TOO_LARGE',
+  'ERR_MEDIA_UPLOAD_FAILED',
   'ERR_MEDIA_QUOTA_EXCEEDED',
   'ERR_RATE_LIMITED',
   'ERR_UNSUPPORTED_OPERATION',
@@ -180,6 +181,11 @@ export const ERROR_REGISTRY: Readonly<Record<ErrorCode, ErrorSpec>> = Object.fre
     httpStatus: 422,
     retryable: false,
     defaultMessage: 'Decoded media size exceeds the allowed maximum',
+  },
+  ERR_MEDIA_UPLOAD_FAILED: {
+    httpStatus: 502,
+    retryable: true,
+    defaultMessage: 'Media upload to WhatsApp failed',
   },
   ERR_MEDIA_QUOTA_EXCEEDED: {
     httpStatus: 429,
