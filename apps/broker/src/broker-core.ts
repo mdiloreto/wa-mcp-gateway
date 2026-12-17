@@ -1992,7 +1992,6 @@ export class BrokerCore {
     try {
       do {
         this.dispatchPending = false;
-        processed += await this.dispatchDueOutboxRetries();
         const queuedItems = this.store.outbox.list({ status: 'queued' });
         const queuedAccountIds = new Set<string>(queuedItems.map((item) => item.accountId));
         const skippedRateLimitedIds = new Set<string>();
@@ -2082,6 +2081,10 @@ export class BrokerCore {
         if (skippedRateLimitedIds.size > 0 && !this.isStopped()) {
           this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds, quotaRetries);
         }
+
+        // Last in the pass: the first claim above must stay synchronous, because the send
+        // response reports the messageId that the claim assigns.
+        processed += await this.dispatchDueOutboxRetries();
       } while (this.hasPendingDispatch() && !this.isStopped());
     } finally {
       this.dispatchRunning = false;
