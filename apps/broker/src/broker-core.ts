@@ -285,8 +285,23 @@ export interface BrokerCoreOptions {
   readonly backupsDir: string;
   readonly egress?: BrokerEgressHealth;
   readonly approvalNotifier?: ApprovalNotifier;
+  /** Waits before each retry of a send proven not to have been written. Tests only. */
+  readonly outboxRetryDelaysMs?: readonly number[];
 }
 
+type PrewriteFailure = Extract<TransportSendResult, { outcome: 'failed_prewrite' }>;
+
+interface PendingOutboxRetry {
+  attempts: number;
+  dueAtMs: number;
+  lastOutcome: PrewriteFailure;
+}
+
+const OUTBOX_RETRY_DELAYS_MS: readonly number[] = [5_000, 20_000, 60_000];
+const OUTBOX_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ERR_TRANSPORT_DISCONNECTED',
+  'ERR_MEDIA_UPLOAD_FAILED',
+]);
 const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
 const DEFERRED_DISPATCH_MIN_DELAY_MS = 50;
 const DEFERRED_DISPATCH_MAX_DELAY_MS = 60_000;
@@ -890,6 +905,9 @@ export class BrokerCore {
   private dispatchPending = false;
   private deferredDispatchTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredDispatchDueAtMs: number | null = null;
+  private readonly outboxRetryDelaysMs: readonly number[];
+  private readonly pendingOutboxRetries = new Map<string, PendingOutboxRetry>();
+  private readonly outboxRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
 
   public constructor(options: BrokerCoreOptions) {
@@ -901,11 +919,17 @@ export class BrokerCore {
     this.backupsDir = options.backupsDir;
     this.egress = options.egress;
     this.approvalNotifier = options.approvalNotifier;
+    this.outboxRetryDelaysMs = options.outboxRetryDelaysMs ?? OUTBOX_RETRY_DELAYS_MS;
   }
 
   public stop(): void {
     this.stopped = true;
     this.clearDeferredDispatchTimer();
+    for (const timer of this.outboxRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.outboxRetryTimers.clear();
+    this.pendingOutboxRetries.clear();
   }
 
   private isStopped(): boolean {
@@ -1968,6 +1992,7 @@ export class BrokerCore {
     try {
       do {
         this.dispatchPending = false;
+        processed += await this.dispatchDueOutboxRetries();
         const queuedItems = this.store.outbox.list({ status: 'queued' });
         const queuedAccountIds = new Set<string>(queuedItems.map((item) => item.accountId));
         const skippedRateLimitedIds = new Set<string>();
@@ -2040,34 +2065,17 @@ export class BrokerCore {
               continue;
             }
 
-            // Single-shot dispatch with ZERO retries!
+            // A send is retried only when it is proven that nothing reached WhatsApp:
+            // the transport answered `failed_prewrite` with a transient code, and before
+            // each new attempt the slot has no record of the outbox id. Every other
+            // outcome, including `uncertain` and RPC errors, is final after one attempt.
             const outcome = await this.dispatchClaimedOnce(
               account.slotId,
               claimed,
               messageId,
               alias,
             );
-            const updated = this.store.outbox.recordDispatchOutcome(claimed.id, outcome);
-
-            this.store.audit.append({
-              severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
-              eventType: `outbox_${updated.status}`,
-              actorType: 'broker',
-              actorId: 'broker',
-              accountId: updated.accountId,
-              aliasId: updated.aliasId,
-              outboxId: updated.id,
-              mandateId: updated.mandateId,
-              metadata: {
-                action: updated.action,
-                status: updated.status,
-                messageId: updated.messageId,
-                ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
-                ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
-                  ? { fallback: outcome.fallback }
-                  : {}),
-              },
-            });
+            this.settleDispatchAttempt(claimed, 1, outcome);
           }
         }
 
@@ -2080,6 +2088,174 @@ export class BrokerCore {
     }
 
     return processed;
+  }
+
+  private recordOutboxOutcome(
+    item: OutboxRecord,
+    outcome: TransportSendResult,
+    auditErrorCode?: string,
+  ): void {
+    const updated = this.store.outbox.recordDispatchOutcome(item.id, outcome);
+
+    this.store.audit.append({
+      severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
+      eventType: `outbox_${updated.status}`,
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: updated.accountId,
+      aliasId: updated.aliasId,
+      outboxId: updated.id,
+      mandateId: updated.mandateId,
+      metadata: {
+        action: updated.action,
+        status: updated.status,
+        messageId: updated.messageId,
+        ...(auditErrorCode !== undefined
+          ? { errorCode: auditErrorCode }
+          : updated.errorCode !== undefined
+            ? { errorCode: updated.errorCode }
+            : {}),
+        ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
+          ? { fallback: outcome.fallback }
+          : {}),
+      },
+    });
+  }
+
+  /**
+   * Records the outcome of the `attempts`-th attempt, or keeps the row `claimed` and
+   * schedules the next one. The budget is refunded once, when the outcome is recorded.
+   */
+  private settleDispatchAttempt(
+    item: OutboxRecord,
+    attempts: number,
+    outcome: TransportSendResult,
+  ): void {
+    const delayMs = this.outboxRetryDelaysMs[attempts - 1];
+    if (
+      outcome.outcome !== 'failed_prewrite' ||
+      !OUTBOX_RETRYABLE_ERROR_CODES.has(outcome.errorCode) ||
+      delayMs === undefined ||
+      this.isStopped()
+    ) {
+      this.pendingOutboxRetries.delete(item.id);
+      this.recordOutboxOutcome(item, outcome);
+      return;
+    }
+
+    const state: PendingOutboxRetry = {
+      attempts,
+      dueAtMs: Date.now() + delayMs,
+      lastOutcome: outcome,
+    };
+    this.pendingOutboxRetries.set(item.id, state);
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'outbox_retry_scheduled',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: item.accountId,
+      aliasId: item.aliasId,
+      outboxId: item.id,
+      mandateId: item.mandateId,
+      metadata: {
+        action: item.action,
+        attempt: attempts,
+        delayMs,
+        errorCode: outcome.errorCode,
+      },
+    });
+
+    const timer = setTimeout(() => {
+      this.outboxRetryTimers.delete(item.id);
+      // Timers can fire a hair before Date.now() reaches the due time.
+      state.dueAtMs = Math.min(state.dueAtMs, Date.now());
+      this.triggerOutboxDispatch();
+    }, delayMs);
+    timer.unref();
+    this.outboxRetryTimers.set(item.id, timer);
+  }
+
+  private forgetOutboxRetry(outboxId: string): void {
+    const timer = this.outboxRetryTimers.get(outboxId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.outboxRetryTimers.delete(outboxId);
+    }
+    this.pendingOutboxRetries.delete(outboxId);
+  }
+
+  private async dispatchDueOutboxRetries(): Promise<number> {
+    let handled = 0;
+    const nowMs = Date.now();
+    const dueIds = [...this.pendingOutboxRetries]
+      .filter(([, state]) => state.dueAtMs <= nowMs)
+      .map(([outboxId]) => outboxId);
+
+    for (const outboxId of dueIds) {
+      if (this.isStopped()) {
+        break;
+      }
+      const state = this.pendingOutboxRetries.get(outboxId);
+      if (state === undefined) {
+        continue;
+      }
+      // Own the retry while it runs so that nothing else can pick it up.
+      this.forgetOutboxRetry(outboxId);
+      handled += 1;
+      await this.runOutboxRetry(outboxId, state);
+    }
+    return handled;
+  }
+
+  private async runOutboxRetry(outboxId: string, state: PendingOutboxRetry): Promise<void> {
+    // A receipt or a recovery may have moved the row while it waited.
+    const row = this.store.outbox.getById(outboxId);
+    if (row?.status !== 'claimed' || row.messageId === null) {
+      return;
+    }
+
+    const reeval = this.reevaluateOutboxRow('claim', row);
+    if (!reeval.allowed && reeval.defer !== true) {
+      this.recordOutboxOutcome(row, state.lastOutcome, reeval.errorCode);
+      return;
+    }
+    const consumeAttempt = (): void => {
+      this.settleDispatchAttempt(row, state.attempts + 1, state.lastOutcome);
+    };
+    if (!reeval.allowed) {
+      consumeAttempt();
+      return;
+    }
+
+    const account = this.store.accounts.getById(row.accountId);
+    const alias = this.store.aliases.getById(row.aliasId);
+    if (alias === null) {
+      this.recordOutboxOutcome(row, { outcome: 'failed_prewrite', errorCode: 'ERR_NOT_FOUND' });
+      return;
+    }
+    const slotId = account?.slotId;
+    if (!slotId || !this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+
+    let seen: boolean;
+    try {
+      seen = (await this.slotRpc.queryOutboxSeen(slotId, outboxId)).seen;
+    } catch {
+      seen = true;
+    }
+    if (seen) {
+      this.recordOutboxOutcome(row, state.lastOutcome);
+      return;
+    }
+    if (this.isStopped()) {
+      return;
+    }
+
+    const outcome = await this.dispatchClaimedOnce(slotId, row, row.messageId, alias);
+    this.settleDispatchAttempt(row, state.attempts + 1, outcome);
   }
 
   private windowRetryDelay(expiresAtMs: number, nowMs: number): number {
