@@ -1621,7 +1621,7 @@ describe('V1.3 Round C: Real Route-Level 26-Op R1 Per-Field Tamper Suite & Regre
       });
     }
 
-    // Per-op tamper verification for ALL 9 BATCH_STEP_UP_ALLOWED_OPS inside stepup:batch!
+    // Per-op tamper verification for ALL BATCH_STEP_UP_ALLOWED_OPS inside stepup:batch!
     const outboxBatch2 = h.broker.store.outbox.create({
       accountId: 'acct-1',
       aliasId: alias2Id,
@@ -1779,6 +1779,27 @@ describe('V1.3 Round C: Real Route-Level 26-Op R1 Per-Field Tamper Suite & Regre
         op: 'outbox:approve',
         baseOpParams: { outboxId: outbox2.id },
         mutatedOpParams: { outboxId: outboxBatch2.id },
+      },
+      {
+        op: 'outbox:send',
+        baseOpParams: {
+          action: 'send:text',
+          accountId: 'acct-1',
+          aliasId: alias1Id,
+          recipientJid: '15551110001@s.whatsapp.net',
+          tokenId: tok1Id,
+          idempotencyKey: 'idem-tamper-send',
+          text: 'batch send a',
+        },
+        mutatedOpParams: {
+          action: 'send:text',
+          accountId: 'acct-1',
+          aliasId: alias1Id,
+          recipientJid: '15551110001@s.whatsapp.net',
+          tokenId: tok1Id,
+          idempotencyKey: 'idem-tamper-send',
+          text: 'batch send b',
+        },
       },
     ];
 

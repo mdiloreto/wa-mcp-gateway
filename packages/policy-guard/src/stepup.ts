@@ -332,6 +332,13 @@ export function assertBatchAllowedForAcr(
           { index: i, op: entry.op },
         );
       }
+      case 'outbox:send': {
+        throw new GatewayError(
+          'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+          'outbox:send inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+          { index: i, op: entry.op },
+        );
+      }
       case 'token:issue': {
         const rawTier = params.permissionTier;
         if (rawTier === undefined || rawTier === null) {

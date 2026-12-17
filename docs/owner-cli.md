@@ -320,7 +320,7 @@ wa-owner elevation revoke <grantId> --json
 
 ### Atomic Batch Step-Up (`batch` & `batch status`)
 
-Execute `1..8` setup operations (`alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`) under a single step-up confirmation with explicit literal IDs (no `$refStep`):
+Execute `1..8` setup operations (`alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`, `outbox:send`) under a single step-up confirmation with explicit literal IDs (no `$refStep`). `outbox:send` creates and approves one text or media message in the batch (passkey only), so a new contact and its first messages need one confirmation:
 
 ```bash
 # Execute from a JSON file (array of { op, params } or { batchId?, operations, revealTokens? })
