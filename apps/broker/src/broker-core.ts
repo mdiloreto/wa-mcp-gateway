@@ -5361,9 +5361,6 @@ export class BrokerCore {
       if (input.batchId === undefined) {
         return;
       }
-      if (isGatewayError(err) && err.code === 'ERR_IDEMPOTENCY_CONFLICT') {
-        return;
-      }
       if (this.store.stepUp.getBatchExecution(input.batchId) !== null) {
         return;
       }

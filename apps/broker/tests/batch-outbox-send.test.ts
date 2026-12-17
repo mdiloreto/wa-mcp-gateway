@@ -658,6 +658,10 @@ describe('stepup:batch outbox:send', () => {
     });
     expect(sameKey.status).toBe(409);
     expect(code(sameKey)).toBe('ERR_IDEMPOTENCY_CONFLICT');
+    const record = async (batchId: string) =>
+      (await ownerUnixRequest(ctx.h.socketPath, 'GET', `/owner/batch/${batchId}`)).body;
+    expect(await record('batch-replay')).toMatchObject({ batch: { status: 'completed' } });
+    expect(await record('batch-replay-2')).toMatchObject({ batch: { status: 'failed' } });
 
     await settle();
     expect(outboxRows(ctx)).toHaveLength(2);
