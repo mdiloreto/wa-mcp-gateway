@@ -69,7 +69,7 @@ Once at least one active WebAuthn **passkey** factor is enrolled, **all** 26 gat
 ### Factor Modes
 
 1. **Two-Phase Passkey Approval (`ACR-3`, Recommended when Control Center Web UI is configured)**:
-   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically:
+   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically. It waits until the challenge's `expiresAt`. When the broker has the approval notice configured, the link is also sent to your WhatsApp and the output shows `Sent to your WhatsApp: yes` or `no (open the link from this terminal)` (`ownerNotified` in `--json`):
      ```bash
      wa-owner account update work --read-mode all_except_blacklist --wait-passkey --json
      ```

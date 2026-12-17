@@ -186,6 +186,7 @@ import {
 } from '@wa-mcp-gateway/policy-guard';
 import type { Logger } from 'pino';
 import { z } from 'zod';
+import type { ApprovalNotifier } from './approval-notice.js';
 import type { SlidingWindowRateLimiter } from './rate-limiter.js';
 import type { SlotEndpointInfo, SlotRpcServer, SlotSecurityViolation } from './slot-rpc-server.js';
 import type {
@@ -280,6 +281,7 @@ export interface BrokerCoreOptions {
   readonly logger: Logger;
   readonly backupsDir: string;
   readonly egress?: BrokerEgressHealth;
+  readonly approvalNotifier?: ApprovalNotifier;
 }
 
 const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
@@ -845,6 +847,7 @@ export class BrokerCore {
   public readonly logger: Logger;
   public readonly backupsDir: string;
   private readonly egress: BrokerEgressHealth | undefined;
+  private readonly approvalNotifier: ApprovalNotifier | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
   private readonly activeBulkBackfills = new Map<string, {
@@ -866,6 +869,7 @@ export class BrokerCore {
     this.logger = options.logger;
     this.backupsDir = options.backupsDir;
     this.egress = options.egress;
+    this.approvalNotifier = options.approvalNotifier;
   }
 
   public stop(): void {
@@ -2314,14 +2318,26 @@ export class BrokerCore {
     return this.stepUp.bootstrapInit(input);
   }
 
-  public ownerCreateStepUpChallenge(input: {
+  public async ownerCreateStepUpChallenge(input: {
     readonly operation: StepUpGatedOp;
     readonly params: unknown;
     readonly mode?: StepUpChallengeMode;
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly notifyOwner?: boolean;
   }): Promise<StepUpChallengeResponse> {
-    return this.stepUp.createChallenge(input);
+    const { notifyOwner, ...challengeInput } = input;
+    const challenge = await this.stepUp.createChallenge(challengeInput);
+    if (notifyOwner !== true) {
+      return challenge;
+    }
+    // Only a passkey challenge in factor mode carries a link the owner can approve.
+    const ownerNotified =
+      this.approvalNotifier !== undefined &&
+      challenge.mode === 'factor' &&
+      challenge.factorType === 'passkey' &&
+      (await this.approvalNotifier.notify(challenge));
+    return { ...challenge, ownerNotified };
   }
 
   public ownerGetStepUpChallengeDetails(challengeId: string): StepUpChallengeDetailsView {

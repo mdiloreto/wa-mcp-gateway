@@ -1186,15 +1186,28 @@ export function buildElevationGrantRerunCommand(
   return `wa-owner ${kept.map(shellQuoteArg).join(' ')}`;
 }
 
+function ownerNotifiedLines(ownerNotified: boolean | undefined): string[] {
+  if (ownerNotified === undefined) {
+    return [];
+  }
+  return [
+    ownerNotified
+      ? '  Sent to your WhatsApp: yes'
+      : '  Sent to your WhatsApp: no (open the link from this terminal)',
+  ];
+}
+
+// Without an explicit `maxWaitMs`, the wait lasts until the challenge's own `expiresAt`.
 async function waitForPasskeyVerification(
   client: OwnerSocketClient,
   challengeId: string,
   pollIntervalMs: number,
-  maxWaitMs: number = MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+  maxWaitMs?: number,
 ): Promise<void> {
   const interval = Math.max(10, pollIntervalMs);
   // #34: Enforce a hard client-side polling deadline so missing/unparsable expiresAt never loops forever.
-  const hardDeadlineMs = Date.now() + Math.max(50, maxWaitMs);
+  const hardDeadlineMs =
+    Date.now() + (maxWaitMs !== undefined ? Math.max(50, maxWaitMs) : MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS);
   let effectiveDeadlineMs = hardDeadlineMs;
   for (;;) {
     const details = await client.getStepUpChallenge(challengeId);
@@ -1216,7 +1229,10 @@ async function waitForPasskeyVerification(
     const nowMs = Date.now();
     const expiresMs = Date.parse(details.expiresAt);
     if (Number.isFinite(expiresMs)) {
-      effectiveDeadlineMs = Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS);
+      effectiveDeadlineMs =
+        maxWaitMs !== undefined
+          ? Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS)
+          : expiresMs + PASSKEY_EXPIRY_GRACE_MS;
       if (nowMs >= expiresMs) {
         throw new GatewayError(
           'ERR_STEP_UP_INVALID',
@@ -1239,7 +1255,7 @@ interface StepUpResolveContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly stderr: (text: string) => void;
   readonly passkeyPollIntervalMs: number;
-  readonly passkeyMaxWaitMs: number;
+  readonly passkeyMaxWaitMs: number | undefined;
 }
 
 type StepUpResolution =
@@ -1317,6 +1333,7 @@ async function resolveStepUpCredential(
       params: canonicalParams,
       mode: 'factor',
       ...(factorId !== undefined ? { factorId } : {}),
+      ...(codeFlag === undefined && passphraseFlag === undefined ? { notifyOwner: true } : {}),
     });
 
     if (challenge.factorType === 'passkey') {
@@ -1344,6 +1361,7 @@ async function resolveStepUpCredential(
           `  Summary: ${safeSummary}`,
           ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${approvalUrl}`,
+          ...ownerNotifiedLines(challenge.ownerNotified),
           `  Expires: ${challenge.expiresAt}`,
           'Waiting for passkey verification...',
         ];
@@ -1844,7 +1862,7 @@ export async function runOwnerCli(
     env,
     stderr,
     passkeyPollIntervalMs: io?.passkeyPollIntervalMs ?? 250,
-    passkeyMaxWaitMs: io?.passkeyMaxWaitMs ?? MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+    passkeyMaxWaitMs: io?.passkeyMaxWaitMs,
   };
 
   let jsonMode = argv.includes('--json');
@@ -1886,6 +1904,9 @@ export async function runOwnerCli(
         expiresAt: stepUpRes.challenge.expiresAt,
         ...(extra?.boundExpiresAt !== undefined ? { boundExpiresAt: extra.boundExpiresAt } : {}),
         ...(extra?.rerunCommand !== undefined ? { rerunCommand: extra.rerunCommand } : {}),
+        ...(stepUpRes.challenge.ownerNotified !== undefined
+          ? { ownerNotified: stepUpRes.challenge.ownerNotified }
+          : {}),
         challenge: stepUpRes.challenge,
       };
       const human =
@@ -1895,6 +1916,7 @@ export async function runOwnerCli(
           `  Summary: ${payload.summary}`,
           ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${payload.approvalUrl}`,
+          ...ownerNotifiedLines(stepUpRes.challenge.ownerNotified),
           `  Expires: ${payload.expiresAt}`,
           rerunHint,
         ].join('\n') + '\n';
@@ -2189,6 +2211,7 @@ export async function runOwnerCli(
           mode: modeRaw,
           ...(accountId !== undefined ? { accountId } : {}),
           ...(factorId !== undefined ? { factorId } : {}),
+          ...(modeRaw === 'factor' ? { notifyOwner: true } : {}),
         });
         if (data.factorType === 'passkey') {
           const approvalUrl = buildPasskeyApprovalUrl(
@@ -2214,6 +2237,7 @@ export async function runOwnerCli(
               `  Summary: ${safeSummary}`,
               ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
               `  Approval URL: ${approvalUrl}`,
+              ...ownerNotifiedLines(data.ownerNotified),
               `  Expires: ${data.expiresAt}`,
               `Re-run with: --stepup-challenge-id ${data.challengeId}`,
             ].join('\n') + '\n';
