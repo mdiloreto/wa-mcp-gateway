@@ -7,6 +7,7 @@ import {
 } from '@wa-mcp-gateway/durable-store';
 import type { DestinationStream, Logger } from 'pino';
 import { AccountDownAlerter } from './account-down-alerter.js';
+import { ApprovalNotifier, type ApprovalNoticeConfig } from './approval-notice.js';
 import { AgentHttpServer } from './agent-http-server.js';
 import { BrokerCore, type BrokerEgressHealth } from './broker-core.js';
 import { createBrokerLogger } from './logger.js';
@@ -53,6 +54,8 @@ export interface BrokerDaemonOptions {
   readonly dispatchPollIntervalMs?: number;
   readonly gcIntervalMs?: number;
   readonly accountDownAlert?: { accountId: string; thresholdMs: number };
+  readonly approvalNotice?: ApprovalNoticeConfig;
+  readonly passkeyChallengeTtlMs?: number;
   readonly runStartupRecovery?: boolean;
   readonly logLevel?: string;
   readonly logDestination?: DestinationStream;
@@ -170,6 +173,9 @@ export class BrokerDaemon {
       ...(options.passkeyAllowedRpIds !== undefined
         ? { passkeyAllowedRpIds: options.passkeyAllowedRpIds }
         : {}),
+      ...(options.passkeyChallengeTtlMs !== undefined
+        ? { passkeyChallengeTtlMs: options.passkeyChallengeTtlMs }
+        : {}),
       ...(options.factorChallengeRateLimitMax !== undefined
         ? { factorChallengeRateLimitMax: options.factorChallengeRateLimitMax }
         : {}),
@@ -185,6 +191,16 @@ export class BrokerDaemon {
       rateLimiter: this.rateLimiter,
       logger: this.logger,
       backupsDir: options.backupsDir,
+      ...(options.approvalNotice !== undefined
+        ? {
+            approvalNotifier: new ApprovalNotifier({
+              ...options.approvalNotice,
+              store: this.store,
+              slotRpc: this.slotRpc,
+              logger: this.logger,
+            }),
+          }
+        : {}),
       ...(options.egress !== undefined ? { egress: options.egress } : {}),
     });
     coreRef = this.core;

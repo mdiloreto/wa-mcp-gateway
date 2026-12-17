@@ -110,6 +110,7 @@ const OwnerChallengeBodySchema = z.strictObject({
   mode: z.enum(['factor', 'oob_self_chat']).optional(),
   factorId: z.string().min(1).optional(),
   accountId: z.string().min(1).optional(),
+  notifyOwner: z.boolean().optional(),
 });
 
 const OwnerPasskeyPopChallengeBodySchema = z.strictObject({
@@ -421,6 +422,7 @@ export class OwnerSocketServer {
           ...(body.mode !== undefined ? { mode: body.mode } : {}),
           ...(body.factorId !== undefined ? { factorId: body.factorId } : {}),
           ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+          ...(body.notifyOwner !== undefined ? { notifyOwner: body.notifyOwner } : {}),
         });
         sendJson(res, 200, result);
         return;

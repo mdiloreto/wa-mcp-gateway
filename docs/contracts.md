@@ -76,6 +76,7 @@ All V1.1, V1.2, and V1.3 extensions are additive, pull-only, domain-agnostic, an
   - **V1.2 (3 — `GATEWAY_V1_2_CAPABILITIES`)**: `owner_group_create`, `structured_menu_options`, `account_role_metadata`.
   - **V1.3 (6 — `GATEWAY_V1_3_CAPABILITIES`)**: `permission_tiers`, `chat_blacklists`, `read_all_except_blacklist`, `passkey_stepup_acr`, `batch_stepup`, `jit_elevation_grants`.
   - Advertised via `WaAccountsListOutputSchema.gatewayCapabilities`.
+- **Step-up challenge request**: `POST /owner/stepup/challenges` (alias `/owner/stepup/challenge`) accepts an optional boolean `notifyOwner` (default `false`). When `true`, the broker is configured for approval notices and the challenge is a passkey challenge in `factor` mode, the broker sends the approval link to the owner's WhatsApp and the response carries `ownerNotified: true | false`; the field is absent when `notifyOwner` was not `true`. The body is strict: callers cannot send a URL or message text.
 - **V1.1 Agent-Mesh Additions**:
   - `readAliasIds` and `identityAliasIds` (nullable non-empty arrays, rejecting `[]`) on `WaAccountsListOutputSchema` and `TokenIntrospectResponseSchema` (`principalId` on introspection).
   - DM-only `altJids: string[]` on `AliasSchema` (`AgentAliasSchema` omits all JIDs); `remoteJidAlt`, `participantAltJid`, and format-validated `quotedMessageId` (`^[A-Za-z0-9_-]{8,64}$`) on `TransportInboundMessageEventPayloadSchema`.

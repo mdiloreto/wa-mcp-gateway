@@ -146,6 +146,8 @@ export interface StepUpChallengeResponse {
   readonly summary?: string;
   readonly verifiedAt?: string | null;
   readonly verifiedAcr?: StepUpAcr | null;
+  /** Present only when the caller asked for the owner to be notified. */
+  readonly ownerNotified?: boolean;
 }
 
 export interface StepUpChallengeDetailsView {
@@ -190,6 +192,8 @@ export interface BrokerStepUpServiceOptions {
   readonly bootstrapSecretFilePath: string;
   readonly maxAttempts?: number;
   readonly challengeTtlMs?: number;
+  /** Lifetime of passkey challenges in factor mode; defaults to `challengeTtlMs`. */
+  readonly passkeyChallengeTtlMs?: number;
   readonly allowAcrFallback?: boolean;
   readonly requireDeviceBoundPasskey?: boolean;
   readonly passkeyAllowedOrigins?: readonly string[];
@@ -792,6 +796,7 @@ export class BrokerStepUpService {
   private readonly bootstrapSecretFilePath: string;
   private readonly maxAttempts: number;
   private readonly challengeTtlMs: number;
+  private readonly passkeyChallengeTtlMs: number;
   private readonly factorChallengeRateLimitMax: number;
   private readonly factorChallengeRateLimitWindowMs: number;
   public readonly allowAcrFallback: boolean;
@@ -816,6 +821,7 @@ export class BrokerStepUpService {
     this.bootstrapSecretFilePath = path.resolve(options.bootstrapSecretFilePath);
     this.maxAttempts = options.maxAttempts ?? STEP_UP_MAX_ATTEMPTS;
     this.challengeTtlMs = options.challengeTtlMs ?? STEP_UP_CHALLENGE_TTL_MS;
+    this.passkeyChallengeTtlMs = options.passkeyChallengeTtlMs ?? this.challengeTtlMs;
     this.factorChallengeRateLimitMax =
       options.factorChallengeRateLimitMax ?? DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_MAX;
     this.factorChallengeRateLimitWindowMs =
@@ -1275,7 +1281,7 @@ export class BrokerStepUpService {
       challengeNonce,
       paramsJson,
       maxAttempts: this.maxAttempts,
-      ttlMs: this.challengeTtlMs,
+      ttlMs: factor.factorType === 'passkey' ? this.passkeyChallengeTtlMs : this.challengeTtlMs,
       now: nowDate,
     });
 
