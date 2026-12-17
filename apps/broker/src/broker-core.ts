@@ -295,6 +295,8 @@ interface PendingOutboxRetry {
   attempts: number;
   dueAtMs: number;
   lastOutcome: PrewriteFailure;
+  /** Where the first attempt went; a retry never goes anywhere else. */
+  recipientJid: string;
 }
 
 const OUTBOX_RETRY_DELAYS_MS: readonly number[] = [5_000, 20_000, 60_000];
@@ -929,7 +931,11 @@ export class BrokerCore {
       clearTimeout(timer);
     }
     this.outboxRetryTimers.clear();
-    this.pendingOutboxRetries.clear();
+    // A retry that never started was proven unsent, so close it here instead of leaving
+    // the row `claimed` for the next start to mark `uncertain`.
+    for (const outboxId of [...this.pendingOutboxRetries.keys()]) {
+      this.endPendingOutboxRetry(outboxId);
+    }
   }
 
   private isStopped(): boolean {
@@ -2074,7 +2080,7 @@ export class BrokerCore {
               messageId,
               alias,
             );
-            this.settleDispatchAttempt(claimed, 1, outcome);
+            this.settleDispatchAttempt(claimed, 1, outcome, alias.jid);
           }
         }
 
@@ -2133,6 +2139,7 @@ export class BrokerCore {
     item: OutboxRecord,
     attempts: number,
     outcome: TransportSendResult,
+    recipientJid: string,
   ): void {
     const delayMs = this.outboxRetryDelaysMs[attempts - 1];
     if (
@@ -2150,6 +2157,7 @@ export class BrokerCore {
       attempts,
       dueAtMs: Date.now() + delayMs,
       lastOutcome: outcome,
+      recipientJid,
     };
     this.pendingOutboxRetries.set(item.id, state);
     this.store.audit.append({
@@ -2188,6 +2196,30 @@ export class BrokerCore {
     this.pendingOutboxRetries.delete(outboxId);
   }
 
+  /**
+   * Drops a waiting retry and records its last outcome as final. Used when the retry
+   * must not run any more: an orderly stop, or the owner or agent asking to cancel.
+   * A failure is logged so that it never blocks the caller or the other retries.
+   */
+  private endPendingOutboxRetry(outboxId: string): void {
+    const state = this.pendingOutboxRetries.get(outboxId);
+    this.forgetOutboxRetry(outboxId);
+    if (state === undefined) {
+      return;
+    }
+    try {
+      const row = this.store.outbox.getById(outboxId);
+      if (row?.status === 'claimed') {
+        this.recordOutboxOutcome(row, state.lastOutcome);
+      }
+    } catch (err) {
+      this.logger.error(
+        { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+        'Closing a pending outbox retry failed',
+      );
+    }
+  }
+
   private async dispatchDueOutboxRetries(): Promise<number> {
     let handled = 0;
     const nowMs = Date.now();
@@ -2206,7 +2238,15 @@ export class BrokerCore {
       // Own the retry while it runs so that nothing else can pick it up.
       this.forgetOutboxRetry(outboxId);
       handled += 1;
-      await this.runOutboxRetry(outboxId, state);
+      try {
+        await this.runOutboxRetry(outboxId, state);
+      } catch (err) {
+        // The row stays `claimed`; startup recovery resolves it.
+        this.logger.error(
+          { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+          'Outbox retry failed',
+        );
+      }
     }
     return handled;
   }
@@ -2217,27 +2257,12 @@ export class BrokerCore {
     if (row?.status !== 'claimed' || row.messageId === null) {
       return;
     }
-
-    const reeval = this.reevaluateOutboxRow('claim', row);
-    if (!reeval.allowed && reeval.defer !== true) {
-      this.recordOutboxOutcome(row, state.lastOutcome, reeval.errorCode);
-      return;
-    }
+    const messageId = row.messageId;
     const consumeAttempt = (): void => {
-      this.settleDispatchAttempt(row, state.attempts + 1, state.lastOutcome);
+      this.settleDispatchAttempt(row, state.attempts + 1, state.lastOutcome, state.recipientJid);
     };
-    if (!reeval.allowed) {
-      consumeAttempt();
-      return;
-    }
 
-    const account = this.store.accounts.getById(row.accountId);
-    const alias = this.store.aliases.getById(row.aliasId);
-    if (alias === null) {
-      this.recordOutboxOutcome(row, { outcome: 'failed_prewrite', errorCode: 'ERR_NOT_FOUND' });
-      return;
-    }
-    const slotId = account?.slotId;
+    const slotId = this.store.accounts.getById(row.accountId)?.slotId;
     if (!slotId || !this.slotRpc.isSlotOnline(slotId)) {
       consumeAttempt();
       return;
@@ -2257,8 +2282,37 @@ export class BrokerCore {
       return;
     }
 
-    const outcome = await this.dispatchClaimedOnce(slotId, row, row.messageId, alias);
-    this.settleDispatchAttempt(row, state.attempts + 1, outcome);
+    // Authorization is judged after the query, with nothing awaited before the send, so
+    // that a revocation during the query is seen.
+    const current = this.store.outbox.getById(outboxId);
+    if (current?.status !== 'claimed' || current.messageId !== messageId) {
+      return;
+    }
+    if (!this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+    const reeval = this.reevaluateOutboxRow('claim', current);
+    if (!reeval.allowed && reeval.defer !== true) {
+      this.recordOutboxOutcome(current, state.lastOutcome, reeval.errorCode);
+      return;
+    }
+    if (!reeval.allowed) {
+      consumeAttempt();
+      return;
+    }
+    const alias = this.store.aliases.getById(current.aliasId);
+    if (alias === null) {
+      this.recordOutboxOutcome(current, { outcome: 'failed_prewrite', errorCode: 'ERR_NOT_FOUND' });
+      return;
+    }
+    if (alias.jid !== state.recipientJid) {
+      this.recordOutboxOutcome(current, state.lastOutcome, 'ERR_POLICY_DENIED');
+      return;
+    }
+
+    const outcome = await this.dispatchClaimedOnce(slotId, current, messageId, alias);
+    this.settleDispatchAttempt(current, state.attempts + 1, outcome, state.recipientJid);
   }
 
   private windowRetryDelay(expiresAtMs: number, nowMs: number): number {
@@ -5110,6 +5164,8 @@ export class BrokerCore {
   }
 
   public ownerRejectOutbox(outboxId: string): OwnerOutboxView {
+    // A claimed row cannot be rejected, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const rejected = this.store.outbox.reject(outboxId);
     this.store.audit.append({
       severity: 'info',
@@ -6737,6 +6793,8 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
+    // A claimed row cannot be cancelled, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const cancelled = this.store.outbox.cancel(outboxId, {
       accountId,
       cancelReason: 'agent_cancelled',

@@ -2,6 +2,7 @@ import type {
   TransportOutboxSeenResult,
   TransportSendResult,
 } from '@wa-mcp-gateway/core-contracts';
+import type { TokenRecord } from '@wa-mcp-gateway/durable-store';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createStepUpCred,
@@ -24,6 +25,18 @@ const UPLOAD_FAILED: TransportSendResult = {
   errorCode: 'ERR_MEDIA_UPLOAD_FAILED',
 };
 const WRITTEN: TransportSendResult = { outcome: 'written' };
+
+function requireToken(
+  t: { h: TestBrokerHarness },
+  tokenId: string | { id: string } | null,
+): TokenRecord {
+  const id = typeof tokenId === 'string' ? tokenId : tokenId?.id;
+  const token = id === undefined ? null : t.h.broker.store.tokens.getById(id);
+  if (token === null) {
+    throw new Error('token missing');
+  }
+  return token;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -89,7 +102,7 @@ describe('Outbox retry of sends proven not to have been written', () => {
       const tokParams = {
         name: `agent-${accountId}`,
         accountIds: [accountId],
-        scopes: ['send:text' as const, 'send:media' as const],
+        scopes: ['send:text' as const, 'send:media' as const, 'outbox:cancel' as const],
         expiresAt: null,
       };
       const tok = h.broker.core.ownerIssueToken({
@@ -435,7 +448,7 @@ describe('Outbox retry of sends proven not to have been written', () => {
     expect(slot1.sentTexts).toHaveLength(2);
   });
 
-  it('sends nothing after stop() and leaves the row to startup recovery', async () => {
+  it('closes a waiting retry as failed_prewrite on an orderly stop', async () => {
     const t = await setup([200, DELAY_MS, DELAY_MS]);
     const slot = await t.h.connectSlot('slot-1', scriptedSlot([DISCONNECTED, WRITTEN]));
     const seeded = await t.seed('acct-1', 'slot-1', PEER);
@@ -443,16 +456,139 @@ describe('Outbox retry of sends proven not to have been written', () => {
 
     t.h.broker.core.triggerOutboxDispatch();
     await waitUntil(() => t.auditCount('outbox_retry_scheduled') === 1, 3_000);
+    expect(t.budget(seeded)).toBe(4);
     t.h.broker.core.stop();
     await sleep(500);
 
     expect(slot.sentTexts).toHaveLength(1);
-    expect(t.status(id)).toBe('claimed');
-
-    const report = await t.h.broker.core.recoverInFlightOutbox();
-    expect(report.tombstonedToFailedPrewrite).toEqual([id]);
     expect(t.status(id)).toBe('failed_prewrite');
+    expect(t.budget(seeded)).toBe(5);
+    expect(t.auditCount('outbox_failed_prewrite')).toBe(1);
+  });
+
+  it('does not send when the token is revoked while the seen query is pending', async () => {
+    const t = await setup([DELAY_MS, DELAY_MS, DELAY_MS]);
+    let queries = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slot = await t.h.connectSlot(
+      'slot-1',
+      scriptedSlot([DISCONNECTED, WRITTEN], {
+        onQueryOutboxSeen: async () => {
+          queries += 1;
+          await gate;
+          return { seen: false, tombstoned: false };
+        },
+      }),
+    );
+    const seeded = await t.seed('acct-1', 'slot-1', PEER);
+    const id = t.queueText(seeded, 'text-1', true);
+
+    t.h.broker.core.triggerOutboxDispatch();
+    await waitUntil(() => queries === 1, 3_000);
+    t.h.broker.store.tokens.revoke(seeded.tokenId);
+    release();
+    await waitUntil(() => t.status(id) === 'failed_prewrite', 3_000);
+    await sleep(SETTLE_MS);
+
     expect(slot.sentTexts).toHaveLength(1);
+    expect(t.status(id)).toBe('failed_prewrite');
+  });
+
+  it('sends to neither number when the alias is repointed while the retry waits', async () => {
+    const t = await setup([300, DELAY_MS, DELAY_MS]);
+    const slot = await t.h.connectSlot('slot-1', scriptedSlot([DISCONNECTED, WRITTEN]));
+    const seeded = await t.seed('acct-1', 'slot-1', PEER);
+    const id = t.queueText(seeded, 'text-1');
+
+    t.h.broker.core.triggerOutboxDispatch();
+    await waitUntil(() => t.auditCount('outbox_retry_scheduled') === 1, 3_000);
+    t.h.broker.store.aliases.update(seeded.aliasId, { jid: '15556667777@s.whatsapp.net' });
+    await waitUntil(() => t.status(id) === 'failed_prewrite', 3_000);
+    await sleep(SETTLE_MS);
+
+    expect(slot.sentTexts).toHaveLength(1);
+    expect(t.h.broker.store.outbox.getById(id)?.errorCode).toBe('ERR_TRANSPORT_DISCONNECTED');
+    const audit = t.h.broker.store.audit.list({ eventType: 'outbox_failed_prewrite', limit: 10 });
+    expect(audit[0]?.metadata).toMatchObject({ errorCode: 'ERR_POLICY_DENIED' });
+  });
+
+  it('keeps retrying other rows when one retry throws', async () => {
+    const t = await setup([300, DELAY_MS, DELAY_MS]);
+    const slot1 = await t.h.connectSlot('slot-1', scriptedSlot([DISCONNECTED, WRITTEN]));
+    const slot2 = await t.h.connectSlot('slot-2', scriptedSlot([DISCONNECTED, WRITTEN]));
+    const one = await t.seed('acct-1', 'slot-1', PEER);
+    const two = await t.seed('acct-2', 'slot-2', '15554445555@s.whatsapp.net');
+    const broken = t.queueText(one, 'text-1');
+    const healthy = t.queueText(two, 'text-2');
+
+    t.h.broker.core.triggerOutboxDispatch();
+    await waitUntil(() => t.auditCount('outbox_retry_scheduled') === 2, 3_000);
+    const original = t.h.broker.core.reevaluateOutboxRow.bind(t.h.broker.core);
+    t.h.broker.core.reevaluateOutboxRow = (phase, item, now) => {
+      if (item.id === broken) {
+        throw new Error('re-evaluation exploded');
+      }
+      return original(phase, item, now);
+    };
+    await waitUntil(() => t.status(healthy) === 'dispatched', 3_000);
+
+    expect(slot1.sentTexts).toHaveLength(1);
+    expect(slot2.sentTexts).toHaveLength(2);
+    expect(t.status(broken)).toBe('claimed');
+  });
+
+  describe('cancel while the retry waits', () => {
+    async function waiting() {
+      const t = await setup([300, DELAY_MS, DELAY_MS]);
+      const slot = await t.h.connectSlot('slot-1', scriptedSlot([DISCONNECTED, WRITTEN]));
+      await t.h.connectSlot('slot-2', scriptedSlot([WRITTEN]));
+      const seeded = await t.seed('acct-1', 'slot-1', PEER);
+      const other = await t.seed('acct-2', 'slot-2', '15554445555@s.whatsapp.net');
+      const id = t.queueText(seeded, 'text-1');
+      t.h.broker.core.triggerOutboxDispatch();
+      await waitUntil(() => t.auditCount('outbox_retry_scheduled') === 1, 3_000);
+      return { t, slot, seeded, other, id };
+    }
+
+    it('stops the retry when the agent cancels', async () => {
+      const { t, slot, seeded, id } = await waiting();
+      const token = seeded.tokenId;
+
+      expect(() =>
+        t.h.broker.core.agentCancelOutbox(requireToken(t, token), 'acct-1', id),
+      ).toThrow();
+      expect(t.status(id)).toBe('failed_prewrite');
+      await sleep(600);
+
+      expect(slot.sentTexts).toHaveLength(1);
+      expect(t.budget(seeded)).toBe(5);
+    });
+
+    it('stops the retry when the owner rejects', async () => {
+      const { t, slot, id } = await waiting();
+
+      expect(() => t.h.broker.core.ownerRejectOutbox(id)).toThrow();
+      expect(t.status(id)).toBe('failed_prewrite');
+      await sleep(600);
+
+      expect(slot.sentTexts).toHaveLength(1);
+    });
+
+    it('does not let a token without access to the row stop it', async () => {
+      const { t, slot, other, id } = await waiting();
+      const token = other.tokenId;
+
+      expect(() =>
+        t.h.broker.core.agentCancelOutbox(requireToken(t, token), 'acct-1', id),
+      ).toThrow();
+      expect(t.status(id)).toBe('claimed');
+      await waitUntil(() => t.status(id) === 'dispatched', 3_000);
+
+      expect(slot.sentTexts).toHaveLength(2);
+    });
   });
 
   it('never sends the same retry twice when dispatches overlap', async () => {

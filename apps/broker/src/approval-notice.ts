@@ -125,7 +125,7 @@ export class ApprovalNotifier {
       `Aprobar: ${link}`,
       `Vence: ${challenge.expiresAt}`,
       `Detalle: ${detail}`,
-      'Si no lo pediste, no lo apruebes.',
+      'El detalle puede estar recortado: leé el destinatario y el contenido completos en la página antes de aprobar. Si no lo pediste, no lo apruebes.',
     ].join('\n');
   }
 }

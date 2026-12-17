@@ -246,7 +246,7 @@ describe('approval link', () => {
         `Aprobar: ${URL_BASE}/approve/${body.challengeId}`,
         `Vence: ${body.expiresAt}`,
         'Detalle: account:unlink accountId="acct-from"',
-        'Si no lo pediste, no lo apruebes.',
+        'El detalle puede estar recortado: leé el destinatario y el contenido completos en la página antes de aprobar. Si no lo pediste, no lo apruebes.',
       ]);
 
       const audits = rig.broker.store.audit.list({ eventType: 'approval_notice_sent' });
