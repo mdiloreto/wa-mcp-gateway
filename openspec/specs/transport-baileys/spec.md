@@ -7,11 +7,11 @@ Implements the pluggable `AccountTransport` contract on `baileys@7.1.1` inside `
 ## Requirements
 
 ### Requirement: Verified dual proxy plumbing and live WA Web version resolution
-The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and Undici `ProxyAgent` via `fetchAgent` (native `fetch` media upload/download, whose redirects fail closed at `egress-proxy`), and MUST resolve the WhatsApp Web protocol `version` live via `fetchLatestWaWebVersion` (only `web.whatsapp.com/sw.js`, routed through `fetchAgent`/egress-proxy) with a pinned fallback and optional operator pin, without ever calling `fetchLatestBaileysVersion`.
+The Baileys socket MUST pass `HttpsProxyAgent` via `agent` (WebSocket) and via `fetchAgent` (media upload, which Baileys performs with Node `https.request`), and MUST pass the Undici `ProxyAgent` as the `dispatcher` of native `fetch` calls (media download, whose redirects fail closed at `egress-proxy`), and MUST resolve the WhatsApp Web protocol `version` live via `fetchLatestWaWebVersion` (only `web.whatsapp.com/sw.js`, routed through the Undici dispatcher and `egress-proxy`) with a pinned fallback and optional operator pin, without ever calling `fetchLatestBaileysVersion`.
 
 #### Scenario: Startup and messaging perform zero non-WhatsApp fetches
 - **WHEN** the worker initializes and connects to WhatsApp
-- **THEN** it resolves the WA Web version live via `fetchLatestWaWebVersion` (`web.whatsapp.com/sw.js` through `fetchAgent`, falling back to the pinned version, or using an explicit `WA_VERSION` override) without ever contacting GitHub, and routes all WebSocket and media HTTP traffic through `agent` and `fetchAgent`
+- **THEN** it resolves the WA Web version live via `fetchLatestWaWebVersion` (`web.whatsapp.com/sw.js` through the Undici dispatcher, falling back to the pinned version, or using an explicit `WA_VERSION` override) without ever contacting GitHub, and routes all WebSocket and media HTTP traffic through `egress-proxy`
 
 ### Requirement: Hardened Baileys flags, zero auto-download, and thumbnail omission
 The worker MUST configure `generateHighQualityLinkPreview: false` (without installing `link-preview-js`), `syncFullHistory: false`, `markOnlineOnConnect: false`, `emitOwnEvents: false`, zero automatic download of unapproved inbound media, and MUST omit native thumbnail addons (`sharp`/`jimp`) by passing precomputed `jpegThumbnail` or omitting thumbnails.
