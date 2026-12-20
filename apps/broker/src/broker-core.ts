@@ -86,6 +86,8 @@ import {
   type MandateApprovalMode,
   type MandateRateLimit,
   type MessageOrigin,
+  type McpToolName,
+  type OutboxAction,
   type OutboxApprovalReason,
   type OutboxStatus,
   type OutboxStatusView,
@@ -104,6 +106,8 @@ import {
   type TransportSendResult,
   type WaAccountsListOutput,
   type WaAliasesListOutput,
+  type WaMandatesListCheckInput,
+  type WaMandatesListCheckOutput,
   type WaMandatesListOutput,
   type WaMediaDownloadOutput,
   type WaMediaStageOutput,
@@ -168,6 +172,7 @@ import {
   isSelfChatEvent,
   isSelfChatTarget,
   isTierUpgrade,
+  isToolAuthorizedByToken,
   prepareMandateMutationPolicy,
   reevaluateOutboxAuthorization,
   resolveAuthorizedReadAliases,
@@ -215,6 +220,12 @@ export interface BrokerEgressHealth {
   readonly isolated: boolean;
   readonly detail?: string;
 }
+
+const SEND_PREFLIGHT_ACTION_TO_TOOL: Readonly<Record<OutboxAction, McpToolName>> = Object.freeze({
+  'send:text': 'wa_send_text',
+  'send:media': 'wa_send_media',
+  'send:menu': 'wa_menu_reply',
+});
 
 export interface BrokerHealthReport {
   readonly status: 'ok';
@@ -6816,7 +6827,11 @@ export class BrokerCore {
     };
   }
 
-  public agentListMandates(token: TokenRecord, accountId: string): WaMandatesListOutput {
+  public agentListMandates(
+    token: TokenRecord,
+    accountId: string,
+    check?: WaMandatesListCheckInput,
+  ): WaMandatesListOutput {
     const account = this.store.accounts.getById(accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_mandates_list', accountId, account });
     if (account === null) {
@@ -6892,11 +6907,95 @@ export class BrokerCore {
       }
     }
 
+    const checkResult =
+      check !== undefined
+        ? this.evaluateSendPreflightCheck(token, account, check)
+        : undefined;
+
     return {
       accountId,
       mandates,
       ...(elevations.length > 0 || token.permissionTier === 'L4' ? { elevations } : {}),
+      ...(checkResult !== undefined ? { check: checkResult } : {}),
     };
+  }
+
+  private evaluateSendPreflightCheck(
+    token: TokenRecord,
+    account: AccountRecord,
+    check: WaMandatesListCheckInput,
+  ): WaMandatesListCheckOutput {
+    const denied: WaMandatesListCheckOutput = {
+      decision: 'denied',
+      errorCode: 'ERR_POLICY_DENIED',
+    };
+    if (!isToolAuthorizedByToken(token, SEND_PREFLIGHT_ACTION_TO_TOOL[check.action])) {
+      return denied;
+    }
+
+    const alias = this.store.aliases.getById(check.aliasId);
+    if (alias?.accountId !== account.id) {
+      return denied;
+    }
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
+    const hiddenAutoAliasIds = this.hiddenAutoAliasIds(account);
+    const readAliasRestricted =
+      token.readAliasIds !== null && !token.readAliasIds.includes(alias.id);
+    if (
+      readAliasRestricted ||
+      this.isAliasHiddenFromAgentRead(account, excludedAliasIds, alias) ||
+      hiddenAutoAliasIds?.has(alias.id) === true
+    ) {
+      return denied;
+    }
+
+    const policy = this.store.policies.getEffectivePolicy(account.id, alias.id);
+    const mandates = this.store.mandates.listByAccount(account.id);
+    const elevationGrants =
+      token.permissionTier === 'L4'
+        ? this.store.elevations.list({
+            accountId: account.id,
+            tokenId: token.id,
+            includeInactive: true,
+          })
+        : [];
+    const writeBlacklisted = this.isAliasWriteBlacklisted(account.id, token.id, alias);
+    const nowMs = Date.now();
+    try {
+      const decision = evaluateSendPolicy({
+        token,
+        accountId: account.id,
+        account,
+        alias,
+        action: check.action,
+        policy:
+          policy !== null
+            ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault }
+            : null,
+        mandates,
+        elevationGrants,
+        writeBlacklisted,
+        ...(check.mandateId !== undefined ? { requestedMandateId: check.mandateId } : {}),
+        getMandateRateUsedInWindow: (mandate) => this.getMandateRateUsedInWindow(mandate, nowMs),
+        getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
+        getAccountUsageInWindow: this.buildAccountUsageGetter(account.id, nowMs),
+      });
+      if (this.wouldExceedSendPolicyRateQuota(token.id, account.id, policy)) {
+        return { decision: 'denied', errorCode: 'ERR_RATE_LIMITED' };
+      }
+      return {
+        decision: decision.initialStatus,
+        authPath: decision.authPath,
+        ...(decision.approvalReason !== undefined
+          ? { approvalReason: decision.approvalReason }
+          : {}),
+      };
+    } catch (err) {
+      if (isGatewayError(err)) {
+        return { decision: 'denied', errorCode: err.code };
+      }
+      throw err;
+    }
   }
 
   public agentStageMedia(
@@ -7356,5 +7455,20 @@ export class BrokerCore {
         windowMs: 60_000,
       });
     }
+  }
+
+  private wouldExceedSendPolicyRateQuota(
+    tokenId: string,
+    accountId: string,
+    policy: PolicyRecord | null,
+  ): boolean {
+    const maxPerMin = policy?.quotas.maxMessagesPerMinute;
+    if (maxPerMin === undefined || maxPerMin <= 0) {
+      return false;
+    }
+    return this.rateLimiter.wouldExceed(`send:${tokenId}:${accountId}`, {
+      maxRequests: maxPerMin,
+      windowMs: 60_000,
+    });
   }
 }

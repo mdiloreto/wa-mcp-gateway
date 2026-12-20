@@ -100,6 +100,7 @@ import {
   WaAccountsListOutputSchema,
   WaAliasesListInputSchema,
   WaAliasesListOutputSchema,
+  WaMandatesListInputSchema,
   WaMandatesListOutputSchema,
   WaMenuReplyOutputSchema,
   WaMessagesListInputSchema,
@@ -1701,5 +1702,65 @@ describe('pure strict Zod v4 schemas, JSON Schema export, and E.164/JID helpers'
       TokenIntrospectResponseSchema.safeParse({ ...introspect, writeCeiling: 'known_chats' })
         .success,
     ).toBe(false);
+  });
+
+  it('validates wa_mandates_list payload-free advisory check schemas strictly', () => {
+    const input = {
+      accountId: 'acct_1',
+      check: { aliasId: 'als_1', action: 'send:text' as const, mandateId: 'mnd_1' },
+    };
+    expect(WaMandatesListInputSchema.parse(input)).toEqual(input);
+    expect(
+      WaMandatesListInputSchema.parse({ accountId: 'acct_1', check: { aliasId: 'als_1', action: 'send:media' } }),
+    ).toEqual({ accountId: 'acct_1', check: { aliasId: 'als_1', action: 'send:media' } });
+
+    for (const invalidCheck of [
+      { aliasId: 'als_1', action: 'media:download' },
+      { aliasId: 'als_1', action: 'send:text', text: 'payload' },
+      { aliasId: 'als_1', action: 'send:text', caption: 'payload' },
+      { aliasId: 'als_1' },
+      { action: 'send:text' },
+      { aliasId: 'als_1', action: 'send:text', mandateId: '' },
+    ]) {
+      expect(
+        WaMandatesListInputSchema.safeParse({ accountId: 'acct_1', check: invalidCheck }).success,
+      ).toBe(false);
+    }
+    expect(
+      WaMandatesListInputSchema.safeParse({ accountId: 'acct_1', check: {}, extra: true }).success,
+    ).toBe(false);
+
+    const allowedOutputs = [
+      { decision: 'queued', authPath: 'open' },
+      { decision: 'queued', authPath: 'mandate' },
+      { decision: 'queued', authPath: 'elevation' },
+      { decision: 'queued', authPath: 'policy' },
+      { decision: 'pending_approval', authPath: 'mandate', approvalReason: 'default_policy' },
+      { decision: 'pending_approval', authPath: 'elevation', approvalReason: 'lethal_trifecta' },
+      { decision: 'pending_approval', authPath: 'open', approvalReason: 'media_send' },
+      { decision: 'denied', errorCode: 'ERR_POLICY_DENIED' },
+      { decision: 'denied', errorCode: 'ERR_RATE_LIMITED' },
+    ];
+    for (const check of allowedOutputs) {
+      expect(
+        WaMandatesListOutputSchema.parse({ accountId: 'acct_1', mandates: [], check }).check,
+      ).toEqual(check);
+    }
+    expect(
+      WaMandatesListOutputSchema.parse({ accountId: 'acct_1', mandates: [] }).check,
+    ).toBeUndefined();
+
+    for (const invalidOutput of [
+      { decision: 'allowed', authPath: 'open' },
+      { decision: 'queued', authPath: 'unknown' },
+      { decision: 'queued', authPath: 'open', approvalReason: 'unknown' },
+      { decision: 'denied', errorCode: 'ERR_UNKNOWN' },
+      { decision: 'denied', errorCode: 'ERR_POLICY_DENIED', chat: 'leak' },
+    ]) {
+      expect(
+        WaMandatesListOutputSchema.safeParse({ accountId: 'acct_1', mandates: [], check: invalidOutput })
+          .success,
+      ).toBe(false);
+    }
   });
 });

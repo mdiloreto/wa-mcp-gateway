@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
+  AGENT_API_V1_PATHS,
   ErrorEnvelopeSchema,
   GATEWAY_V1_1_CAPABILITIES,
   GatewayError,
@@ -924,6 +925,40 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
           arguments: { accountId: 'acct-a' },
         });
         expect((mandatesRes.structuredContent as { mandates: unknown[] }).mandates).toHaveLength(1);
+
+        const checkedRes = await client.callTool({
+          name: 'wa_mandates_list',
+          arguments: {
+            accountId: 'acct-a',
+            check: { aliasId: 'alias-a1', action: 'send:text', mandateId: 'mandate-a1' },
+          },
+        });
+        expect(checkedRes.isError).not.toBe(true);
+        expect(checkedRes.structuredContent).toMatchObject({
+          check: { decision: 'queued', authPath: 'open' },
+        });
+        const checkedCall = fakeBroker.stats.toolApiCalls.find(
+          (call) =>
+            call.path === AGENT_API_V1_PATHS.mandatesList &&
+            call.query?.includes('checkAliasId=') === true,
+        );
+        expect(checkedCall?.query).toContain('checkAliasId=alias-a1');
+        expect(checkedCall?.query).toContain('checkAction=send%3Atext');
+        expect(checkedCall?.query).toContain('checkMandateId=mandate-a1');
+
+        const callsBeforeInvalid = fakeBroker.stats.toolApiCalls.length;
+        for (const invalidCheck of [
+          { aliasId: 'alias-a1', action: 'send:text', text: 'payload' },
+          { aliasId: 'alias-a1', action: 'media:download' },
+          { aliasId: 'alias-a1' },
+        ]) {
+          const invalidRes = await client.callTool({
+            name: 'wa_mandates_list',
+            arguments: { accountId: 'acct-a', check: invalidCheck },
+          });
+          expect(parseToolErrorEnvelope(invalidRes as never).code).toBe('ERR_VALIDATION');
+        }
+        expect(fakeBroker.stats.toolApiCalls.length).toBe(callsBeforeInvalid);
 
         const sendMediaRes = await client.callTool({
           name: 'wa_send_media',

@@ -407,7 +407,12 @@ export class HttpBrokerAgentClient implements BrokerAgentClient {
   ): Promise<WaMandatesListOutput> {
     return this.request(
       'GET',
-      buildQueryPath(AGENT_API_V1_PATHS.mandatesList, { accountId: input.accountId }),
+      buildQueryPath(AGENT_API_V1_PATHS.mandatesList, {
+        accountId: input.accountId,
+        checkAliasId: input.check?.aliasId,
+        checkAction: input.check?.action,
+        checkMandateId: input.check?.mandateId,
+      }),
       bearerToken,
       undefined,
       WaMandatesListOutputSchema,

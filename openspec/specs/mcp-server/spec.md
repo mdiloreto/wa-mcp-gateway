@@ -115,3 +115,14 @@ Without expanding the curated 12-tool allowlist, `wa_accounts_list` MUST return 
 #### Scenario: wa_mandates_list exposes rolling rate usage and edge-safe expiry/budget flags
 - **WHEN** an authorized client with `mandates:read` scope invokes `wa_mandates_list`
 - **THEN** each returned mandate includes `rateLimit`, `rateUsedInWindow` (`null` when not rate-limited), `expiringSoon`, and `lowBudget`
+
+### Requirement: wa_mandates_list send preflight
+Without new tools, `wa_mandates_list` MUST accept optional payload-free `check` (`{ aliasId, action, mandateId? }`) and return optional `check` (`{ decision, authPath?, approvalReason?, errorCode? }`) evaluated read-only against policy, quotas, mandates, and `L4` grants. It MUST NOT create outbox rows, mutate audit/budgets, dispatch, consume quota, or leak secrets/chat/JIDs; inaccessible aliases and missing send scope MUST deny identically.
+
+#### Scenario: Preflight reports open, media, mandate, and elevation decisions without side effects
+- **WHEN** an authorized caller requests a preflight for an accessible alias on the open path, a media send requiring approval, a bound mandate, or an `L4` whitelist elevation grant
+- **THEN** the response reports `queued` or `pending_approval` with the applicable `authPath` and `approvalReason`, while outbox rows, audit entries, mandate/elevation budgets, and rolling rate-limit/quota counters are unchanged, and documentation identifies the result as advisory only
+
+#### Scenario: Inaccessible aliases, missing send scope, and policy blocks deny consistently
+- **WHEN** the caller requests a preflight for an unknown alias, an alias outside its read visibility or `readAliasIds`, a write-blacklisted alias, or an action whose send scope its token lacks
+- **THEN** the response is the identical `{ decision: 'denied', errorCode: 'ERR_POLICY_DENIED' }` with no raw JID or message payload leaked, and an account send quota or policy rolling rate limit that is already exhausted reports `denied` with `ERR_RATE_LIMITED`

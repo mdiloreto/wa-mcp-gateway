@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { GatewayError } from './errors.js';
+import { ErrorCodeSchema, GatewayError } from './errors.js';
 import {
+  OutboxActionSchema,
   OutboxApprovalReasonSchema,
+  OutboxAuthPathSchema,
   OutboxCancelReasonSchema,
   OutboxStatusSchema,
   OutboxStatusViewSchema,
@@ -1044,13 +1046,30 @@ export const WaOutboxCancelOutputSchema = z.strictObject({
   cancelReason: OutboxCancelReasonSchema,
 });
 
+export const WaMandatesListCheckInputSchema = z.strictObject({
+  aliasId: z.string().min(1),
+  action: OutboxActionSchema,
+  mandateId: z.string().min(1).optional(),
+});
+export type WaMandatesListCheckInput = z.infer<typeof WaMandatesListCheckInputSchema>;
+
+export const WaMandatesListCheckOutputSchema = z.strictObject({
+  decision: z.enum(['queued', 'pending_approval', 'denied']),
+  authPath: OutboxAuthPathSchema.optional(),
+  approvalReason: OutboxApprovalReasonSchema.optional(),
+  errorCode: ErrorCodeSchema.optional(),
+});
+export type WaMandatesListCheckOutput = z.infer<typeof WaMandatesListCheckOutputSchema>;
+
 export const WaMandatesListInputSchema = z.strictObject({
   accountId: z.string().min(1),
+  check: WaMandatesListCheckInputSchema.optional(),
 });
 export const WaMandatesListOutputSchema = z.strictObject({
   accountId: z.string().min(1),
   mandates: z.array(MandateSchema),
   elevations: z.array(AgentElevationSummarySchema).optional(),
+  check: WaMandatesListCheckOutputSchema.optional(),
 });
 
 export const WaMediaStageInputSchema = z.strictObject({

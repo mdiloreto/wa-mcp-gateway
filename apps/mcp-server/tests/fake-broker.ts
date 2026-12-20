@@ -684,8 +684,29 @@ export async function startFakeBrokerServer(): Promise<FakeBrokerServer> {
         if (!checkAccountScope(token, accountId, res)) {
           return;
         }
-        stats.toolApiCalls.push({ method, path: pathname, tokenId: token.tokenId });
-        writeJson(res, 200, { accountId, mandates: mandates.get(accountId) ?? [] });
+        stats.toolApiCalls.push({
+          method,
+          path: pathname,
+          ...(parsedUrl.search.length > 0 ? { query: parsedUrl.search } : {}),
+          tokenId: token.tokenId,
+        });
+        const checkAliasId = parsedUrl.searchParams.get('checkAliasId');
+        const checkAction = parsedUrl.searchParams.get('checkAction');
+        const checkMandateId = parsedUrl.searchParams.get('checkMandateId');
+        const hasCheck =
+          checkAliasId !== null || checkAction !== null || checkMandateId !== null;
+        writeJson(res, 200, {
+          accountId,
+          mandates: mandates.get(accountId) ?? [],
+          ...(hasCheck
+            ? {
+                check:
+                  checkAliasId === 'alias-a1' && checkAction === 'send:text'
+                    ? { decision: 'queued', authPath: 'open' }
+                    : { decision: 'denied', errorCode: 'ERR_POLICY_DENIED' },
+              }
+            : {}),
+        });
         return;
       }
 
