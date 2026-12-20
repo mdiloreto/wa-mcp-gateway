@@ -759,6 +759,19 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       CREATE INDEX idx_outbox_account_window ON outbox (account_id, COALESCE(claimed_at, created_at));
     `,
   },
+  {
+    version: 7,
+    name: 'v7_stepup_oob_lock_state',
+    upSql: `
+      CREATE TABLE stepup_oob_lock (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+        locked_until TEXT NULL,
+        last_failed_at TEXT NULL
+      );
+      INSERT INTO stepup_oob_lock (id) VALUES (1);
+    `,
+  },
 ]);
 
 export function applyMigrations(

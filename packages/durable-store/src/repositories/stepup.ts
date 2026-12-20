@@ -1219,6 +1219,74 @@ export class StepUpRepository {
     });
   }
 
+  public getOobLockState(): {
+    readonly failedAttempts: number;
+    readonly lockedUntil: string | null;
+    readonly lastFailedAt: string | null;
+  } {
+    const row = this.database.db
+      .prepare('SELECT failed_attempts, locked_until, last_failed_at FROM stepup_oob_lock WHERE id = 1')
+      .get() as
+      | {
+          readonly failed_attempts: number;
+          readonly locked_until: string | null;
+          readonly last_failed_at: string | null;
+        }
+      | undefined;
+    if (row === undefined) {
+      return { failedAttempts: 0, lockedUntil: null, lastFailedAt: null };
+    }
+    return {
+      failedAttempts: row.failed_attempts,
+      lockedUntil: row.locked_until,
+      lastFailedAt: row.last_failed_at,
+    };
+  }
+
+  public recordOobFailure(nowMs: number): {
+    readonly failedAttempts: number;
+    readonly lockedUntil: string | null;
+  } {
+    return this.database.transaction(() => {
+      const current = this.getOobLockState();
+      const nextFailedAttempts = current.failedAttempts + 1;
+      const backoffMs = computeFactorLockoutBackoffMs(nextFailedAttempts);
+      const lockedUntil = backoffMs !== null ? new Date(nowMs + backoffMs).toISOString() : null;
+      this.database.db
+        .prepare(
+          'UPDATE stepup_oob_lock SET failed_attempts = ?, locked_until = ?, last_failed_at = ? WHERE id = 1',
+        )
+        .run(nextFailedAttempts, lockedUntil, new Date(nowMs).toISOString());
+      return { failedAttempts: nextFailedAttempts, lockedUntil };
+    });
+  }
+
+  public resetOobLock(): void {
+    this.database.db
+      .prepare(
+        'UPDATE stepup_oob_lock SET failed_attempts = 0, locked_until = NULL, last_failed_at = NULL WHERE id = 1',
+      )
+      .run();
+  }
+
+  public purgeExpiredChallenges(nowMs: number): number {
+    const challengeCutoff = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const popCutoff = challengeCutoff;
+    const batchCutoff = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    return this.database.transaction(() => {
+      const challenges = this.database.db
+        .prepare('DELETE FROM stepup_challenges WHERE expires_at <= ?')
+        .run(challengeCutoff);
+      const pop = this.database.db
+        .prepare('DELETE FROM stepup_pop_challenges WHERE expires_at <= ?')
+        .run(popCutoff);
+      const batches = this.database.db
+        .prepare('DELETE FROM batch_executions WHERE created_at <= ?')
+        .run(batchCutoff);
+      return Number(challenges.changes) + Number(pop.changes) + Number(batches.changes);
+    });
+  }
+
   public getBatchExecution(batchId: string): BatchExecutionRecord | null {
     const row = this.database.db
       .prepare('SELECT * FROM batch_executions WHERE batch_id = ?')

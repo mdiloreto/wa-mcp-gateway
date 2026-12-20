@@ -2091,6 +2091,10 @@ export class BrokerCore {
     return this.store.idempotency.purgeExpired(now);
   }
 
+  public purgeExpiredStepUpRecords(now?: Date): number {
+    return this.store.stepUp.purgeExpiredChallenges((now ?? new Date()).getTime());
+  }
+
   // ==========================================================================
   // Owner Plane Operations (Tasks 6.1, 6.3, 6.4)
   // ==========================================================================
