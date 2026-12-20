@@ -1026,6 +1026,24 @@ describe('Open permission axes: open send path, shared account quota and claim r
     }
   });
 
+  function expectOpenCancellation(h: TestBrokerHarness, outboxId: string, phase: 'approve' | 'claim') {
+    expect(h.broker.store.outbox.getById(outboxId)).toMatchObject({
+      status: 'cancelled', cancelReason: 'policy_reeval', authPath: 'open',
+      mandateId: null, elevationGrantId: null,
+    });
+    const events = h.broker.store.audit.list({ eventType: 'outbox_cancelled_policy_reeval' })
+      .filter((event) => event.outboxId === outboxId);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      actorType: phase === 'approve' ? 'owner' : 'broker',
+      metadata: {
+        authPath: 'open',
+        errorCode: 'ERR_POLICY_DENIED',
+        ...(phase === 'approve' ? { status: 'cancelled' } : { phase: 'claim' }),
+      },
+    });
+  }
+
   async function setupOpenAccount(
     axes: {
       readonly writeScope?: 'none' | 'mandate' | 'known_chats';
@@ -1266,12 +1284,7 @@ describe('Open permission axes: open send path, shared account quota and claim r
       status: 'cancelled',
       cancelReason: 'policy_reeval',
     });
-    const claimAudit = h.broker.store.audit.list({
-      eventType: 'outbox_cancelled_policy_reeval',
-      outboxId: queued.id,
-    });
-    expect(claimAudit).toHaveLength(1);
-    expect(claimAudit[0]?.metadata).toMatchObject({ phase: 'claim', authPath: 'open' });
+    expectOpenCancellation(h, queued.id, 'claim');
     expect(slot.sentTexts).toHaveLength(0);
 
     // Lowering the token ceiling stops a pending open-path row at approval.
@@ -1283,10 +1296,64 @@ describe('Open permission axes: open send path, shared account quota and claim r
       stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: pending.id }),
     });
     expect(approved).toMatchObject({ status: 'cancelled', cancelReason: 'policy_reeval' });
-    expect(
-      h.broker.store.audit.list({ eventType: 'outbox_cancelled_policy_reeval', outboxId: pending.id })[0]
-        ?.metadata,
-    ).toMatchObject({ authPath: 'open' });
+    expectOpenCancellation(h, pending.id, 'approve');
+    expect(slot.sentTexts).toHaveLength(0);
+  });
+
+  it('cancels stale open rows at approval and claim if a mandate now covers the action', async () => {
+    const { h, slot, aliases, issueToken, seedOpenRow } = await setupOpenAccount();
+    const tokenId = await issueToken('open-agent', 'known_chats');
+    const queued = seedOpenRow(tokenId, 'queued-before-mandate', 'queued');
+    const pending = seedOpenRow(tokenId, 'pending-before-mandate', 'pending_approval');
+    const other = seedOpenRow(tokenId, 'other-destination', 'queued', aliases.bob.id);
+    const mandate = h.broker.store.mandates.create({
+      accountId: 'acct-1',
+      tokenIds: [tokenId],
+      aliasIds: [aliases.alice.id],
+      actions: ['send:text'],
+      budgetTotal: 2,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      approvalMode: 'required',
+    });
+
+    const approved = h.broker.core.ownerApproveOutbox({
+      outboxId: pending.id,
+      stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: pending.id }),
+    });
+    expect(approved).toMatchObject({ status: 'cancelled', cancelReason: 'policy_reeval' });
+    await h.broker.core.dispatchQueuedOutbox();
+    expectOpenCancellation(h, queued.id, 'claim');
+    expectOpenCancellation(h, pending.id, 'approve');
+    expect(h.broker.store.mandates.getById(mandate.id)?.budgetRemaining).toBe(2);
+    expect(h.broker.store.outbox.getById(other.id)?.claimedAt).not.toBeNull();
+    expect(slot.sentTexts).toHaveLength(1);
+  });
+
+  it('rechecks L4 elevation grants at approval and claim without rebinding open rows', async () => {
+    const { h, slot, aliases, issueToken, seedOpenRow } = await setupOpenAccount();
+    const tokenId = await issueToken('open-agent', 'known_chats');
+    const queued = seedOpenRow(tokenId, 'queued-before-grant', 'queued');
+    const pending = seedOpenRow(tokenId, 'pending-before-grant', 'pending_approval');
+    const grant = h.broker.store.elevations.create({
+      accountId: 'acct-1',
+      tokenId,
+      aliasIds: [aliases.alice.id],
+      actions: ['send:text'],
+      budgetTotal: 2,
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      approvalMode: 'required',
+      approverAcr: 'phishing_resistant',
+      reason: 'Test approval before dispatch',
+    });
+    const approved = h.broker.core.ownerApproveOutbox({
+      outboxId: pending.id,
+      stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: pending.id }),
+    });
+    expect(approved).toMatchObject({ status: 'cancelled', cancelReason: 'policy_reeval' });
+    await h.broker.core.dispatchQueuedOutbox();
+    expectOpenCancellation(h, queued.id, 'claim');
+    expectOpenCancellation(h, pending.id, 'approve');
+    expect(h.broker.store.elevations.getById(grant.id)?.budgetRemaining).toBe(2);
     expect(slot.sentTexts).toHaveLength(0);
   });
 
@@ -1343,6 +1410,40 @@ describe('Open permission axes: open send path, shared account quota and claim r
       cancelReason: 'policy_reeval',
     });
     expect(slot.sentTexts).toHaveLength(0);
+  });
+
+  it('keeps queued siblings from counting each other as prior contact after a quota reduction', async () => {
+    const { h, aliases, slot, issueToken, seedOpenRow } = await setupOpenAccount({
+      sendQuota: { distinctRecipientsPerDay: 2 },
+    });
+    const token = await issueToken('agent', 'known_chats');
+    const first = seedOpenRow(token, 'sent-to-alice', 'queued');
+    await h.broker.core.dispatchQueuedOutbox();
+    const firstClaim = h.broker.store.outbox.getById(first.id)?.claimedAt;
+    expect(firstClaim).toBeTruthy();
+    const bob1 = seedOpenRow(token, 'bob-1', 'queued', aliases.bob.id);
+    const bob2 = seedOpenRow(token, 'bob-2', 'queued', aliases.bob.id);
+    // An older reservation cannot free a distinct slot when it expires.
+    h.broker.store.database.db.prepare('UPDATE outbox SET created_at = ? WHERE id = ?')
+      .run(new Date(Date.now() - 3_600_000).toISOString(), bob2.id);
+    h.broker.core.ownerUpdateAccount({
+      accountId: 'acct-1', sendQuota: { distinctRecipientsPerDay: 1 }, stepUp: undefined,
+    });
+
+    expect(h.broker.core.reevaluateOutboxRow('claim', bob1)).toMatchObject({
+      allowed: false, defer: true, retryAtMs: Date.parse(firstClaim ?? '') + 86_400_000,
+    });
+    await h.broker.core.dispatchQueuedOutbox();
+    for (const row of [bob1, bob2]) {
+      expect(h.broker.store.outbox.getById(row.id)?.status).toBe('queued');
+    }
+    expect(slot.sentTexts).toHaveLength(1);
+
+    const expired = new Date(Date.now() - 86_401_000).toISOString();
+    h.broker.store.database.db.prepare('UPDATE outbox SET claimed_at = ? WHERE id = ?')
+      .run(expired, first.id);
+    await h.broker.core.dispatchQueuedOutbox();
+    expect(slot.sentTexts).toHaveLength(3);
   });
 
   it('defers a claim-phase row when the account quota is exhausted by other rows, then sends it once the window frees', async () => {

@@ -77,6 +77,7 @@ export const STEP_UP_GATED_OPS = [
   'token:update_tier',
   'account:identity',
   'chat:backfill',
+  'chat:backfill-all',
   'token:update_ceiling',
 ] as const;
 
@@ -328,6 +329,13 @@ export function assertBatchAllowedForAcr(
         throw new GatewayError(
           'ERR_STEP_UP_ASSURANCE_TOO_LOW',
           'elevation:grant inside stepup:batch requires phishing-resistant (ACR-3) step-up',
+          { index: i, op: entry.op },
+        );
+      }
+      case 'outbox:send': {
+        throw new GatewayError(
+          'ERR_STEP_UP_ASSURANCE_TOO_LOW',
+          'outbox:send inside stepup:batch requires phishing-resistant (ACR-3) step-up',
           { index: i, op: entry.op },
         );
       }

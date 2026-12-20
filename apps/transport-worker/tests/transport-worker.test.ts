@@ -700,7 +700,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
       result: { outcome: 'written' },
     });
 
-    // 9. downloadMedia routed through local HTTP proxy via Undici fetchAgent and streamed back in 64 KiB chunks
+    // 9. downloadMedia routed through local HTTP proxy via Undici fetchDispatcher and streamed back in 64 KiB chunks
     const dlResp = await broker.sendCommand({
       type: 'command',
       requestId: 'req-dl',
@@ -727,7 +727,7 @@ describe('transport-worker authenticated slot RPC integration', () => {
         fileName: 'statement.pdf',
       },
     });
-    // Verify traffic actually traversed the local proxy via Undici fetchAgent
+    // Verify traffic actually traversed the local proxy via Undici fetchDispatcher
     expect(proxyAndUpstream.proxiedUrls).toContain(proxyAndUpstream.mediaUrl);
     const reassembled = Buffer.concat(broker.downloadedBlobs.get('dl-stream-1') ?? []);
     expect(reassembled.equals(proxyAndUpstream.payload)).toBe(true);

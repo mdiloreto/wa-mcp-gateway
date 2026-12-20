@@ -14,6 +14,7 @@ import {
   OutboxStatusSchema,
   OwnerAccountUpdateBodySchema,
   OwnerBatchStepUpBodySchema,
+  OwnerBulkBackfillBodySchema,
   OwnerChatBackfillBodySchema,
   OwnerGroupCreateBodySchema,
   OwnerMandateCreateBodySchema,
@@ -109,6 +110,7 @@ const OwnerChallengeBodySchema = z.strictObject({
   mode: z.enum(['factor', 'oob_self_chat']).optional(),
   factorId: z.string().min(1).optional(),
   accountId: z.string().min(1).optional(),
+  notifyOwner: z.boolean().optional(),
 });
 
 const OwnerPasskeyPopChallengeBodySchema = z.strictObject({
@@ -290,6 +292,7 @@ export const OWNER_GATED_ROUTE_BODY_SCHEMAS = Object.freeze({
   'token:update_ceiling': OwnerTokenCeilingUpdateBodySchema,
   'account:identity': OwnerAccountIdentityBodySchema,
   'chat:backfill': OwnerChatBackfillBodySchema,
+  'chat:backfill-all': OwnerBulkBackfillBodySchema,
 });
 
 const AuditSeveritySchema = z.enum(['info', 'warn', 'high', 'critical']);
@@ -419,6 +422,7 @@ export class OwnerSocketServer {
           ...(body.mode !== undefined ? { mode: body.mode } : {}),
           ...(body.factorId !== undefined ? { factorId: body.factorId } : {}),
           ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
+          ...(body.notifyOwner !== undefined ? { notifyOwner: body.notifyOwner } : {}),
         });
         sendJson(res, 200, result);
         return;
@@ -585,6 +589,14 @@ export class OwnerSocketServer {
           stepUp: body.stepUp,
         });
         sendJson(res, 201, created);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/owner/chats/backfill-all') {
+        const body = OwnerBulkBackfillBodySchema.parse(
+          await readJsonBody(req, MAX_OWNER_CONTROL_BODY_BYTES),
+        );
+        sendJson(res, 200, await this.core.backfillAllChats(body));
         return;
       }
 

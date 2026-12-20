@@ -60,16 +60,16 @@ Once consumed, the bootstrap secret hash is invalidated in SQLite and the secret
 
 ## 3. Operation-Bound Step-Up Confirmation & Two-Phase Passkey Approval
 
-All **25** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, `account:identity`, `chat:backfill`, and `token:update_ceiling`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
+All **26** sensitive owner mutations (`mandate:create`, `mandate:renew`, `policy:set`, `token:issue`, `outbox:approve`, `account:link`, `alias:add`, `alias:update`, `alias:remove`, `account:unlink`, `media:stage`, `backup:create`, `outbox:resolve`, `stepup:enroll`, `group:create`, `account:update`, `blacklist:remove`, `blacklist:purge`, `elevation:grant`, `stepup:batch`, `stepup:revoke`, `token:update_tier`, `account:identity`, `chat:backfill`, `chat:backfill-all`, and `token:update_ceiling`) bind to `opHash = sha256(op + "\n" + RFC 8785 canonicalJson(params))` over the full validated request body with a 5-minute TTL and 5-attempt lockout. Reusing a challenge across operations or modified parameters fails with `ERR_STEP_UP_INVALID`.
 
-Once at least one active WebAuthn **passkey** factor is enrolled, **all** 25 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
+Once at least one active WebAuthn **passkey** factor is enrolled, **all** 26 gated operations require `ACR-3` (`phishing_resistant`) confirmation unless startup-only `WA_ALLOW_ACR_FALLBACK=1` is enabled on the broker.
 
 > **Companion Control Center UI Requirement for Browser Passkeys**: `wa-mcp-gateway` implements the complete Passkey WebAuthn backend verification protocol and `wa-owner` two-phase hand-off, while browser WebAuthn enrollment and approval UI pages are hosted by the companion `control-center` Web UI (or another explicitly configured origin). `wa-mcp-gateway` does **not** serve port `8795` itself and trusts **zero** implicit passkey origins by default — explicitly allowlist your UI origin via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS` (e.g. `http://localhost:8795` or `https://<machine>.<tailnet>.ts.net`) before enrolling or verifying passkeys.
 
 ### Factor Modes
 
 1. **Two-Phase Passkey Approval (`ACR-3`, Recommended when Control Center Web UI is configured)**:
-   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically:
+   - **One-command polling (`--wait-passkey`)**: `wa-owner` requests a challenge, displays the `challengeId`, authoritative server-computed `summary`, sanitized `params`, and approval URL (`<approval-url-base>/approve/<challengeId>`, customizable via `--approval-url-base <url>` or `WA_APPROVAL_URL_BASE`), polls `GET /owner/stepup/challenges/:id` (with a hard client-side deadline) until verified in your browser, and submits `{ challengeId }` to consume it atomically. It waits until the challenge's `expiresAt`. When the broker has the approval notice configured, the link is also sent to your WhatsApp and the output shows `Sent to your WhatsApp: yes` or `no (open the link from this terminal)` (`ownerNotified` in `--json`):
      ```bash
      wa-owner account update work --read-mode all_except_blacklist --wait-passkey --json
      ```
@@ -185,7 +185,7 @@ The open path only operates inside the `mandate-scoped` policy profile. When an 
 
 ### Explicit Multi-JID Blacklists (`blacklist add | list | remove`)
 
-Explicit blacklists sit at **Layer 1** and override whitelists, `readMode: 'all_except_blacklist'`, mandates, and elevation grants:
+Explicit blacklists sit at **Layer 1** and override all account read modes, mandates, and elevation grants:
 
 ```bash
 # Add an account-wide read+write blacklist by JID(s) or registered alias (UNGATED tombstone — hides immediately)
@@ -320,7 +320,7 @@ wa-owner elevation revoke <grantId> --json
 
 ### Atomic Batch Step-Up (`batch` & `batch status`)
 
-Execute `1..8` setup operations (`alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`) under a single step-up confirmation with explicit literal IDs (no `$refStep`):
+Execute `1..8` setup operations (`alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`, `outbox:send`) under a single step-up confirmation with explicit literal IDs (no `$refStep`). `outbox:send` creates and approves one text or media message in the batch (passkey only), so a new contact and its first messages need one confirmation:
 
 ```bash
 # Execute from a JSON file (array of { op, params } or { batchId?, operations, revealTokens? })
@@ -347,7 +347,7 @@ wa-owner batch status setup_2026_12_10 --json
 | *(all gated ops)* | `--approval-url-base <url>` | Companion Control Center Web UI base URL for passkey approval links (default: `http://localhost:8795`, or `WA_APPROVAL_URL_BASE`; origin must be explicitly allowlisted in `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`). |
 | `stepup enroll` | `--keep-existing` / `--deactivate-existing <true\|false>`, `--confirm-deactivate-passkey` | **Required** explicit choice (`--keep-existing` or `--deactivate-existing`; no implicit default). Deactivating an active passkey also requires `--confirm-deactivate-passkey`. |
 | `stepup factors` | `--include-revoked` | Include revoked factors alongside active factors. |
-| `account update` | `--read-mode <whitelist\|all_except_blacklist>` | Switch account read mode (widening gated; narrowing to `whitelist` ungated). |
+| `account update` | `--read-mode <whitelist\|all_except_blacklist\|full>` | Switch account read mode (widening gated; narrowing alone is ungated). |
 | `account update` | `--allow-unresolved-lid-auto-alias <true\|false>` | Allow auto-aliasing unresolved `@lid` chats without paired PN (enabling gated; disabling ungated). |
 | `account update` | `--purge-auto-aliases` | Atomically delete all `source=auto` aliases and their stored messages (step-up gated). |
 | `account update` | `--write-scope <none\|mandate\|known_chats>`, `--open-approval <required\|elevation\|auto>`, `--media-approval <required\|auto>` | Account write axes (widening step-up gated against the stored account; narrowing ungated). |
@@ -367,7 +367,22 @@ wa-owner batch status setup_2026_12_10 --json
 
 ### Chat Discovery & History Backfill
 
-`wa-owner chats` exposes synced chat/group metadata and on-demand history for ONE registered alias chat. Backfill asks the linked phone for older messages (WhatsApp on-demand history sync), is gated by operation-bound step-up (`chat:backfill`), and stores whatever comes back through the normal inbound pipeline so agents with read scope on that alias see it via `wa_messages_list`.
+Use `chats list` for owner-only discovery. Use `chats backfill` for one registered alias or `chats backfill-all` for eligible chats on a linked account in `full` mode. Each import requires its own operation-bound approval.
+
+#### Full read mode
+
+```bash
+wa-owner account update work --read-mode full --wait-passkey --json
+wa-owner chats backfill-all --account work --all-available --wait-passkey --json
+```
+
+Choose `--count-per-chat N` (1–500, default 200) instead of `--all-available` for a bounded run. The broker requests at most 200 messages per page, one page at a time. A run can take hours. The CLI keeps the import connection open and the broker records per-chat progress as `chat_history_import_progress`.
+
+With `--all-available`, the broker starts at a synthetic anchor for the current time and pages toward older messages. If the first request returns no messages, the broker retries once from the newest stored message when available. It flags the possible gap because that fallback can miss newer messages. Inspect `timedOut`, `failed` and `incomplete` even when `received` is positive. Any of those three counts above zero gives exit status 1 with the summary intact. `skipped` includes ineligible chats. The phone determines how much history is available.
+
+Use [`wa_messages_list`](mcp-clients.md#searching-imported-history) with `search` to find a literal phrase in message text or captions. Full mode also includes eligible owner messages and synchronized aliases. The `open` preset still selects `all_except_blacklist`. A downgrade to that mode hides full-only data without deleting it. Explicit purges still apply.
+
+#### Single chat
 
 `chats backfill` anchors on the oldest stored message in the chat. With none, it sends a synthetic anchor, which the phone ignored in a live test, so the chat needs one stored message first: wait for a new message in that chat before backfilling.
 
@@ -391,8 +406,8 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 
 - `received` counts messages the transport emitted for the requested chat. The broker may still drop or dedupe some (for example unregistered or duplicate messages), so it is an upper bound on what was stored.
 - Group history messages whose sender is not a phone number and cannot be resolved to one (for example a LID with no stored mapping) are skipped and not counted in `received`: without the phone number a phone-number blacklist could not be applied to the sender.
-- Backfilled messages get new message sequence numbers. An agent that follows the message cursor (`wa_messages_wait`) sees them as new events, out of chronological order. Only backfill chats whose agents can handle old messages.
-- Per-chat retention keeps the highest sequence numbers. Backfilling a chat that is near the retention cap can push its oldest original messages out.
+- Imported messages appear in `wa_messages_list` with `history: true`. They never wake `wa_messages_wait` or appear in its initial query.
+- Full imports use a separate archive outside the 500-message rolling limit. Other imports fill only free slots. Live messages reclaim imported slots first, oldest timestamp first.
 - Baileys remembers the message keys it already delivered on a socket. A message the gateway dropped is not delivered again until the transport reconnects.
 - `timedOut: true` means no message for the chat arrived within 30 seconds: the phone did not answer, answered with nothing older, or the socket dropped. A repeat backfill of the same chat before the transport reconnects can also time out, because Baileys does not resend the chat's LID mapping on that socket.
 - A LID/PN mapping lookup that fails or returns nothing is not retried during the same backfill.

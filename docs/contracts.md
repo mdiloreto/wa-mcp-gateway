@@ -28,7 +28,7 @@ The Agent Plane MCP surface remains **strictly locked at 12 tools** across V1, V
 
 Read-tainting scopes (fail-closed taint at token issuance): `read`, `media:download`.
 
-## 2. Canonical Error Code Registry (32 Codes)
+## 2. Canonical Error Code Registry (33 Codes)
 
 All gateway boundaries emit `{ code, message, retryable, details? }` via `GatewayError.toEnvelope()` without leaking stack traces or secrets. V1.3 adds 4 error codes (`ERR_ELEVATION_EXPIRED`, `ERR_ELEVATION_REVOKED`, `ERR_ELEVATION_BUDGET_EXCEEDED`, `ERR_STEP_UP_ASSURANCE_TOO_LOW`):
 
@@ -61,6 +61,7 @@ All gateway boundaries emit `{ code, message, retryable, details? }` via `Gatewa
 | `ERR_PAYLOAD_TOO_LARGE` | 413 | `false` |
 | `ERR_SECRET_TRIPWIRE` | 422 | `false` |
 | `ERR_MEDIA_TOO_LARGE` | 422 | `false` |
+| `ERR_MEDIA_UPLOAD_FAILED` | 502 | `true` |
 | `ERR_MEDIA_QUOTA_EXCEEDED` | 429 | `false` |
 | `ERR_RATE_LIMITED` | 429 | `true` |
 | `ERR_UNSUPPORTED_OPERATION` | 501 | `false` |
@@ -76,24 +77,26 @@ All V1.1, V1.2, and V1.3 extensions are additive, pull-only, domain-agnostic, an
   - **V1.2 (3 — `GATEWAY_V1_2_CAPABILITIES`)**: `owner_group_create`, `structured_menu_options`, `account_role_metadata`.
   - **V1.3 (6 — `GATEWAY_V1_3_CAPABILITIES`)**: `permission_tiers`, `chat_blacklists`, `read_all_except_blacklist`, `passkey_stepup_acr`, `batch_stepup`, `jit_elevation_grants`.
   - Advertised via `WaAccountsListOutputSchema.gatewayCapabilities`.
+- **Step-up challenge request**: `POST /owner/stepup/challenges` (alias `/owner/stepup/challenge`) accepts an optional boolean `notifyOwner` (default `false`). When `true`, the broker is configured for approval notices and the challenge is a passkey challenge in `factor` mode, the broker sends the approval link to the owner's WhatsApp and the response carries `ownerNotified: true | false`; the field is absent when `notifyOwner` was not `true`. The body is strict: callers cannot send a URL or message text.
 - **V1.1 Agent-Mesh Additions**:
   - `readAliasIds` and `identityAliasIds` (nullable non-empty arrays, rejecting `[]`) on `WaAccountsListOutputSchema` and `TokenIntrospectResponseSchema` (`principalId` on introspection).
   - DM-only `altJids: string[]` on `AliasSchema` (`AgentAliasSchema` omits all JIDs); `remoteJidAlt`, `participantAltJid`, and format-validated `quotedMessageId` (`^[A-Za-z0-9_-]{8,64}$`) on `TransportInboundMessageEventPayloadSchema`.
   - `AgentMessageSchema` adds `origin: "device" | "gateway"`, optional `participantAliasId`, optional `quotedMessageId`, and V1.2 `menuOptions`.
+  - In full mode `WaMessagesListInput` accepts `order: 'backward'` or `search` (a literal phrase up to 256 characters). `AgentMessage.history` marks imported rows. `AgentAlias.untrustedName` carries an optional `UntrustedText` envelope.
   - `WaMessagesList*` / `WaMessagesWait*` accept `aliasIds` (`1..64`) and return `cursorExpired: boolean`.
   - `MandateSchema` exposes `rateLimit`, `rateUsedInWindow`, `expiringSoon`, and `lowBudget` (90-day TTL cap).
   - Principal-scoped idempotency `(principalId, accountId, aliasId, toolName, idempotencyKey)` surviving `--replaces` rotation.
 - **V1.3 Permission Hierarchy, Blacklists, Tiers, Elevation Grants, Passkeys & Batch Contracts**:
-  - **`AccountReadMode` (`AccountReadModeSchema`)**: `'whitelist' | 'all_except_blacklist'` (default `'whitelist'`), plus `allowUnresolvedLidAutoAlias?: boolean` and `autoAliasState?: AutoAliasState` (`{ enabled, disabledReason: 'missing_self_identity' | 'cap_reached' | null, autoAliasCount, autoAliasCap }`) on `AccountSchema`.
+  - **`AccountReadMode` (`AccountReadModeSchema`)**: `'whitelist' | 'all_except_blacklist' | 'full'` (default `'whitelist'`), plus `allowUnresolvedLidAutoAlias?: boolean` and `autoAliasState?: AutoAliasState` (`{ enabled, disabledReason: 'missing_self_identity' | 'cap_reached' | null, autoAliasCount, autoAliasCap }`) on `AccountSchema`.
   - **Additive `AgentAlias.source` & `wa_aliases_list` Pagination**: `AliasSchema` and `AgentAliasSchema` expose additive `source?: 'owner' | 'auto'` (`AliasSourceSchema`). `WaAliasesListInputSchema` adds optional `limit` (`1..500`, `MAX_AUTO_ALIASES_PER_ACCOUNT`) and opaque `cursor`; `WaAliasesListOutputSchema` adds optional `nextCursor: string | null`.
   - **`PermissionTier` (`PermissionTierSchema`)**: `'L0' | 'L1' | 'L2' | 'L3' | 'L4'` with `PERMISSION_TIER_RANK` and `resolvePermissionTierRank()` (legacy `null` ranks as `L3` = `3`). Exposed via `TokenIntrospectResponseSchema.permissionTier`.
   - **`ChatBlacklistEntry` (`ChatBlacklistEntrySchema`)**: `{ id, accountId, tokenId, aliasId, jids, scope: 'read' | 'write' | 'both', reason, createdAt, revokedAt }` (Owner Plane only; never exposed to agents).
   - **`ElevationGrant` & `wa_mandates_list.elevations`**:
     - Owner `ElevationGrantSchema`: `{ id, accountId, tokenId, actions, targetMode: 'whitelist' | 'all_except_blacklist', aliasIds, budgetTotal (1..100), budgetRemaining, rateLimit ({ count: 1..1000, periodSeconds: 60..3600 } | null), approvalMode, approverAcr, reason, expiresAt, revokedAt, createdAt }` (`ELEVATION_ACTIONS = ['send:text', 'send:menu', 'send:media']`, TTL `300..3600s`).
     - Agent `WaMandatesListOutputSchema` adds optional `elevations?: AgentElevationSummary[]` (opaque alias IDs, remaining budget, rate limit/window usage, actions, expiry — zero raw JIDs).
-  - **`StepUpAcr` & WebAuthn Contracts (25 `STEP_UP_GATED_OPS`, including `blacklist:purge`, `chat:backfill`, and `token:update_ceiling`)**: `StepUpAcrSchema` (`'mfa' | 'phishing_resistant'`), `StepUpFactorTypeSchema` (`'totp' | 'passphrase' | 'passkey'`), `WebAuthnCoseAlgorithmSchema` (`-7 | -8 | -257`), `WebAuthnAssertionSchema`, `WebAuthnPopAssertionSchema`, `WebAuthnPasskeyEnrollPayloadSchema`, and `OwnerStepUpCredentialSchema` (`{ challengeId, code?, passphrase?, webAuthnAssertion? }`). `wa-mcp-gateway` provides the backend WebAuthn protocol and CLI two-phase hand-off; browser WebAuthn enrollment/approval UI pages are hosted by the companion `control-center` Web UI on an origin explicitly allowlisted via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`.
+  - **`StepUpAcr` & WebAuthn Contracts (26 `STEP_UP_GATED_OPS`, including `blacklist:purge`, `chat:backfill`, `chat:backfill-all`, and `token:update_ceiling`)**: `StepUpAcrSchema` (`'mfa' | 'phishing_resistant'`), `StepUpFactorTypeSchema` (`'totp' | 'passphrase' | 'passkey'`), `WebAuthnCoseAlgorithmSchema` (`-7 | -8 | -257`), `WebAuthnAssertionSchema`, `WebAuthnPopAssertionSchema`, `WebAuthnPasskeyEnrollPayloadSchema`, and `OwnerStepUpCredentialSchema` (`{ challengeId, code?, passphrase?, webAuthnAssertion? }`). `wa-mcp-gateway` provides the backend WebAuthn protocol and CLI two-phase hand-off; browser WebAuthn enrollment/approval UI pages are hosted by the companion `control-center` Web UI on an origin explicitly allowlisted via `WA_OWNER_BRIDGE_ALLOWED_ORIGINS`.
   - **Account Write Axes & Token Write Ceiling**: `AccountWriteScopeSchema` (`'none' | 'mandate' | 'known_chats'`, default `'mandate'`), `AccountOpenApprovalSchema` (`'required' | 'elevation' | 'auto'`, default `'required'`), `AccountMediaApprovalSchema` (`'required' | 'auto'`, default `'required'`), the strict `AccountSendQuotaSchema` (optional positive-integer `perMinute`, `perHour`, `perDay`, `distinctRecipientsPerDay`; default `{}`), and `TokenWriteCeilingSchema` (`'mandate' | 'known_chats'`, default `'mandate'`) are additive optional fields on `AccountSchema` and `OwnerAccountUpdateBodySchema` (the token issue/ceiling bodies live in the broker and reuse `TokenWriteCeilingSchema`). Matching `normalize*` helpers supply the narrow defaults for missing or `null` values and reject anything else with `ERR_VALIDATION`. `ACCOUNT_PRESETS` (`read-only`, `allowlist`, `elevated`, `open-supervised`, `open`) and `PRESET_DEFAULT_SEND_QUOTA` (`{ perMinute: 5, perHour: 30, perDay: 150, distinctRecipientsPerDay: 20 }`) are constants only — preset names are never stored on an account. `AgentAccountSummarySchema`, `TokenIntrospectResponseSchema`, and the 12-tool `MCP_TOOL_NAMES` surface are unchanged, so agents never see the axes.
-  - **`BatchStepUp` (`OwnerBatchStepUpBodySchema`)**: `{ batchId?, operations: BatchStepUpOperation[] (1..8), revealTokens?, stepUp? }` with `BATCH_STEP_UP_ALLOWED_OPS` (9 ops: `alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`).
+  - **`BatchStepUp` (`OwnerBatchStepUpBodySchema`)**: `{ batchId?, operations: BatchStepUpOperation[] (1..8), revealTokens?, stepUp? }` with `BATCH_STEP_UP_ALLOWED_OPS` (10 ops: `alias:add`, `alias:update`, `blacklist:add`, `policy:set`, `token:issue`, `mandate:create`, `mandate:renew`, `elevation:grant`, `outbox:approve`, `outbox:send`). `outbox:send` params are `{ action: 'send:text', accountId, aliasId, recipientJid, tokenId, idempotencyKey, text }` or `{ action: 'send:media', accountId, aliasId, recipientJid, tokenId, idempotencyKey, mediaRef, mediaSha256, mimeType, fileName, caption? }`.
 
 ### Strict Pull-Only, Domain-Agnostic Boundary
 

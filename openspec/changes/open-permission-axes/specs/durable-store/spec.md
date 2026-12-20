@@ -89,6 +89,15 @@ The outbox repository MUST provide `countAccountUsageInWindow(accountId, windowS
 - **WHEN** the window holds rows for aliases `als_a` and `als_b`, and the query is made with `targetAliasId: "als_a"` and then with `targetAliasId: "als_c"`
 - **THEN** the first result has `targetAliasAlreadyCounted: true` and the second `false`, both with `distinctAliases: 2`
 
+### Requirement: Distinct recipients at claim
+
+At claim, the store MUST restrict both distinct alias counts and target membership to rows with a non-null `claimed_at`. Other row counts retain the same reservation rules.
+
+#### Scenario: An unclaimed reservation is not a contacted destination
+
+- **WHEN** only queued rows target B in the window
+- **THEN** B counts toward distinct recipients at acceptance but does not count at claim
+
 ### Requirement: Account usage counting row eligibility and exclusion
 
 A row MUST count when `COALESCE(claimed_at, created_at)` is after the window start, `budget_refunded = 0` and `status` is not `cancelled` or `failed_prewrite`, the same rule as the existing mandate and elevation rolling-rate counts. The options MUST also accept an optional outbox id to exclude, so a row being claimed does not count itself.

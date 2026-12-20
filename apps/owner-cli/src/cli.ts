@@ -24,6 +24,7 @@ import {
   ElevationRateLimitSchema,
   ElevationTargetModeSchema,
   GatewayError,
+  MAX_BULK_BACKFILL_COUNT_PER_CHAT,
   MAX_CHAT_BACKFILL_COUNT,
   MAX_ELEVATION_BUDGET,
   MAX_ELEVATION_TTL_SECONDS,
@@ -37,6 +38,7 @@ import {
   MandateApprovalModeSchema,
   MandateRateLimitSchema,
   OwnerBatchStepUpBodySchema,
+  OwnerBulkBackfillResponseSchema,
   PN_JID_DOMAIN,
   PermissionTierSchema,
   TokenScopeSchema,
@@ -157,6 +159,7 @@ const BOOLEAN_FLAGS = new Set([
   'clear-rate-limit',
   'clear-send-quota',
   'confirm-open',
+  'all-available',
   'allow-multi-alias-personal',
   'allow-unthrottled-personal',
   'stepup-passkey',
@@ -219,6 +222,7 @@ const VALUE_FLAGS = new Set([
   'jid',
   'alt-jid',
   'count',
+  'count-per-chat',
   'profiles',
   'profile',
   'approval-default',
@@ -329,6 +333,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     'allowlisted',
   ]),
   'chats list': new Set(['account']),
+  'chats backfill-all': new Set([...STEPUP_FLAGS, 'account', 'count-per-chat', 'all-available']),
   'chats backfill': new Set([...STEPUP_FLAGS, 'account', 'alias', 'count']),
   'alias add': new Set([
     ...STEPUP_FLAGS,
@@ -1181,15 +1186,28 @@ export function buildElevationGrantRerunCommand(
   return `wa-owner ${kept.map(shellQuoteArg).join(' ')}`;
 }
 
+function ownerNotifiedLines(ownerNotified: boolean | undefined): string[] {
+  if (ownerNotified === undefined) {
+    return [];
+  }
+  return [
+    ownerNotified
+      ? '  Sent to your WhatsApp: yes'
+      : '  Sent to your WhatsApp: no (open the link from this terminal)',
+  ];
+}
+
+// Without an explicit `maxWaitMs`, the wait lasts until the challenge's own `expiresAt`.
 async function waitForPasskeyVerification(
   client: OwnerSocketClient,
   challengeId: string,
   pollIntervalMs: number,
-  maxWaitMs: number = MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+  maxWaitMs?: number,
 ): Promise<void> {
   const interval = Math.max(10, pollIntervalMs);
   // #34: Enforce a hard client-side polling deadline so missing/unparsable expiresAt never loops forever.
-  const hardDeadlineMs = Date.now() + Math.max(50, maxWaitMs);
+  const hardDeadlineMs =
+    Date.now() + (maxWaitMs !== undefined ? Math.max(50, maxWaitMs) : MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS);
   let effectiveDeadlineMs = hardDeadlineMs;
   for (;;) {
     const details = await client.getStepUpChallenge(challengeId);
@@ -1211,7 +1229,10 @@ async function waitForPasskeyVerification(
     const nowMs = Date.now();
     const expiresMs = Date.parse(details.expiresAt);
     if (Number.isFinite(expiresMs)) {
-      effectiveDeadlineMs = Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS);
+      effectiveDeadlineMs =
+        maxWaitMs !== undefined
+          ? Math.min(hardDeadlineMs, expiresMs + PASSKEY_EXPIRY_GRACE_MS)
+          : expiresMs + PASSKEY_EXPIRY_GRACE_MS;
       if (nowMs >= expiresMs) {
         throw new GatewayError(
           'ERR_STEP_UP_INVALID',
@@ -1234,7 +1255,7 @@ interface StepUpResolveContext {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly stderr: (text: string) => void;
   readonly passkeyPollIntervalMs: number;
-  readonly passkeyMaxWaitMs: number;
+  readonly passkeyMaxWaitMs: number | undefined;
 }
 
 type StepUpResolution =
@@ -1312,6 +1333,7 @@ async function resolveStepUpCredential(
       params: canonicalParams,
       mode: 'factor',
       ...(factorId !== undefined ? { factorId } : {}),
+      ...(codeFlag === undefined && passphraseFlag === undefined ? { notifyOwner: true } : {}),
     });
 
     if (challenge.factorType === 'passkey') {
@@ -1339,6 +1361,7 @@ async function resolveStepUpCredential(
           `  Summary: ${safeSummary}`,
           ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${approvalUrl}`,
+          ...ownerNotifiedLines(challenge.ownerNotified),
           `  Expires: ${challenge.expiresAt}`,
           'Waiting for passkey verification...',
         ];
@@ -1692,6 +1715,7 @@ const MEDIA_APPROVAL_RANK: Readonly<Record<AccountMediaApproval, number>> = {
 const READ_MODE_RANK: Readonly<Record<AccountReadMode, number>> = {
   whitelist: 0,
   all_except_blacklist: 1,
+  full: 2,
 };
 const SEND_QUOTA_LIMIT_KEYS = [
   'perMinute',
@@ -1838,7 +1862,7 @@ export async function runOwnerCli(
     env,
     stderr,
     passkeyPollIntervalMs: io?.passkeyPollIntervalMs ?? 250,
-    passkeyMaxWaitMs: io?.passkeyMaxWaitMs ?? MAX_WAIT_PASSKEY_CLIENT_DEADLINE_MS,
+    passkeyMaxWaitMs: io?.passkeyMaxWaitMs,
   };
 
   let jsonMode = argv.includes('--json');
@@ -1880,6 +1904,9 @@ export async function runOwnerCli(
         expiresAt: stepUpRes.challenge.expiresAt,
         ...(extra?.boundExpiresAt !== undefined ? { boundExpiresAt: extra.boundExpiresAt } : {}),
         ...(extra?.rerunCommand !== undefined ? { rerunCommand: extra.rerunCommand } : {}),
+        ...(stepUpRes.challenge.ownerNotified !== undefined
+          ? { ownerNotified: stepUpRes.challenge.ownerNotified }
+          : {}),
         challenge: stepUpRes.challenge,
       };
       const human =
@@ -1889,6 +1916,7 @@ export async function runOwnerCli(
           `  Summary: ${payload.summary}`,
           ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
           `  Approval URL: ${payload.approvalUrl}`,
+          ...ownerNotifiedLines(stepUpRes.challenge.ownerNotified),
           `  Expires: ${payload.expiresAt}`,
           rerunHint,
         ].join('\n') + '\n';
@@ -1929,6 +1957,7 @@ export async function runOwnerCli(
         '  blacklist add|list|remove              Manage account-wide and token-specific hard-deny chat blacklists',
         '  group create                           Create a WhatsApp group (step-up gated) and register its alias atomically',
         '  chats list                             List synced known chats/groups on the Owner Plane (never exposed to agents)',
+        '  chats backfill-all                     Import history for eligible chats in full read mode (step-up gated)',
         '  chats backfill                         Fetch older messages for one registered alias chat (step-up gated)',
         '  alias add|update|remove|list           Manage WhatsApp recipient/group aliases',
         '  policy set|get                         Configure account/alias policy profiles',
@@ -1957,7 +1986,7 @@ export async function runOwnerCli(
         '  account add|update|identity:',
         '    --role <bot|personal>                Account role (default: bot on add; step-up gated on update)',
         '    --display-name <name>                (update) Updated account display name',
-        '    --read-mode <whitelist|all_except_blacklist> (update) Account inbound read mode (widening step-up gated)',
+        '    --read-mode <whitelist|all_except_blacklist|full> (update) Account inbound read mode (widening step-up gated)',
         '    --write-scope <none|mandate|known_chats> (update) Account outbound write scope (widening step-up gated)',
         '    --open-approval <required|elevation|auto> (update) Open-path approval mode (widening step-up gated)',
         '    --media-approval <required|auto>     (update) Media open-path approval mode (widening step-up gated)',
@@ -1985,6 +2014,10 @@ export async function runOwnerCli(
         '    --allowlisted                        Optionally mark created group alias as allowlisted',
         '  chats list:',
         '    --account <id>                       Account ID whose known chats should be listed',
+        '  chats backfill-all:',
+        '    --account <id>                       Linked account in full read mode',
+        '    --all-available                      Request all available pages instead of a per-chat limit',
+        `    --count-per-chat <n>                 Per-chat limit (1..${MAX_BULK_BACKFILL_COUNT_PER_CHAT}, default ${MAX_CHAT_BACKFILL_COUNT})`,
         '  chats backfill:',
         '    --account <id>                       Linked account ID owning the alias',
         '    --alias <aliasName>                  Registered alias chat to backfill',
@@ -2178,6 +2211,7 @@ export async function runOwnerCli(
           mode: modeRaw,
           ...(accountId !== undefined ? { accountId } : {}),
           ...(factorId !== undefined ? { factorId } : {}),
+          ...(modeRaw === 'factor' ? { notifyOwner: true } : {}),
         });
         if (data.factorType === 'passkey') {
           const approvalUrl = buildPasskeyApprovalUrl(
@@ -2203,6 +2237,7 @@ export async function runOwnerCli(
               `  Summary: ${safeSummary}`,
               ...(safeParamsText !== null ? [`  Params: ${safeParamsText}`] : []),
               `  Approval URL: ${approvalUrl}`,
+              ...ownerNotifiedLines(data.ownerNotified),
               `  Expires: ${data.expiresAt}`,
               `Re-run with: --stepup-challenge-id ${data.challengeId}`,
             ].join('\n') + '\n';
@@ -2505,17 +2540,6 @@ export async function runOwnerCli(
           );
         }
 
-        const isWideningOrDestructive =
-          readMode === 'all_except_blacklist' ||
-          allowUnresolvedLidAutoAlias === true ||
-          purgeAutoAliases === true ||
-          role !== undefined;
-
-        const isStrictlyNarrowing =
-          !isWideningOrDestructive &&
-          displayName === undefined &&
-          (readMode === 'whitelist' || allowUnresolvedLidAutoAlias === false);
-
         // Axis fields compare against the stored account; an unknown account has
         // nothing to compare against and stays gated. Legacy fields keep today's
         // rules, and the broker makes the authoritative decision either way.
@@ -2530,9 +2554,21 @@ export async function runOwnerCli(
           readMode !== undefined ||
           allowUnresolvedLidAutoAlias !== undefined ||
           purgeAutoAliases !== undefined;
+        const storedAxes =
+          hasAxisFields || readMode === 'all_except_blacklist'
+            ? await fetchStoredAccountAxes(client, accountId)
+            : undefined;
+        const narrowsReadMode =
+          readMode === 'whitelist' ||
+          (readMode === 'all_except_blacklist' && storedAxes?.readMode === 'full');
+        const isStrictlyNarrowing =
+          displayName === undefined &&
+          role === undefined &&
+          purgeAutoAliases !== true &&
+          allowUnresolvedLidAutoAlias !== true &&
+          (narrowsReadMode || (readMode === undefined && allowUnresolvedLidAutoAlias === false));
         let axesWiden = false;
         if (hasAxisFields) {
-          const storedAxes = await fetchStoredAccountAxes(client, accountId);
           axesWiden =
             storedAxes === undefined
               ? true
@@ -2683,9 +2719,9 @@ export async function runOwnerCli(
                 mediaApproval: preset.mediaApproval,
                 ...(presetSendQuota !== undefined ? { sendQuota: presetSendQuota } : {}),
               }).length > 0;
-        const presetLegacyWidens = preset.readMode === 'all_except_blacklist';
         const presetLegacyNarrowing =
-          !presetLegacyWidens && preset.readMode === 'whitelist';
+          preset.readMode === 'whitelist' ||
+          (preset.readMode === 'all_except_blacklist' && storedAxes?.readMode === 'full');
         const requiresStepUp =
           axesWiden || (preset.readMode !== undefined && !presetLegacyNarrowing);
 
@@ -3109,6 +3145,44 @@ export async function runOwnerCli(
           })),
         };
         return emitSuccess(sanitized, formatHumanChatsList(sanitized));
+      }
+
+      if (action === 'backfill-all') {
+        assertAllowedFlags(parsed, 'chats backfill-all');
+        const accountId = requireFlag(parsed, 'account');
+        const allAvailable = parsed.booleans.has('all-available');
+        const raw = parseIntFlag(parsed, 'count-per-chat');
+        if (allAvailable && raw !== undefined) {
+          throw new GatewayError('ERR_VALIDATION', 'Choose --all-available or --count-per-chat');
+        }
+        const countPerChat = raw ?? MAX_CHAT_BACKFILL_COUNT;
+        if (countPerChat < 1 || countPerChat > MAX_BULK_BACKFILL_COUNT_PER_CHAT) {
+          throw new GatewayError(
+            'ERR_VALIDATION',
+            `--count-per-chat must be an integer between 1 and ${MAX_BULK_BACKFILL_COUNT_PER_CHAT}`,
+          );
+        }
+        const params = allAvailable ? { accountId, allAvailable } : { accountId, countPerChat };
+        const stepUpRes = await resolveStepUpCredential(
+          client,
+          parsed,
+          'chat:backfill-all',
+          params,
+          stepUpCtx,
+        );
+        if (stepUpRes.kind !== 'credential') {
+          return emitStepUpPending(stepUpRes);
+        }
+        const data = OwnerBulkBackfillResponseSchema.parse(
+          await client.post('/owner/chats/backfill-all', { ...params, stepUp: stepUpRes.stepUp }),
+        );
+        const partial = data.incomplete + data.failed + data.timedOut > 0;
+        const summary =
+          `History import ${partial ? 'incomplete' : 'finished'} for ${data.chats} chats. ` +
+          `Received ${data.received} messages before deduplication. ` +
+          `Skipped ${data.skipped}, timed out ${data.timedOut}, failed ${data.failed}, ` +
+          `stalled ${data.incomplete}.\n`;
+        return { ...emitSuccess(data, summary), exitCode: partial ? 1 : 0 };
       }
 
       if (action === 'backfill') {

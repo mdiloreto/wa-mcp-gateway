@@ -1,9 +1,16 @@
-import { GatewayError, sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
+import {
+  GatewayError,
+  MAX_AUTO_ALIASES_PER_ACCOUNT,
+  MAX_AUTO_ALIASES_PER_HOUR,
+  isFullSyncAlias,
+  isHistoryAlias,
+  sanitizeUntrustedInboundFields,
+} from '@wa-mcp-gateway/core-contracts';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openDurableStore, type DurableStore } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -31,6 +38,113 @@ afterEach(() => {
 });
 
 describe('V1.3 durable-store repositories', () => {
+  it('isolates read-only sync aliases from ordinary inbound quotas and hides rows on downgrade', () => {
+    const store = createStore('wa-ds-sync-');
+    try {
+      const accountId = 'acc_1';
+      const now = '2026-12-10T10:00:00.000Z';
+      store.accounts.create({ id: accountId, displayName: 'Personal', readMode: 'all_except_blacklist' });
+      const input = {
+        accountId, now, source: 'auto' as const, type: 'dm' as const,
+        alias: 'auto_sync_abcdef123456', jid: '15550001234@s.whatsapp.net', displayName: 'Sync',
+      };
+      expect(() => store.aliases.create(input)).toThrow(GatewayError);
+      store.accounts.update(accountId, { readMode: 'full' });
+      for (const alias of ['auto_sync_ab', 'Auto_Sync_abcdef123456', 'auto_sync_ABCDEF123456']) {
+        expect(() => store.aliases.create({ ...input, alias })).toThrow(GatewayError);
+      }
+      expect(() => store.aliases.create({ ...input, source: 'owner' })).toThrow(GatewayError);
+      expect(() => store.aliases.create({ ...input, allowlisted: true })).toThrow(GatewayError);
+      const sync = store.aliases.create(input);
+      const ordinary = store.aliases.create({
+        ...input, alias: 'auto_abcdef123456', jid: '15550004321@s.whatsapp.net',
+      });
+      expect(() => store.aliases.update(ordinary.id, { alias: 'auto_sync_000000000000' })).toThrow();
+      expect(() => store.aliases.update(sync.id, { alias: 'auto_000000000000' })).toThrow();
+      expect(() => store.aliases.update(sync.id, { allowlisted: true })).toThrow();
+      expect(store.aliases.countAutoByAccount(accountId)).toBe(1);
+      expect(store.aliases.countAutoCreatedSince(accountId, now)).toBe(1);
+      expect(store.aliases.listFullSyncAliasIds(accountId)).toEqual(new Set([sync.id]));
+      expect(store.aliases.listByAccount(accountId)).toHaveLength(2);
+      const message = {
+        accountId, aliasId: sync.id, messageId: 'msg_sync', direction: 'inbound' as const,
+        timestamp: now, fields: sanitizeUntrustedInboundFields({ text: 'private' }),
+      };
+      store.messages.append(message);
+      expect(store.messages.getByMessageId(accountId, message.messageId)).not.toBeNull();
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      expect(store.messages.getByMessageId(accountId, message.messageId)).toBeNull();
+      expect(() => store.messages.append({ ...message, messageId: 'late' })).toThrow(GatewayError);
+      expect(store.aliases.listFullSyncAliasIds(accountId)).toEqual(new Set([sync.id]));
+      expect(store.aliases.getByName(accountId, sync.alias)?.id).toBe(sync.id);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('activates an eligible sync alias for future reads only, counting it against both caps', () => {
+    const store = createStore('wa-ds-live-');
+    try {
+      const accountId = 'acc_1';
+      store.accounts.create({ id: accountId, displayName: 'Personal', readMode: 'full' });
+      const input = {
+        accountId, now: '2001-01-01T00:00:00.000Z', source: 'auto' as const, type: 'dm' as const,
+        alias: 'auto_sync_abcdef123456', jid: '15550001234@s.whatsapp.net', displayName: 'Sync',
+      };
+      const liveName = 'auto_live_abcdef123456';
+      for (const alias of [liveName, liveName.toUpperCase(), ' auto_live_xyz']) {
+        expect(() => store.aliases.create({ ...input, alias })).toThrow(GatewayError);
+      }
+      const sync = store.aliases.create(input);
+      const activate = () => store.aliases.activateFullSyncAlias(sync.id);
+      const message = {
+        accountId, aliasId: sync.id, messageId: 'old', direction: 'inbound' as const,
+        timestamp: input.now, fields: sanitizeUntrustedInboundFields({ text: 'message' }),
+      };
+      store.messages.append({ ...message, history: true });
+      expect(isHistoryAlias(sync.alias)).toBe(true);
+      expect(() => store.aliases.update(sync.id, { alias: liveName })).toThrow(GatewayError);
+      expect(activate).toThrow(GatewayError);
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      expect(activate).toThrow(GatewayError);
+      store.accounts.update(accountId, {
+        pnJid: '15550000001@s.whatsapp.net', lidJid: '10000001@lid', readMode: 'whitelist',
+      });
+      expect(activate).toThrow(GatewayError);
+      store.accounts.update(accountId, { readMode: 'all_except_blacklist' });
+      vi.spyOn(store.aliases, 'countAutoByAccount').mockReturnValueOnce(MAX_AUTO_ALIASES_PER_ACCOUNT);
+      expect(activate).toThrow(/limit/);
+      vi.spyOn(store.aliases, 'countAutoCreatedSince').mockReturnValueOnce(MAX_AUTO_ALIASES_PER_HOUR);
+      expect(activate).toThrow(/limit/);
+      expect(store.aliases.getById(sync.id)).toEqual(sync);
+      const since = new Date().toISOString();
+      const live = activate();
+      expect(live).toMatchObject({
+        id: sync.id, alias: liveName, displayName: liveName, source: 'auto', allowlisted: false,
+      });
+      expect(isFullSyncAlias(live.alias)).toBe(false);
+      expect(isHistoryAlias(live.alias)).toBe(true);
+      expect(isHistoryAlias('auto_abcdef123456')).toBe(false);
+      expect(activate).toThrow(GatewayError);
+      expect(() => store.aliases.update(sync.id, { alias: 'auto_000000000000' })).toThrow();
+      expect(() => store.aliases.update(sync.id, { allowlisted: true })).toThrow();
+      expect(store.aliases.getByJid(accountId, input.jid)).toEqual(live);
+      expect(store.aliases.countAutoByAccount(accountId)).toBe(1);
+      expect(store.aliases.countAutoCreatedSince(accountId, since)).toBe(1);
+      expect(store.aliases.listFullSyncAliasIds(accountId).size).toBe(0);
+      store.messages.append({ ...message, messageId: 'new' });
+      expect(store.messages.list({ accountId }).messages.map(m => m.messageId)).toEqual(['new']);
+      expect(store.messages.getByMessageId(accountId, 'old')).toBeNull();
+      expect(store.messages.hasStoredMessage(accountId, 'old')).toBe(true);
+      expect(store.messages.hasStoredMessage('acc_2', 'old')).toBe(false);
+      store.accounts.update(accountId, { readMode: 'full' });
+      expect(store.messages.getByMessageId(accountId, 'old')?.history).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      store.close();
+    }
+  });
+
   it('persists BrokerKeysRepository keys idempotently as 256-bit hex secrets', () => {
     const store = createStore('wa-ds-v13-keys-');
     try {

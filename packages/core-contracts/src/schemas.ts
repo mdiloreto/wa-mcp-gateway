@@ -10,6 +10,7 @@ import {
 import {
   UntrustedInboundFieldsSchema,
   UntrustedMenuOptionsSchema,
+  UntrustedTextSchema,
 } from './untrusted.js';
 
 export const E164_REGEX = /^\+?[1-9]\d{6,14}$/;
@@ -97,7 +98,7 @@ export function normalizeAccountRole(role?: AccountRole | null): AccountRole {
   return parsed.data;
 }
 
-export const ACCOUNT_READ_MODES = ['whitelist', 'all_except_blacklist'] as const;
+export const ACCOUNT_READ_MODES = ['whitelist', 'all_except_blacklist', 'full'] as const;
 export const AccountReadModeSchema = z.enum(ACCOUNT_READ_MODES);
 export type AccountReadMode = z.infer<typeof AccountReadModeSchema>;
 export const DEFAULT_ACCOUNT_READ_MODE: AccountReadMode = 'whitelist';
@@ -110,7 +111,7 @@ export function normalizeAccountReadMode(readMode?: AccountReadMode | null): Acc
   if (!parsed.success) {
     throw new GatewayError(
       'ERR_VALIDATION',
-      `Invalid account readMode: expected 'whitelist' or 'all_except_blacklist'`,
+      `Invalid account readMode: expected 'whitelist', 'all_except_blacklist' or 'full'`,
       { field: 'readMode' },
     );
   }
@@ -297,6 +298,20 @@ export type AliasSource = z.infer<typeof AliasSourceSchema>;
 export const DEFAULT_ALIAS_SOURCE: AliasSource = 'owner';
 
 export const AUTO_ALIAS_PREFIX = 'auto_';
+export const FULL_SYNC_ALIAS_PREFIX = 'auto_sync_';
+export const FULL_LIVE_ALIAS_PREFIX = 'auto_live_';
+
+export function isFullSyncAlias(alias: string): boolean {
+  return alias.startsWith(FULL_SYNC_ALIAS_PREFIX) &&
+    /^[0-9a-f]{12}$/.test(alias.slice(FULL_SYNC_ALIAS_PREFIX.length));
+}
+
+export function isHistoryAlias(alias: string): boolean {
+  return isFullSyncAlias(alias) ||
+    (alias.startsWith(FULL_LIVE_ALIAS_PREFIX) &&
+      /^[0-9a-f]{12}$/.test(alias.slice(FULL_LIVE_ALIAS_PREFIX.length)));
+}
+
 export const MAX_AUTO_ALIASES_PER_ACCOUNT = 500;
 export const MAX_AUTO_ALIASES_PER_HOUR = 50;
 
@@ -614,6 +629,7 @@ export const AliasSchema = z.strictObject({
 export type Alias = z.infer<typeof AliasSchema>;
 
 export const AgentAliasSchema = z.strictObject({
+  untrustedName: UntrustedTextSchema.optional(),
   id: z.string().min(1),
   accountId: z.string().min(1),
   alias: z.string().min(1).max(128),
@@ -839,6 +855,7 @@ export const AgentMessageMediaMetaSchema = z.strictObject({
 });
 
 export const AgentMessageSchema = z.strictObject({
+  history: z.boolean().optional(),
   messageId: z.string().min(1),
   accountId: z.string().min(1),
   aliasId: z.string().min(1),
@@ -926,7 +943,11 @@ export const WaAliasesListOutputSchema = z.strictObject({
   nextCursor: z.string().nullable().optional(),
 });
 
+export const MAX_MESSAGE_SEARCH_LENGTH = 256;
+
 export const WaMessagesListInputSchema = z.strictObject({
+  order: z.enum(['forward', 'backward']).optional(),
+  search: z.string().min(1).max(MAX_MESSAGE_SEARCH_LENGTH).optional(),
   accountId: z.string().min(1),
   aliasId: z.string().min(1).optional(),
   aliasIds: z.array(z.string().min(1)).min(1).max(MAX_MESSAGE_FILTER_ALIAS_IDS).optional(),
@@ -1153,6 +1174,7 @@ export const BATCH_STEP_UP_ALLOWED_OPS = [
   'mandate:renew',
   'elevation:grant',
   'outbox:approve',
+  'outbox:send',
 ] as const;
 
 export const BatchStepUpAllowedOpSchema = z.enum(BATCH_STEP_UP_ALLOWED_OPS);
@@ -1270,6 +1292,29 @@ export const OwnerChatBackfillResponseSchema = z.strictObject({
   timedOut: z.boolean(),
 });
 export type OwnerChatBackfillResponse = z.infer<typeof OwnerChatBackfillResponseSchema>;
+
+export const MAX_BULK_BACKFILL_COUNT_PER_CHAT = 500;
+
+export const OwnerBulkBackfillBodySchema = z.strictObject({
+  accountId: z.string().min(1),
+  countPerChat: z.number().int().min(1).max(MAX_BULK_BACKFILL_COUNT_PER_CHAT).optional(),
+  allAvailable: z.boolean().optional(),
+  stepUp: OwnerStepUpCredentialSchema.optional(),
+}).refine(body => body.allAvailable === undefined || body.countPerChat === undefined, {
+  error: 'Specify either allAvailable or countPerChat',
+});
+export type OwnerBulkBackfillBody = z.infer<typeof OwnerBulkBackfillBodySchema>;
+
+export const OwnerBulkBackfillResponseSchema = z.strictObject({
+  accountId: z.string().min(1),
+  chats: z.number().int().nonnegative(),
+  received: z.number().int().nonnegative(),
+  timedOut: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  incomplete: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+});
+export type OwnerBulkBackfillResponse = z.infer<typeof OwnerBulkBackfillResponseSchema>;
 
 // ============================================================================
 // RFC 8785 (JCS) Deterministic Canonical JSON Serialization

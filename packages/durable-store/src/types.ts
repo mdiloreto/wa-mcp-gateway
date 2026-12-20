@@ -395,6 +395,8 @@ export interface StoredMessageRecord extends AgentMessage {
 }
 
 export interface AppendMessageInput {
+  readonly history?: boolean;
+  readonly fullOnly?: boolean;
   readonly accountId: string;
   readonly aliasId: string;
   readonly messageId: string;
@@ -639,11 +641,14 @@ export interface WaitForMessagesResult {
 }
 
 export interface CountAccountUsageOptions {
+  readonly atClaim?: boolean;
   readonly targetAliasId?: string;
   readonly excludeOutboxId?: string;
 }
 
 export interface AccountUsageInWindow {
+  readonly oldestAt?: string;
+  readonly oldestClaimedAt?: string;
   readonly count: number;
   readonly distinctAliases: number;
   readonly targetAliasAlreadyCounted: boolean;
@@ -654,6 +659,7 @@ export type OutboxReevalResult =
   | {
       readonly allowed: false;
       readonly defer?: boolean;
+      readonly retryAtMs?: number;
       readonly errorCode?: ErrorCode;
       readonly reason?: string;
     };

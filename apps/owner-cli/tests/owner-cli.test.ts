@@ -15,7 +15,7 @@ import {
   type RpcPushEvent,
   type WebAuthnAssertion,
 } from '@wa-mcp-gateway/core-contracts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   OwnerSocketClient,
   buildElevationGrantRerunCommand,
@@ -2418,7 +2418,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     }
   });
 
-  it('supports V1.3 blacklists, readMode narrowing/widening, account identity, token tiers & reveal-tokens, elevation grants, atomic batch, stepup factors/revoke, and non-blind outbox approve', async () => {
+  async function setupV13Fixture() {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-v13-'));
     const dbPath = path.join(rootDir, 'broker.db');
     const blobsDir = path.join(rootDir, 'blobs');
@@ -2464,6 +2464,59 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
       rmSync(rootDir, { recursive: true, force: true });
     });
 
+    // Init passphrase factor
+    const initRun = await execCli(socketPath, [
+      'init',
+      '--secret-file',
+      bootstrapSecretFile,
+      '--type',
+      'passphrase',
+      '--label',
+      'v13-primary',
+      '--passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(initRun.result.exitCode).toBe(0);
+
+    return { socketPath, broker, bridgeAddr, pairingSecret, rootDir };
+  }
+
+  it('requires independent approvals for full mode and bulk import, and allows downgrades', async () => {
+    const { socketPath } = await setupV13Fixture();
+    const added = await execCli(socketPath, [
+      'account', 'add', '--id', 'work', '--name', 'Work', '--slot', 'slot-1',
+      '--pn-jid', '15550004444@s.whatsapp.net', '--json',
+    ]);
+    expect(added.result.exitCode).toBe(0);
+    const linked = await execCli(socketPath, [
+      'account', 'identity', 'work', '--lid-jid', '444400001@lid', '--status', 'connected',
+      '--stepup-passphrase', PASSPHRASE, '--json',
+    ]);
+    expect(linked.result.exitCode).toBe(0);
+
+    const modeArgs = ['account', 'update', 'work', '--read-mode'];
+    const fullDenied = await execCli(socketPath, [...modeArgs, 'full', '--json']);
+    expect(fullDenied.json).toMatchObject({ error: { code: 'ERR_STEP_UP_REQUIRED' } });
+    const full = await execCli(socketPath, [
+      ...modeArgs, 'full', '--stepup-passphrase', PASSPHRASE, '--json',
+    ]);
+    expect(full.json).toMatchObject({ account: { readMode: 'full' } });
+    const bulk = ['chats', 'backfill-all', '--account', 'work', '--all-available', '--json'];
+    const importDenied = await execCli(socketPath, bulk);
+    expect(importDenied.json).toMatchObject({ error: { code: 'ERR_STEP_UP_REQUIRED' } });
+    const imported = await execCli(socketPath, [...bulk, '--stepup-passphrase', PASSPHRASE]);
+    expect(imported.result.exitCode).toBe(0);
+    expect(imported.json).toMatchObject({
+      accountId: 'work', chats: 0, failed: 0, timedOut: 0, incomplete: 0,
+    });
+    const lower = await execCli(socketPath, [...modeArgs, 'all_except_blacklist', '--json']);
+    expect(lower.json).toMatchObject({ account: { readMode: 'all_except_blacklist' } });
+  });
+
+  it('supports V1.3 blacklists, readMode narrowing/widening, account identity, token tiers & reveal-tokens, elevation grants, atomic batch, stepup factors/revoke, and non-blind outbox approve', async () => {
+    const { socketPath, broker, bridgeAddr, pairingSecret, rootDir } = await setupV13Fixture();
+
     // Verify V1.3 help text
     const helpRun = await execCli(socketPath, ['--help']);
     expect(helpRun.result.exitCode).toBe(0);
@@ -2483,21 +2536,6 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     ]) {
       expect(helpRun.stdout).toContain(token);
     }
-
-    // Init passphrase factor
-    const initRun = await execCli(socketPath, [
-      'init',
-      '--secret-file',
-      bootstrapSecretFile,
-      '--type',
-      'passphrase',
-      '--label',
-      'v13-primary',
-      '--passphrase',
-      PASSPHRASE,
-      '--json',
-    ]);
-    expect(initRun.result.exitCode).toBe(0);
 
     // Stepup factors + enroll secondary (explicit deactivateExisting=false via --keep-existing) + revoke
     const enrollSecond = await execCli(socketPath, [
@@ -4714,5 +4752,160 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(reopenOk.result.exitCode).toBe(0);
     expect(reopenOk.stderr).not.toContain('do not include');
     expect((await getAccount('work')).writeScope).toBe('known_chats');
+  });
+});
+
+describe('owner bulk history CLI', () => {
+  it('validates limits and reports a partial result without losing counts', async () => {
+    const args = ['chats', 'backfill-all', '--account', 'work'];
+    const result = {
+      accountId: 'work', chats: 4, received: 15, timedOut: 1, skipped: 0, incomplete: 1, failed: 1,
+    };
+    const post = vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue(result);
+    try {
+      for (const flags of [
+        ['--count-per-chat', '501'],
+        ['--count-per-chat', '0'],
+        ['--count-per-chat', '1e2'],
+        ['--all-available', '--count-per-chat', '5'],
+      ]) {
+        const invalid = await execCli('/tmp/unused.sock', [...args, ...flags, '--json']);
+        expect(invalid.json).toMatchObject({ error: { code: 'ERR_VALIDATION' } });
+      }
+      expect(post).not.toHaveBeenCalled();
+      const partial = await execCli('/tmp/unused.sock', [...args, '--json']);
+      expect(partial.json).toEqual(result);
+      expect(partial.result.exitCode).toBe(1);
+      expect(post).toHaveBeenCalledWith('/owner/chats/backfill-all', {
+        accountId: 'work', countPerChat: 200,
+      });
+      const all = await execCli('/tmp/unused.sock', [...args, '--all-available']);
+      expect(all.stdout).toContain('History import incomplete');
+      expect(post).toHaveBeenLastCalledWith('/owner/chats/backfill-all', {
+        accountId: 'work', allAvailable: true,
+      });
+    } finally {
+      post.mockRestore();
+    }
+  });
+});
+
+describe('wa-owner approval link notice', () => {
+  const passkeyChallenge = (ownerNotified?: boolean, expiresAt = '2026-01-01T00:30:00.000Z') => ({
+    challengeId: 'chl_notice_1',
+    factorId: 'fac_pk',
+    factorType: 'passkey' as const,
+    mode: 'factor' as const,
+    operation: 'backup:create',
+    opHash: 'h'.repeat(64),
+    expiresAt,
+    summary: 'backup:create filename=x.db',
+    params: { filename: 'x.db' },
+    ...(ownerNotified !== undefined ? { ownerNotified } : {}),
+  });
+  const details = (verifiedAt: string | null) => ({
+    challengeId: 'chl_notice_1',
+    summary: 'backup:create filename=x.db',
+    params: { filename: 'x.db' },
+    expiresAt: '2026-01-01T00:30:00.000Z',
+    verifiedAt,
+    invalidatedAt: null,
+    consumedAt: null,
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('asks the broker to notify the owner when a passkey challenge is created, and prints the result', async () => {
+    const create = vi
+      .spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge')
+      .mockResolvedValue(passkeyChallenge(true));
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockResolvedValue(
+      details(null) as never,
+    );
+
+    const gated = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--stepup-passkey']);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: 'factor', notifyOwner: true }),
+    );
+    expect(gated.stdout).toContain('  Sent to your WhatsApp: yes');
+
+    create.mockResolvedValue(passkeyChallenge(false));
+    const gatedJson = await execCli('/tmp/unused.sock', [
+      'backup', '--out', 'x.db', '--stepup-passkey', '--json',
+    ]);
+    expect(gatedJson.json).toMatchObject({ ownerNotified: false });
+    const gatedHuman = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--stepup-passkey']);
+    expect(gatedHuman.stdout).toContain(
+      '  Sent to your WhatsApp: no (open the link from this terminal)',
+    );
+
+    const direct = await execCli('/tmp/unused.sock', ['stepup', 'challenge', '--op', 'backup:create']);
+    expect(create).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mode: 'factor', notifyOwner: true }),
+    );
+    expect(direct.stdout).toContain('Sent to your WhatsApp: no');
+
+    create.mockResolvedValue(passkeyChallenge(true));
+    const directJson = await execCli('/tmp/unused.sock', [
+      'stepup', 'challenge', '--op', 'backup:create', '--json',
+    ]);
+    expect(directJson.json).toMatchObject({ ownerNotified: true });
+  });
+
+  it('prints the notice line while waiting for the passkey', async () => {
+    vi.spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge').mockResolvedValue(
+      passkeyChallenge(true),
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockResolvedValue(
+      details('2026-01-01T00:01:00.000Z') as never,
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+    const res = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', '--wait-passkey']);
+    expect(res.result.exitCode).toBe(0);
+    expect(res.stderr).toContain('  Sent to your WhatsApp: yes');
+  });
+
+  it('does not ask for a notice when a code or passphrase is given, and prints no line', async () => {
+    const create = vi
+      .spyOn(OwnerSocketClient.prototype, 'createStepUpChallenge')
+      .mockResolvedValue({ ...passkeyChallenge(), factorType: 'totp' });
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+    for (const flags of [['--stepup-code', '123456'], ['--stepup-passphrase', 'pw']]) {
+      const res = await execCli('/tmp/unused.sock', ['backup', '--out', 'x.db', ...flags]);
+      expect(res.result.exitCode).toBe(0);
+      expect(res.stdout).not.toContain('Sent to your WhatsApp');
+    }
+    expect(create).toHaveBeenCalledTimes(2);
+    for (const call of create.mock.calls) {
+      expect(call[0]).not.toHaveProperty('notifyOwner');
+    }
+  });
+
+  it('waits for the passkey until the challenge expiresAt when no deadline override is given', async () => {
+    vi.useFakeTimers({ now: Date.parse('2026-01-01T00:00:00.000Z') });
+    const verifiedAtMs = Date.parse('2026-01-01T00:20:00.000Z');
+    vi.spyOn(OwnerSocketClient.prototype, 'getStepUpChallenge').mockImplementation(() =>
+      Promise.resolve(
+        details(Date.now() >= verifiedAtMs ? new Date(verifiedAtMs).toISOString() : null) as never,
+      ),
+    );
+    vi.spyOn(OwnerSocketClient.prototype, 'post').mockResolvedValue({ ok: true });
+
+    const outChunks: string[] = [];
+    const run = runOwnerCli(
+      ['--socket', '/tmp/unused.sock', 'backup', '--out', 'x.db', '--stepup-challenge-id', 'chl_notice_1', '--wait-passkey', '--json'],
+      {
+        stdout: (t) => outChunks.push(t),
+        stderr: () => undefined,
+        env: {},
+        passkeyPollIntervalMs: 30_000,
+      },
+    );
+    await vi.advanceTimersByTimeAsync(21 * 60 * 1000);
+    const result = await run;
+    expect(result.exitCode).toBe(0);
   });
 });

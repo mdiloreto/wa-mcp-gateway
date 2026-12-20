@@ -9,7 +9,7 @@ import { ProxyAgent } from 'undici';
  *
  * `fetchLatestBaileysVersion` MUST NEVER be called: it performs hidden GitHub egress.
  * `fetchLatestWaWebVersion` is allowed because it only queries
- * `https://web.whatsapp.com/sw.js`, and callers route it through `proxyAgents.fetchAgent`
+ * `https://web.whatsapp.com/sw.js`, and callers route it through `proxyAgents.fetchDispatcher`
  * (egress-proxy) so it stays inside the `whatsapp.com` allowlist.
  */
 export const DEFAULT_PINNED_WA_VERSION: WAVersion = [2, 3000, 1057620564];
@@ -24,10 +24,16 @@ export function isValidWaVersionTuple(value: unknown): value is WAVersion {
 
 export interface DualProxyAgents {
   readonly proxyUrl: string;
-  /** `HttpsProxyAgent` passed to Baileys `agent` for WebSocket signaling. */
+  /**
+   * Node `http.Agent` for Baileys `agent` (WebSocket signaling) and `fetchAgent` (media upload,
+   * which Baileys sends with `https.request`).
+   */
   readonly agent: HttpsProxyAgent<string>;
-  /** Undici `ProxyAgent` (exposing `.dispatch()`) passed to Baileys `fetchAgent` for media HTTP. */
-  readonly fetchAgent: ProxyAgent;
+  /**
+   * Undici dispatcher for native `fetch` calls (media download, WA Web version lookup). It is not a
+   * Node agent and must never be passed where Node expects one.
+   */
+  readonly fetchDispatcher: ProxyAgent;
   close(): Promise<void>;
 }
 
@@ -53,15 +59,15 @@ export function validateProxyUrl(proxyUrl: string): string {
 export function createDualProxyAgents(proxyUrl: string): DualProxyAgents {
   const normalizedUrl = validateProxyUrl(proxyUrl);
   const agent = new HttpsProxyAgent(normalizedUrl);
-  const fetchAgent = new ProxyAgent(normalizedUrl);
+  const fetchDispatcher = new ProxyAgent(normalizedUrl);
 
   return {
     proxyUrl: normalizedUrl,
     agent,
-    fetchAgent,
+    fetchDispatcher,
     async close(): Promise<void> {
       agent.destroy();
-      await fetchAgent.close();
+      await fetchDispatcher.close();
     },
   };
 }

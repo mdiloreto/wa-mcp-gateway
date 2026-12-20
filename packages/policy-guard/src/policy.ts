@@ -20,6 +20,7 @@ import {
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   getJidKind,
+  isHistoryAlias,
   normalizeAccountMediaApproval,
   normalizeAccountOpenApproval,
   normalizeAccountRole,
@@ -141,8 +142,7 @@ export function isAutoAliasAllowedJid(jid: string): boolean {
 }
 
 /**
- * Evaluates the C2 self-identity precondition for `all_except_blacklist` auto-aliasing:
- * auto-aliasing is enabled strictly when `readMode === 'all_except_blacklist'` AND both
+ * Auto-aliasing needs an open read mode and both
  * `account.pnJid` and `account.lidJid` are known.
  */
 export function isAccountAutoAliasEligible(
@@ -150,7 +150,7 @@ export function isAccountAutoAliasEligible(
     readonly readMode?: AccountReadMode;
   },
 ): { readonly enabled: boolean; readonly disabledReason: 'missing_self_identity' | null } {
-  if (account.readMode !== 'all_except_blacklist') {
+  if (account.readMode !== 'all_except_blacklist' && account.readMode !== 'full') {
     return { enabled: false, disabledReason: null };
   }
   const hasPn = typeof account.pnJid === 'string' && account.pnJid.trim().length > 0;
@@ -265,6 +265,8 @@ export interface AuthorizeAgentToolInput {
 }
 
 export interface AccountUsageInWindow {
+  readonly oldestAt?: string;
+  readonly oldestClaimedAt?: string;
   readonly count: number;
   readonly distinctAliases: number;
   readonly targetAliasAlreadyCounted: boolean;
@@ -364,6 +366,10 @@ export interface ReevaluateOutboxAuthorizationInput {
   readonly alias: PolicyAliasRecord | null;
   readonly policy?: AccountPolicyConfig | null;
   readonly mandate?: Mandate | null;
+  readonly openCandidates?: {
+    readonly mandates: readonly Mandate[];
+    readonly elevationGrants: readonly ElevationGrant[];
+  };
   readonly mandateRateUsedInWindow?: number;
   readonly elevationGrant?: ElevationGrant | null;
   readonly elevationRateUsedInWindow?: number;
@@ -377,6 +383,7 @@ export type OutboxReevaluationResult =
   | {
       readonly allowed: false;
       readonly claimAction: 'skip';
+      readonly retryAtMs?: number;
       readonly retryable: true;
       readonly errorCode: 'ERR_RATE_LIMITED';
       readonly reason: string;
@@ -897,6 +904,7 @@ export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuota
         limit,
         windowSeconds,
         usedInWindow: usage.count,
+        oldestAt: usage.oldestAt,
       });
     }
   }
@@ -908,6 +916,7 @@ export function assertAccountWithinSendQuota(input: AssertAccountWithinSendQuota
         limit: distinctLimit,
         windowSeconds: 86400,
         usedInWindow: usage.distinctAliases,
+        oldestAt: usage.oldestClaimedAt,
       });
     }
   }
@@ -981,7 +990,7 @@ function isElevationExpired(grant: Pick<ElevationGrant, 'expiresAt'>, nowMs: num
 
 function isAliasCoveredByElevationGrant(
   grant: Pick<ElevationGrant, 'targetMode' | 'aliasIds'>,
-  alias: Pick<PolicyAliasRecord, 'id' | 'source'>,
+  alias: Pick<PolicyAliasRecord, 'id' | 'source' | 'alias'>,
   accountWriteScope?: AccountWriteScope | null,
 ): boolean {
   if (grant.targetMode === 'whitelist') {
@@ -992,6 +1001,7 @@ function isAliasCoveredByElevationGrant(
   }
   return (
     alias.source === 'auto' &&
+    !isHistoryAlias(alias.alias) &&
     normalizeAccountWriteScope(accountWriteScope ?? null) === 'known_chats'
   );
 }
@@ -1397,7 +1407,7 @@ function selectActiveElevationGrant(params: {
   readonly grants: readonly ElevationGrant[];
   readonly accountId: string;
   readonly tokenId: string;
-  readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source'>;
+  readonly alias?: Pick<PolicyAliasRecord, 'id' | 'source' | 'alias'>;
   readonly action: ElevationAction;
   readonly nowMs: number;
   readonly accountWriteScope?: AccountWriteScope | null;
@@ -1450,6 +1460,21 @@ function selectActiveElevationGrant(params: {
   return { found: false, matchedErrorCode: null };
 }
 
+function coversMandateAction(
+  mandate: Mandate,
+  accountId: string,
+  tokenId: string,
+  aliasId: string | undefined,
+  action: MandateAction,
+): boolean {
+  return (
+    mandate.accountId === accountId &&
+    mandate.tokenIds.includes(tokenId) &&
+    (aliasId === undefined || mandate.aliasIds.includes(aliasId)) &&
+    mandate.actions.includes(action)
+  );
+}
+
 function selectActiveMandate(params: {
   readonly mandates: readonly Mandate[];
   readonly accountId: string;
@@ -1487,12 +1512,8 @@ function selectActiveMandate(params: {
     return candidate;
   }
 
-  const matching = mandates.filter(
-    (m) =>
-      m.accountId === accountId &&
-      m.tokenIds.includes(tokenId) &&
-      (aliasId === undefined || m.aliasIds.includes(aliasId)) &&
-      m.actions.includes(action),
+  const matching = mandates.filter((m) =>
+    coversMandateAction(m, accountId, tokenId, aliasId, action),
   );
 
   if (matching.length === 0) {
@@ -1784,6 +1805,10 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     }
   }
 
+  if (isHistoryAlias(input.alias.alias) && matchedMandate === null && matchedElevationGrant === null) {
+    throw createOracleFreeWriteDeniedError();
+  }
+
   const tainted = isTokenEffectivelyTainted(input.token);
   // #7: L3/L4 tokens may auto-queue ONLY via a bound mandate (or L4 elevation grant);
   // policy.approvalDefault auto-queueing applies only to legacy (permissionTier === null) tokens.
@@ -1999,7 +2024,8 @@ export function evaluateMediaDownloadPolicy(
         (err.code === 'ERR_POLICY_DENIED' ||
           err.code === 'ERR_MANDATE_EXPIRED' ||
           err.code === 'ERR_MANDATE_REVOKED');
-      if (mandateMayFallThrough && input.account.readMode === 'all_except_blacklist') {
+      if (mandateMayFallThrough &&
+          (input.account.readMode === 'all_except_blacklist' || input.account.readMode === 'full')) {
         matchedMandate = null;
       } else {
         throw err;
@@ -2008,7 +2034,8 @@ export function evaluateMediaDownloadPolicy(
   } else if (
     profiles.includes('read-only') &&
     input.policy?.allowMediaDownload !== true &&
-    input.account.readMode !== 'all_except_blacklist'
+    input.account.readMode !== 'all_except_blacklist' &&
+    input.account.readMode !== 'full'
   ) {
     throw new GatewayError(
       'ERR_POLICY_DENIED',
@@ -2034,8 +2061,9 @@ function failReeval(errorCode: ErrorCode, reason: string): OutboxReevaluationRes
   };
 }
 
-function deferReevalRateLimited(reason?: string): OutboxReevaluationResult {
+function deferReevalRateLimited(reason?: string, retryAtMs?: number): OutboxReevaluationResult {
   return {
+    ...(retryAtMs !== undefined && Number.isFinite(retryAtMs) ? { retryAtMs } : {}),
     allowed: false,
     claimAction: 'skip',
     retryable: true,
@@ -2173,6 +2201,9 @@ export function reevaluateOutboxAuthorization(
   }
 
   const elevationGrantId = outbox.elevationGrantId ?? null;
+  if (isHistoryAlias(alias.alias) && outbox.mandateId === null && elevationGrantId === null) {
+    return failReeval('ERR_POLICY_DENIED', 'History alias requires an explicit mandate or grant');
+  }
   if (outbox.mandateId !== null && elevationGrantId !== null) {
     return failReeval(
       'ERR_POLICY_DENIED',
@@ -2318,6 +2349,31 @@ export function reevaluateOutboxAuthorization(
         'Open-path row no longer qualifies under current account axes',
       );
     }
+    // Open rows never reserved a mandate or grant budget. Rebinding here would skip that debit.
+    const candidates = input.openCandidates;
+    if (candidates === undefined) {
+      return failReeval('ERR_VALIDATION', 'Missing current authorization candidates for open row');
+    }
+    if (
+      candidates.mandates.some(
+        (m) =>
+          coversMandateAction(m, account.id, token.id, alias.id, outbox.action) &&
+          m.revokedAt === null &&
+          !isMandateExpired(m, nowMs),
+      ) ||
+      (token.permissionTier === 'L4' &&
+        selectActiveElevationGrant({
+          grants: candidates.elevationGrants,
+          accountId: account.id,
+          tokenId: token.id,
+          alias,
+          action: outbox.action,
+          nowMs,
+          accountWriteScope,
+        }).found)
+    ) {
+      return failReeval('ERR_POLICY_DENIED', 'Open row now covered by a mandate or elevation grant');
+    }
     if (token.readAliasIds != null && !token.readAliasIds.includes(alias.id)) {
       return failReeval(
         'ERR_POLICY_DENIED',
@@ -2358,8 +2414,12 @@ export function reevaluateOutboxAuthorization(
       });
     } catch (err) {
       if (err instanceof GatewayError && err.code === 'ERR_RATE_LIMITED') {
+        const { oldestAt, windowSeconds } = err.details ?? {};
         return deferReevalRateLimited(
           'Account send quota reached; deferring claim without cancelling',
+          typeof oldestAt === 'string' && typeof windowSeconds === 'number'
+            ? Date.parse(oldestAt) + windowSeconds * 1000
+            : undefined,
         );
       }
       if (err instanceof GatewayError) {

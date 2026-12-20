@@ -99,7 +99,7 @@ describe('schema v5 -> v6 migration fixture (open permission axes)', () => {
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(applied[5]?.name).toBe('v6_open_permission_axes');
 
       // Existing rows read back with the narrow defaults.
@@ -179,12 +179,58 @@ describe('schema v5 -> v6 migration fixture (open permission axes)', () => {
     const reopened = openDurableStore({ dbPath, blobsDir });
     try {
       expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7,
+        1, 2, 3, 4, 5, 6, 7, 8,
       ]);
       expect(reopened.accounts.getById('acc_v5')?.writeScope).toBe('mandate');
       expect(reopened.outbox.getById('obx_v5')?.authPath).toBeNull();
     } finally {
       reopened.close();
+    }
+  });
+});
+
+describe('schema v6 -> v7 full history', () => {
+  it('preserves existing modes, foreign keys and messages, and indexes earlier content once', () => {
+    const db = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+    try {
+      applyMigrations(db, MIGRATIONS.filter(m => m.version <= 6));
+      db.exec(`
+        INSERT INTO accounts (id, display_name, status, created_at, updated_at, read_mode)
+          VALUES ('acct_a', 'A', 'unbound', 'now', 'now', 'all_except_blacklist'),
+                 ('acct_b', 'B', 'unbound', 'now', 'now', 'whitelist');
+        INSERT INTO messages (id, account_id, alias_id, message_id, account_seq, direction,
+                              timestamp, fields_json, created_at)
+          VALUES ('m1', 'acct_a', 'als_a', 'msg_1', 1, 'inbound', 'now',
+                  '{"untrusted":true,"text":{"untrusted":true,"value":"earlier","truncated":false},"truncated":false}', 'now');
+      `);
+      expect(applyMigrations(db)).toEqual([7, 8]);
+      expect(applyMigrations(db)).toEqual([]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);
+      expect(db.prepare('SELECT read_mode FROM accounts ORDER BY id').all()).toEqual([
+        { read_mode: 'all_except_blacklist' }, { read_mode: 'whitelist' },
+      ]);
+      expect(db.prepare('SELECT history, full_only FROM messages').all()).toEqual([
+        { history: 0, full_only: 0 },
+      ]);
+      db.exec("UPDATE accounts SET read_mode = 'full' WHERE id = 'acct_a'");
+      expect(() => {
+        db.exec("UPDATE accounts SET read_mode = 'other'");
+      }).toThrow(/CHECK/);
+      expect(() => {
+        db.exec('UPDATE messages SET history = 2');
+      }).toThrow(/CHECK/);
+      db.exec('VACUUM');
+      const search = db.prepare(`
+        SELECT k.message_id FROM message_search_keys k
+        JOIN message_search ON message_search.rowid = k.id WHERE message_search MATCH ?
+      `);
+      expect(search.all('earlier')).toEqual([{ message_id: 'm1' }]);
+      db.exec("DELETE FROM accounts WHERE id = 'acct_a'");
+      expect(db.prepare('SELECT count(*) AS n FROM message_search').get()?.n).toBe(0);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      db.close();
     }
   });
 });

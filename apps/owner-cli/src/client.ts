@@ -63,6 +63,7 @@ export interface OwnerStepUpChallengeResponse {
   readonly summary?: string;
   readonly verifiedAt?: string | null;
   readonly verifiedAcr?: StepUpAcr | null;
+  readonly ownerNotified?: boolean;
 }
 
 export interface OwnerStepUpChallengeDetails {
@@ -329,6 +330,8 @@ export class OwnerSocketClient {
     extraHeaders: Record<string, string | number>,
     overrideBearerSecret?: string,
   ): RequestOptions {
+    // One approved import may span hours of serial history requests.
+    const timeout = method === 'POST' && reqPath === '/owner/chats/backfill-all' ? 0 : this.timeoutMs;
     if (this.bridgeEndpoint !== null) {
       const secret = overrideBearerSecret ?? this.bridgeSecret;
       if (secret === null) {
@@ -343,7 +346,7 @@ export class OwnerSocketClient {
         port: this.bridgeEndpoint.port,
         path: reqPath,
         method,
-        timeout: this.timeoutMs,
+        timeout,
         headers: {
           host: this.bridgeEndpoint.hostHeader,
           authorization: `Bearer ${secret}`,
@@ -356,7 +359,7 @@ export class OwnerSocketClient {
       socketPath: this.socketPath,
       path: reqPath,
       method,
-      timeout: this.timeoutMs,
+      timeout,
       headers: extraHeaders,
     };
   }
@@ -579,6 +582,7 @@ export class OwnerSocketClient {
     readonly mode?: 'factor' | 'oob_self_chat';
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly notifyOwner?: boolean;
   }): Promise<OwnerStepUpChallengeResponse> {
     return this.post<OwnerStepUpChallengeResponse>('/owner/stepup/challenges', input);
   }

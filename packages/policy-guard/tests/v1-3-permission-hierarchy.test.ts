@@ -1124,6 +1124,7 @@ describe('V1.3 R11: Batch Step-Up ACR Constraints', () => {
     // Every R11 restricted operation rejected under mfa, allowed under phishing_resistant
     const restrictedOps: readonly BatchStepUpOperation[] = [
       { op: 'elevation:grant', params: { accountId: 'acc_1', tokenId: 'tok_1' } },
+      { op: 'outbox:send', params: { action: 'send:text', accountId: 'acc_1', aliasId: 'al_1' } },
       { op: 'token:issue', params: { name: 't3', permissionTier: 'L3' } },
       { op: 'token:issue', params: { name: 't4', permissionTier: 'L4' } },
       { op: 'token:issue', params: { name: 't_legacy' } },

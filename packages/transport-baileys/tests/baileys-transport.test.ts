@@ -353,8 +353,10 @@ describe('BaileysAccountTransport', () => {
     expect(cfg).toBeDefined();
     expect(cfg?.version).toEqual([2, 3000, 1020000000]);
     expect(cfg?.agent).toBeInstanceOf(HttpsProxyAgent);
-    expect(cfg?.fetchAgent).toBeInstanceOf(ProxyAgent);
-    expect(typeof (cfg?.fetchAgent as unknown as { dispatch?: unknown }).dispatch).toBe('function');
+    // Baileys uploads media with https.request, which only accepts a Node agent.
+    expect(cfg?.fetchAgent).toBeInstanceOf(HttpsProxyAgent);
+    // Native fetch (downloads, version lookup) needs the undici dispatcher.
+    expect(cfg?.options?.dispatcher).toBeInstanceOf(ProxyAgent);
     expect(cfg?.generateHighQualityLinkPreview).toBe(false);
     expect(cfg?.syncFullHistory).toBe(false);
     expect(cfg?.markOnlineOnConnect).toBe(false);
@@ -1096,7 +1098,70 @@ describe('BaileysAccountTransport', () => {
     expect((await download('reverse', lid)).sha256).toBe(sha256Hex(Buffer.from(pn)));
   });
 
-  it('verifies SHA-256 on blobStream upload, downloads media on demand via fetchAgent, and handles best-effort menu replies', async () => {
+  it('reports a failed media upload as ERR_MEDIA_UPLOAD_FAILED and leaves text send errors unchanged', async () => {
+    const authDir = await makeTempDir();
+    const fakeSocket = createFakeSocket();
+    const logLines: string[] = [];
+    const logger = pino(
+      { level: 'trace' },
+      new Writable({
+        write(chunk: Buffer, _encoding, cb) {
+          logLines.push(chunk.toString('utf8'));
+          cb();
+        },
+      }),
+    );
+
+    const transport = await BaileysAccountTransport.create({
+      authDir,
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      logger,
+      socketFactory: () => fakeSocket.socket,
+      generateMessage: () => Promise.reject(new Error('Media upload failed on all hosts')),
+    });
+    transports.push(transport);
+    await transport.connect();
+    fakeSocket.emit('connection.update', { connection: 'open' });
+
+    const bytes = Buffer.from('fake-attachment-bytes');
+    const mediaResult = await transport.sendMedia({
+      outboxId: 'out-upload-fail',
+      messageId: 'MSG-UPLOAD-FAIL',
+      recipientJid: '15551234567@s.whatsapp.net',
+      blobStream: streamFromChunks([bytes]),
+      sha256: sha256Hex(bytes),
+      mimeType: 'application/pdf',
+      fileName: 'secret-name.pdf',
+      sizeBytes: bytes.byteLength,
+    });
+    expect(mediaResult).toEqual({ outcome: 'failed_prewrite', errorCode: 'ERR_MEDIA_UPLOAD_FAILED' });
+    expect(fakeSocket.relayed).toHaveLength(0);
+
+    const warnings = logLines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.level === 40 && entry.outboxId === 'out-upload-fail');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      errorName: 'Error',
+      errorMessage: 'Media upload failed on all hosts',
+    });
+    const warningText = JSON.stringify(warnings[0]);
+    expect(warningText).not.toContain('15551234567');
+    expect(warningText).not.toContain('secret-name');
+    expect(warningText).not.toContain('stack');
+
+    // Text sends keep the previous fallback code.
+    const textResult = await transport.sendText({
+      outboxId: 'out-text-fail',
+      messageId: 'MSG-TEXT-FAIL',
+      recipientJid: '15551234567@s.whatsapp.net',
+      text: 'hello',
+    });
+    expect(textResult).toEqual({ outcome: 'failed_prewrite', errorCode: 'ERR_TRANSPORT_DISCONNECTED' });
+  });
+
+  it('verifies SHA-256 on blobStream upload, downloads media on demand via fetchDispatcher, and handles best-effort menu replies', async () => {
     const authDir = await makeTempDir();
     const fakeSocket = createFakeSocket();
     const fakeGen = makeFakeGenerateMessage();
@@ -1229,7 +1294,7 @@ describe('BaileysAccountTransport', () => {
       expect(inboundEv.payload.fields.untrusted).toBe(true);
     }
 
-    // 5. On-demand downloadMedia enforces maxBytes and uses fetchAgent dispatcher
+    // 5. On-demand downloadMedia enforces maxBytes and uses fetchDispatcher
     await expect(
       transport.downloadMedia({
         messageId: 'IN-MEDIA-1',
@@ -1247,7 +1312,7 @@ describe('BaileysAccountTransport', () => {
     expect(downloadCalls).toHaveLength(1);
     expect(
       (downloadCalls[0]?.options.options as unknown as { dispatcher?: unknown }).dispatcher,
-    ).toBe(transport.getProxyAgents().fetchAgent);
+    ).toBe(transport.getProxyAgents().fetchDispatcher);
     expect(downloaded.mimeType).toBe('application/pdf');
     expect(downloaded.fileName).toBe('report\u200B.pdf');
     expect(downloaded.sizeBytes).toBe(22);
@@ -2069,7 +2134,7 @@ describe('BaileysAccountTransport', () => {
     expect(predicate({ syncType: proto.Message.HistorySyncType.ON_DEMAND })).toBe(false);
 
     // 3. Fetch sends the ms timestamp + message key through Baileys.
-    const fetchPromise = transport.fetchHistory(request);
+    const fetchPromise = transport.fetchHistory({ ...request, includeOldest: true });
     expect(fakeSocket.fetchMessageHistoryCalls).toEqual([
       {
         count: 25,
@@ -2103,16 +2168,28 @@ describe('BaileysAccountTransport', () => {
         {
           key: { id: 'HIST-2', remoteJid: '1001001@lid', remoteJidAlt: requestedJid, fromMe: true },
           message: { conversation: 'older outbound' },
+          messageTimestamp: 1_695_000_000,
         },
       ],
       syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
     });
 
-    await expect(fetchPromise).resolves.toEqual({ received: 2, timedOut: false });
+    await expect(fetchPromise).resolves.toEqual({
+      received: 2, timedOut: false,
+      oldest: { messageId: 'HIST-1', fromMe: false, timestampMs: 1_690_000_000_000 },
+    });
     const emittedIds = events.flatMap((event) =>
       event.event === 'inboundMessage' ? [event.payload.messageId] : [],
     );
     expect(emittedIds).toEqual(['HIST-1', 'HIST-2']);
+    expect(events.every(event => event.event !== 'inboundMessage' || event.payload.history)).toBe(true);
+
+    const emptyPage = transport.fetchHistory({ ...request, includeOldest: true });
+    fakeSocket.emit('messaging-history.set', {
+      chats: [{ id: requestedJid }], contacts: [], messages: [],
+      syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+    });
+    await expect(emptyPage).resolves.toEqual({ received: 0, timedOut: false });
 
     // 6. Unsolicited ON_DEMAND after the fetch settled is ignored by the listener.
     fakeSocket.emit('messaging-history.set', {
@@ -3309,6 +3386,52 @@ describe('BaileysAccountTransport', () => {
       fallback: 'wa_send_text',
     });
     expect(fakeSocket.relayed).toHaveLength(0);
+  });
+
+  it('refreshes group subjects once per socket and ignores a late snapshot after disconnect', async () => {
+    const fake = createFakeSocket();
+    const events: TransportPushEvent[] = [];
+    const group: GroupMetadata = {
+      id: '120363000000000020@g.us',
+      owner: undefined,
+      subject: 'Group\u202E Info',
+      participants: [{ id: '15550009999@s.whatsapp.net', admin: null }],
+    };
+    const fetchGroups = vi.fn(async () => {
+      await Promise.resolve();
+      fake.emit('groups.update', [group]);
+      return { [group.id]: group };
+    });
+    fake.socket.groupFetchAllParticipating = fetchGroups;
+    const transport = await BaileysAccountTransport.create({
+      authDir: await makeTempDir(),
+      proxyUrl: 'http://127.0.0.1:3128',
+      fetchWaWebVersion: offlineWaVersionFetch,
+      socketFactory: () => fake.socket,
+    });
+    transports.push(transport);
+    transport.onEvent((ev) => events.push(ev));
+    await transport.connect();
+    expect(fetchGroups).not.toHaveBeenCalled();
+    fake.emit('connection.update', { connection: 'open' });
+    fake.emit('connection.update', { connection: 'open' });
+    await Promise.resolve();
+    expect(fetchGroups).toHaveBeenCalledTimes(1);
+    const snapshots = () => events.filter(e => e.event === 'knownChats').map(e => e.payload);
+    expect(snapshots()).toEqual([{ chats: [
+      { jid: group.id, chatType: 'group', displayName: 'Group Info' },
+    ] }]);
+    await transport.disconnect();
+    fake.emit('groups.update', [{ ...group, subject: 'Stale' }]);
+    expect(snapshots()).toHaveLength(1);
+
+    fetchGroups.mockRejectedValueOnce(new Error('Unavailable'));
+    await transport.connect();
+    fake.emit('connection.update', { connection: 'open' });
+    await Promise.resolve();
+    expect(fetchGroups).toHaveBeenCalledTimes(2);
+    expect(events.filter(e => e.event === 'connected')).toHaveLength(3);
+    expect(snapshots()).toHaveLength(1);
   });
 
   it('emits sanitized normalized knownChats metadata batches from chat, contact, group, and inbound events while keeping syncFullHistory: false', async () => {

@@ -83,6 +83,8 @@ WA_UID="$(id -u)" WA_GID="$(id -g)" \
 
 To enable additional isolated WhatsApp accounts, include `--profile slot-2` and/or `--profile slot-3`. Unbound slots stay idle and disconnected from WhatsApp until bound by `wa-owner account add`.
 
+**Passkey approval link by WhatsApp (optional):** set all three of `BROKER_APPROVAL_URL_BASE` (an `https:` URL without query, fragment or credentials), `BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID` (the connected account that sends) and `BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID` (the owner's own account; the message always goes to that account's own chat, and may be the same account as the sender). When all three are set, `wa-owner` passes `notifyOwner: true` when it creates a passkey challenge and the broker sends the approval link `<BROKER_APPROVAL_URL_BASE>/approve/<challengeId>` there. A partial set stops the broker at startup. `BROKER_STEPUP_CHALLENGE_TTL_SECONDS` (integer `60`-`3600`, default `300`) sets how long a passkey challenge lives; TOTP, passphrase and OOB challenges stay at 5 minutes.
+
 **Account-down owner alert (optional):** set `BROKER_ACCOUNT_DOWN_ALERT_ACCOUNT_ID` to the linked account that should receive owner self-chat alerts (for example `acct_personal`). When set, the broker sends one WhatsApp message to that account's own chat if another account stays disconnected/connecting/halted/unlinked past `BROKER_ACCOUNT_DOWN_ALERT_AFTER_MS` (default `600000`, 10 minutes), then one recovery message when it reconnects. Leave `BROKER_ACCOUNT_DOWN_ALERT_ACCOUNT_ID` empty to disable the feature. The alert account must be the owner's own account, because the messages name the other accounts, their ids and status.
 
 ### Step 3: Validate Host Isolation & Initialize Owner Step-Up

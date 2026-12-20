@@ -103,7 +103,7 @@ function signWebAuthnAssertion(
   };
 }
 
-describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regressions (R2-1..R2-16)', () => {
+describe('V1.3 Round C: Real Route-Level 26-Op R1 Per-Field Tamper Suite & Regressions (R2-1..R2-16)', () => {
   const harnesses: TestBrokerHarness[] = [];
   const tempDirs: string[] = [];
 
@@ -131,9 +131,9 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
   });
 
   // ==========================================================================
-  // R2-5 / R3-5: Non-Vacuous Schema-Driven 25-Op Route-Level Tamper Suite
+  // R2-5 / R3-5: Non-Vacuous Schema-Driven 26-Op Route-Level Tamper Suite
   // ==========================================================================
-  it('R3-5: verifies positive control + opHash delta + schema-driven per-field tamper rejection across ALL 25 STEP_UP_GATED_OPS and ALL 9 batchable ops', async () => {
+  it('R3-5: verifies positive control + opHash delta + schema-driven per-field tamper rejection across ALL 26 STEP_UP_GATED_OPS and ALL 9 batchable ops', async () => {
     const h = await setup({
       allowAcrFallback: true,
       factorChallengeRateLimitMax: 1000,
@@ -169,7 +169,7 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
       },
     });
 
-    // Schema completeness sanity: OWNER_GATED_ROUTE_BODY_SCHEMAS MUST match all 25 STEP_UP_GATED_OPS!
+    // Schema completeness sanity: OWNER_GATED_ROUTE_BODY_SCHEMAS MUST match all 26 STEP_UP_GATED_OPS!
     expect(Object.keys(OWNER_GATED_ROUTE_BODY_SCHEMAS).sort()).toEqual([...STEP_UP_GATED_OPS].sort());
     expect(Object.keys(BATCH_OPERATION_PARAM_SCHEMAS).sort()).toEqual(
       [...BATCH_STEP_UP_ALLOWED_OPS].sort(),
@@ -1535,6 +1535,34 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
     }
 
     // ------------------------------------------------------------------------
+    const previousMode = h.broker.store.accounts.getById('acct-1')?.readMode;
+    h.broker.store.accounts.update('acct-1', { readMode: 'full' });
+    const bulkBase = { accountId: 'acct-1', countPerChat: 5 };
+    const { baseRouteOpHash: bulkHash } = await assertPositiveControl({
+      op: 'chat:backfill-all',
+      challengeParams: bulkBase,
+      method: 'POST',
+      routePath: '/owner/chats/backfill-all',
+      body: bulkBase,
+    });
+    for (const [label, tamperedBody] of [
+      ['accountId', { ...bulkBase, accountId: 'acct-2' }],
+      ['countPerChat', { ...bulkBase, countPerChat: 6 }],
+      ['allAvailable', { accountId: 'acct-1', allAvailable: true }],
+    ] as const) {
+      await assertRouteTamperRejected({
+        op: 'chat:backfill-all',
+        baseRouteOpHash: bulkHash,
+        challengeParams: bulkBase,
+        method: 'POST',
+        routePath: '/owner/chats/backfill-all',
+        tamperedBody,
+        label,
+        schemaKeys: [label],
+      });
+    }
+    h.broker.store.accounts.update('acct-1', { readMode: previousMode });
+
     // 22. stepup:batch (positive control + top-level fields + ALL 9 batchable ops! R3-5)
     // ------------------------------------------------------------------------
     const batchBase = {
@@ -1593,7 +1621,7 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
       });
     }
 
-    // Per-op tamper verification for ALL 9 BATCH_STEP_UP_ALLOWED_OPS inside stepup:batch!
+    // Per-op tamper verification for ALL BATCH_STEP_UP_ALLOWED_OPS inside stepup:batch!
     const outboxBatch2 = h.broker.store.outbox.create({
       accountId: 'acct-1',
       aliasId: alias2Id,
@@ -1752,6 +1780,27 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
         baseOpParams: { outboxId: outbox2.id },
         mutatedOpParams: { outboxId: outboxBatch2.id },
       },
+      {
+        op: 'outbox:send',
+        baseOpParams: {
+          action: 'send:text',
+          accountId: 'acct-1',
+          aliasId: alias1Id,
+          recipientJid: '15551110001@s.whatsapp.net',
+          tokenId: tok1Id,
+          idempotencyKey: 'idem-tamper-send',
+          text: 'batch send a',
+        },
+        mutatedOpParams: {
+          action: 'send:text',
+          accountId: 'acct-1',
+          aliasId: alias1Id,
+          recipientJid: '15551110001@s.whatsapp.net',
+          tokenId: tok1Id,
+          idempotencyKey: 'idem-tamper-send',
+          text: 'batch send b',
+        },
+      },
     ];
 
     for (const bCase of batchPerOpCases) {
@@ -1803,10 +1852,10 @@ describe('V1.3 Round C: Real Route-Level 25-Op R1 Per-Field Tamper Suite & Regre
       label: 'accountId path',
     });
 
-    // Verify 100% coverage of all 25 STEP_UP_GATED_OPS (both positive control AND tamper)!
+    // Verify 100% coverage of all 26 STEP_UP_GATED_OPS (both positive control AND tamper)!
     expect([...testedOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
     expect([...positiveControlOps].sort()).toEqual([...STEP_UP_GATED_OPS].sort());
-    expect(testedOps.size).toBe(25);
+    expect(testedOps.size).toBe(26);
     expect([...testedBatchOps].sort()).toEqual([...BATCH_STEP_UP_ALLOWED_OPS].sort());
 
     // Schema-driven completeness check: assert EVERY security-relevant body key in every

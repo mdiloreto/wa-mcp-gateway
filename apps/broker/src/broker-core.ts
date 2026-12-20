@@ -2,6 +2,14 @@ import { statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import {
   AliasTypeSchema,
+  AUTO_ALIAS_PREFIX,
+  FULL_SYNC_ALIAS_PREFIX,
+  isFullSyncAlias,
+  isHistoryAlias,
+  OwnerBulkBackfillResponseSchema,
+  type OwnerBulkBackfillBody,
+  type OwnerBulkBackfillResponse,
+  AllowedMediaMimeTypeSchema,
   BATCH_STEP_UP_ALLOWED_OPS,
   BlacklistScopeSchema,
   ElevationActionSchema,
@@ -29,6 +37,8 @@ import {
   PERMISSION_TIER_RANK,
   QUOTED_MESSAGE_ID_REGEX,
   TokenScopeSchema,
+  WaSendMediaInputSchema,
+  WaSendTextInputSchema,
   agentDownloadByteCap,
   normalizeDownloadMime,
   canonicalSha256Hex,
@@ -90,6 +100,7 @@ import {
   type TokenIntrospectResponse,
   type TokenScope,
   type TokenWriteCeiling,
+  type TransportFetchHistoryAnchor,
   type TransportSendResult,
   type WaAccountsListOutput,
   type WaAliasesListOutput,
@@ -178,6 +189,7 @@ import {
 } from '@wa-mcp-gateway/policy-guard';
 import type { Logger } from 'pino';
 import { z } from 'zod';
+import type { ApprovalNotifier } from './approval-notice.js';
 import type { SlidingWindowRateLimiter } from './rate-limiter.js';
 import type { SlotEndpointInfo, SlotRpcServer, SlotSecurityViolation } from './slot-rpc-server.js';
 import type {
@@ -272,8 +284,26 @@ export interface BrokerCoreOptions {
   readonly logger: Logger;
   readonly backupsDir: string;
   readonly egress?: BrokerEgressHealth;
+  readonly approvalNotifier?: ApprovalNotifier;
+  /** Waits before each retry of a send proven not to have been written. Tests only. */
+  readonly outboxRetryDelaysMs?: readonly number[];
 }
 
+type PrewriteFailure = Extract<TransportSendResult, { outcome: 'failed_prewrite' }>;
+
+interface PendingOutboxRetry {
+  attempts: number;
+  dueAtMs: number;
+  lastOutcome: PrewriteFailure;
+  /** Where the first attempt went; a retry never goes anywhere else. */
+  recipientJid: string;
+}
+
+const OUTBOX_RETRY_DELAYS_MS: readonly number[] = [5_000, 20_000, 60_000];
+const OUTBOX_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ERR_TRANSPORT_DISCONNECTED',
+  'ERR_MEDIA_UPLOAD_FAILED',
+]);
 const DEFERRED_DISPATCH_FALLBACK_DELAY_MS = 250;
 const DEFERRED_DISPATCH_MIN_DELAY_MS = 50;
 const DEFERRED_DISPATCH_MAX_DELAY_MS = 60_000;
@@ -688,6 +718,33 @@ const BatchOutboxApproveParamsSchema = z.strictObject({
   outboxId: z.string().min(1),
 });
 
+// The signed parameters name the exact recipient and content, so the owner approval
+// recorded by `outbox:send` can never cover anything other than what was displayed.
+const BatchOutboxSendCommonShape = {
+  accountId: z.string().min(1),
+  aliasId: z.string().min(1),
+  recipientJid: z.string().min(1),
+  tokenId: z.string().min(1),
+  idempotencyKey: WaSendTextInputSchema.shape.idempotencyKey,
+};
+
+const BatchOutboxSendParamsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('send:text'),
+    ...BatchOutboxSendCommonShape,
+    text: WaSendTextInputSchema.shape.text,
+  }),
+  z.strictObject({
+    action: z.literal('send:media'),
+    ...BatchOutboxSendCommonShape,
+    mediaRef: WaSendMediaInputSchema.shape.mediaRef,
+    mediaSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    mimeType: AllowedMediaMimeTypeSchema,
+    fileName: z.string().min(1).max(255),
+    caption: WaSendMediaInputSchema.shape.caption,
+  }),
+]);
+
 export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'alias:add': BatchAliasAddParamsSchema,
   'alias:update': BatchAliasUpdateParamsSchema,
@@ -698,6 +755,7 @@ export const BATCH_OPERATION_PARAM_SCHEMAS = Object.freeze({
   'mandate:renew': BatchMandateRenewParamsSchema,
   'elevation:grant': BatchElevationGrantParamsSchema,
   'outbox:approve': BatchOutboxApproveParamsSchema,
+  'outbox:send': BatchOutboxSendParamsSchema,
 });
 
 const PN_USER_DIGITS_REGEX = /^[1-9]\d{6,14}$/;
@@ -837,13 +895,21 @@ export class BrokerCore {
   public readonly logger: Logger;
   public readonly backupsDir: string;
   private readonly egress: BrokerEgressHealth | undefined;
+  private readonly approvalNotifier: ApprovalNotifier | undefined;
 
   private readonly linkSubscribers = new Map<string, Set<(ev: AccountLinkStreamEvent) => void>>();
+  private readonly activeBulkBackfills = new Map<string, {
+    account: AccountRecord;
+    aliasId?: string;
+  }>();
   private readonly lastAutoAliasCapWarnAt = new Map<string, number>();
   private dispatchRunning = false;
   private dispatchPending = false;
   private deferredDispatchTimer: ReturnType<typeof setTimeout> | null = null;
   private deferredDispatchDueAtMs: number | null = null;
+  private readonly outboxRetryDelaysMs: readonly number[];
+  private readonly pendingOutboxRetries = new Map<string, PendingOutboxRetry>();
+  private readonly outboxRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private stopped = false;
 
   public constructor(options: BrokerCoreOptions) {
@@ -854,11 +920,22 @@ export class BrokerCore {
     this.logger = options.logger;
     this.backupsDir = options.backupsDir;
     this.egress = options.egress;
+    this.approvalNotifier = options.approvalNotifier;
+    this.outboxRetryDelaysMs = options.outboxRetryDelaysMs ?? OUTBOX_RETRY_DELAYS_MS;
   }
 
   public stop(): void {
     this.stopped = true;
     this.clearDeferredDispatchTimer();
+    for (const timer of this.outboxRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.outboxRetryTimers.clear();
+    // A retry that never started was proven unsent, so close it here instead of leaving
+    // the row `claimed` for the next start to mark `uncertain`.
+    for (const outboxId of [...this.pendingOutboxRetries.keys()]) {
+      this.endPendingOutboxRetry(outboxId);
+    }
   }
 
   private isStopped(): boolean {
@@ -990,6 +1067,19 @@ export class BrokerCore {
           return;
         }
 
+        const history = event.payload.history === true;
+        const bulk = history ? this.activeBulkBackfills.get(authenticatedSlotId) : undefined;
+        if (bulk) {
+          const target = this.store.aliases.resolveByJids(account.id, [
+            event.payload.remoteJid, event.payload.remoteJidAlt,
+          ]);
+          if (account.readMode !== 'full' || account.id !== bulk.account.id ||
+              account.pnJid !== bulk.account.pnJid || account.lidJid !== bulk.account.lidJid ||
+              target.status !== 'matched' || target.alias.id !== bulk.aliasId) {
+            return;
+          }
+        }
+
         // R4: Learn any observed PN <-> LID correspondence into global `jid_pairs`.
         this.recordObservedJidPair(
           account.id,
@@ -1055,13 +1145,14 @@ export class BrokerCore {
         }
 
         // Layer 2: Resolve chat alias, deterministically merging auto/owner conflicts (M2/R6)
-        // or creating an HMAC auto-alias when `readMode === 'all_except_blacklist'` (C2/C5/H4/M3/R13).
+        // or creating an HMAC auto-alias in an open read mode (C2/C5/H4/M3/R13).
         const alias = this.resolveOrCreateInboundChatAlias(account, event.payload);
         if (alias === null) {
           return;
         }
-        // #24 (C2.2): Never store owner phone-typed `fromMe` messages into auto-aliased chats.
-        if (event.payload.fromMe && alias.source === 'auto') {
+        const ownerOnAuto = event.payload.fromMe && alias.source === 'auto';
+        if ((ownerOnAuto || isFullSyncAlias(alias.alias)) &&
+            (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled)) {
           return;
         }
 
@@ -1129,6 +1220,8 @@ export class BrokerCore {
           aliasId: alias.id,
           messageId: event.payload.messageId,
           direction: event.payload.fromMe ? 'outbound' : 'inbound',
+          history,
+          fullOnly: ownerOnAuto || (history && account.readMode === 'full'),
           origin,
           ...(participantAliasId !== undefined ? { participantAliasId } : {}),
           ...(normalizedParticipantJid !== undefined
@@ -1279,6 +1372,7 @@ export class BrokerCore {
           return;
         }
         this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'transport', authenticatedSlotId);
+        this.syncKnownChatAliases(updated);
         this.store.audit.append({
           severity: 'info',
           eventType: 'account_connected',
@@ -1307,6 +1401,7 @@ export class BrokerCore {
             selfIdentities,
             event.timestamp,
           );
+          this.syncKnownChatAliases(account, event.payload.chats);
         } catch (err) {
           this.logger.warn(
             {
@@ -1386,7 +1481,8 @@ export class BrokerCore {
     const ownerAliases = aliases.filter((a) => a.source === 'owner');
     const autoAliases = aliases.filter((a) => a.source === 'auto');
 
-    if (ownerAliases.length >= 2) {
+    // Never inherit a different alias's permissions through an observed JID pair.
+    if (ownerAliases.length >= 2 || aliases.some((a) => isHistoryAlias(a.alias))) {
       return null;
     }
 
@@ -1474,6 +1570,66 @@ export class BrokerCore {
     });
   }
 
+  private canCreateAutoAlias(account: AccountRecord): boolean {
+    const autoCount = this.store.aliases.countAutoByAccount(account.id);
+    if (autoCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'account_cap', {
+        autoAliasCount: autoCount,
+        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
+      });
+      return false;
+    }
+    const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
+    const hourlyCount = this.store.aliases.countAutoCreatedSince(account.id, oneHourAgoIso);
+    if (hourlyCount >= MAX_AUTO_ALIASES_PER_HOUR) {
+      this.emitAutoAliasCapWarnOnce(account.id, 'hourly_cap', {
+        hourlyAutoAliasCount: hourlyCount,
+        hourlyAutoAliasCap: MAX_AUTO_ALIASES_PER_HOUR,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private syncKnownChatAliases(
+    account: AccountRecord,
+    chats?: readonly { readonly jid: string }[],
+  ): number {
+    if (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled) {
+      return 0;
+    }
+    let skipped = 0;
+    for (const chat of chats ?? this.store.knownChats.listByAccount(account.id)) {
+      if (!isAutoAliasAllowedJid(chat.jid)) {
+        skipped++;
+        continue;
+      }
+      const related = this.store.jidPairs.resolveRelatedJids(account.id, [chat.jid]);
+      if (
+        related.some(jid => isSelfChatTarget(jid, account)) ||
+        this.store.blacklists.hasActiveMatchByJids(account.id, [chat.jid], 'read', null)
+      ) {
+        skipped++;
+        continue;
+      }
+      const [alt, extra] = related.filter(jid => jid !== normalizeJid(chat.jid));
+      if (extra !== undefined) {
+        skipped++;
+        continue;
+      }
+      const alias = this.resolveOrCreateInboundChatAlias(account, {
+        messageId: 'known-chat',
+        remoteJid: chat.jid,
+        remoteJidAlt: alt,
+        fromMe: false,
+      }, true);
+      if (alias === null) {
+        skipped++;
+      }
+    }
+    return skipped;
+  }
+
   private resolveOrCreateInboundChatAlias(
     account: AccountRecord,
     payload: {
@@ -1481,16 +1637,28 @@ export class BrokerCore {
       readonly remoteJid: string;
       readonly remoteJidAlt?: string;
       readonly fromMe: boolean;
+      readonly history?: boolean;
     },
+    knownChat = false,
   ): AliasRecord | null {
     const chatResolution = this.store.aliases.resolveByJids(account.id, [
       payload.remoteJid,
       payload.remoteJidAlt,
     ]);
     if (chatResolution.status === 'matched') {
-      return chatResolution.alias;
+      if (!isFullSyncAlias(chatResolution.alias.alias) || account.readMode !== 'all_except_blacklist') {
+        return chatResolution.alias;
+      }
+      if (knownChat || payload.history || payload.fromMe ||
+          this.store.messages.hasStoredMessage(account.id, payload.messageId) ||
+          this.store.blacklists.resolveExcludedAliasIds(account.id, null, 'read').has(chatResolution.alias.id)) {
+        return null;
+      }
     }
     if (chatResolution.status === 'conflict') {
+      if (knownChat) {
+        return null;
+      }
       const merged = this.resolveAliasConflict(account.id, chatResolution.aliases);
       if (merged !== null) {
         return merged;
@@ -1506,12 +1674,12 @@ export class BrokerCore {
       return null;
     }
 
-    // `not_found` -> evaluate Layer 2 auto-alias eligibility & fail-closed guards (C2, C5, H4, M3, R13).
+    // Live activation after a downgrade must pass the same guards as new discovery.
     const eligibility = isAccountAutoAliasEligible(account);
     if (!eligibility.enabled) {
       return null;
     }
-    if (payload.fromMe) {
+    if (payload.fromMe && account.readMode !== 'full') {
       return null;
     }
     if (!isAutoAliasAllowedJid(payload.remoteJid)) {
@@ -1531,23 +1699,18 @@ export class BrokerCore {
       return null;
     }
 
-    // M3: Per-account and rolling hourly DoS caps.
-    const autoCount = this.store.aliases.countAutoByAccount(account.id);
-    if (autoCount >= MAX_AUTO_ALIASES_PER_ACCOUNT) {
-      this.emitAutoAliasCapWarnOnce(account.id, 'account_cap', {
-        autoAliasCount: autoCount,
-        autoAliasCap: MAX_AUTO_ALIASES_PER_ACCOUNT,
-      });
+    const syncOnly = knownChat || payload.fromMe;
+    if (!knownChat && !this.canCreateAutoAlias(account)) {
       return null;
     }
-    const oneHourAgoIso = new Date(Date.now() - 3_600_000).toISOString();
-    const hourlyCount = this.store.aliases.countAutoCreatedSince(account.id, oneHourAgoIso);
-    if (hourlyCount >= MAX_AUTO_ALIASES_PER_HOUR) {
-      this.emitAutoAliasCapWarnOnce(account.id, 'hourly_cap', {
-        hourlyAutoAliasCount: hourlyCount,
-        hourlyAutoAliasCap: MAX_AUTO_ALIASES_PER_HOUR,
-      });
-      return null;
+
+    if (chatResolution.status === 'matched') {
+      try {
+        return this.store.aliases.activateFullSyncAlias(chatResolution.alias.id);
+      } catch {
+        this.logger.warn({ accountId: account.id }, 'Failed to activate history alias for live reads');
+        return null;
+      }
     }
 
     const normalizedRemote = normalizeJid(payload.remoteJid);
@@ -1571,8 +1734,11 @@ export class BrokerCore {
     const brokerHmacKey = this.store.brokerKeys.getOrCreateKey(AUTO_ALIAS_HMAC_KEY_NAME);
 
     // R13: Deterministic HMAC auto-alias naming with 12 -> 16 -> 24 hex collision fallback.
-    for (const hexLength of AUTO_ALIAS_HEX_LENGTH_FALLBACKS) {
-      const candidateName = computeAutoAliasName(brokerHmacKey, account.id, primaryJid, hexLength);
+    for (const hexLength of syncOnly ? [12] : AUTO_ALIAS_HEX_LENGTH_FALLBACKS) {
+      const autoName = computeAutoAliasName(brokerHmacKey, account.id, primaryJid, hexLength);
+      const candidateName = syncOnly
+        ? FULL_SYNC_ALIAS_PREFIX + autoName.slice(AUTO_ALIAS_PREFIX.length)
+        : autoName;
       if (this.store.aliases.getByName(account.id, candidateName) !== null) {
         continue;
       }
@@ -1725,6 +1891,20 @@ export class BrokerCore {
       alias,
       policy: policy !== null ? { profiles: policy.profiles, approvalDefault: policy.approvalDefault } : null,
       mandate,
+      ...(item.authPath === 'open'
+        ? {
+            openCandidates: {
+              mandates: this.store.mandates.listByAccount(item.accountId),
+              elevationGrants: token?.permissionTier === 'L4'
+                ? this.store.elevations.list({
+                    accountId: item.accountId,
+                    tokenId: item.tokenId,
+                    includeInactive: true,
+                  })
+                : [],
+            },
+          }
+        : {}),
       ...(mandateRateUsedInWindow !== undefined ? { mandateRateUsedInWindow } : {}),
       elevationGrant,
       ...(elevationRateUsedInWindow !== undefined ? { elevationRateUsedInWindow } : {}),
@@ -1738,6 +1918,7 @@ export class BrokerCore {
         return {
           allowed: false,
           defer: true,
+          ...(result.retryAtMs !== undefined ? { retryAtMs: result.retryAtMs } : {}),
           errorCode: result.errorCode,
           reason: result.reason,
         };
@@ -1820,6 +2001,7 @@ export class BrokerCore {
         const queuedItems = this.store.outbox.list({ status: 'queued' });
         const queuedAccountIds = new Set<string>(queuedItems.map((item) => item.accountId));
         const skippedRateLimitedIds = new Set<string>();
+        const quotaRetries = new Map<string, number>();
 
         for (const accountId of queuedAccountIds) {
           if (this.isStopped()) {
@@ -1833,7 +2015,15 @@ export class BrokerCore {
           while (!this.isStopped()) {
             const claimResult = this.store.outbox.claimNext({
               accountId,
-              reevaluate: (row) => this.reevaluateOutboxRow('claim', row),
+              reevaluate: (row) => {
+                const result = this.reevaluateOutboxRow('claim', row);
+                if (!result.allowed && result.retryAtMs !== undefined) {
+                  quotaRetries.set(row.id, result.retryAtMs);
+                } else {
+                  quotaRetries.delete(row.id);
+                }
+                return result;
+              },
             });
 
             for (const cancelled of claimResult.cancelled) {
@@ -1880,40 +2070,27 @@ export class BrokerCore {
               continue;
             }
 
-            // Single-shot dispatch with ZERO retries!
+            // A send is retried only when it is proven that nothing reached WhatsApp:
+            // the transport answered `failed_prewrite` with a transient code, and before
+            // each new attempt the slot has no record of the outbox id. Every other
+            // outcome, including `uncertain` and RPC errors, is final after one attempt.
             const outcome = await this.dispatchClaimedOnce(
               account.slotId,
               claimed,
               messageId,
               alias,
             );
-            const updated = this.store.outbox.recordDispatchOutcome(claimed.id, outcome);
-
-            this.store.audit.append({
-              severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
-              eventType: `outbox_${updated.status}`,
-              actorType: 'broker',
-              actorId: 'broker',
-              accountId: updated.accountId,
-              aliasId: updated.aliasId,
-              outboxId: updated.id,
-              mandateId: updated.mandateId,
-              metadata: {
-                action: updated.action,
-                status: updated.status,
-                messageId: updated.messageId,
-                ...(updated.errorCode !== undefined ? { errorCode: updated.errorCode } : {}),
-                ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
-                  ? { fallback: outcome.fallback }
-                  : {}),
-              },
-            });
+            this.settleDispatchAttempt(claimed, 1, outcome, alias.jid);
           }
         }
 
         if (skippedRateLimitedIds.size > 0 && !this.isStopped()) {
-          this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds);
+          this.scheduleDeferredDispatchForSkipped(skippedRateLimitedIds, quotaRetries);
         }
+
+        // Last in the pass: the first claim above must stay synchronous, because the send
+        // response reports the messageId that the claim assigns.
+        processed += await this.dispatchDueOutboxRetries();
       } while (this.hasPendingDispatch() && !this.isStopped());
     } finally {
       this.dispatchRunning = false;
@@ -1922,13 +2099,248 @@ export class BrokerCore {
     return processed;
   }
 
-  private scheduleDeferredDispatchForSkipped(skippedOutboxIds: Iterable<string>): void {
+  private recordOutboxOutcome(
+    item: OutboxRecord,
+    outcome: TransportSendResult,
+    auditErrorCode?: string,
+  ): void {
+    const updated = this.store.outbox.recordDispatchOutcome(item.id, outcome);
+
+    this.store.audit.append({
+      severity: outcome.outcome === 'uncertain' ? 'warn' : 'info',
+      eventType: `outbox_${updated.status}`,
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: updated.accountId,
+      aliasId: updated.aliasId,
+      outboxId: updated.id,
+      mandateId: updated.mandateId,
+      metadata: {
+        action: updated.action,
+        status: updated.status,
+        messageId: updated.messageId,
+        ...(auditErrorCode !== undefined
+          ? { errorCode: auditErrorCode }
+          : updated.errorCode !== undefined
+            ? { errorCode: updated.errorCode }
+            : {}),
+        ...(outcome.outcome === 'failed_prewrite' && outcome.fallback !== undefined
+          ? { fallback: outcome.fallback }
+          : {}),
+      },
+    });
+  }
+
+  /**
+   * Records the outcome of the `attempts`-th attempt, or keeps the row `claimed` and
+   * schedules the next one. The budget is refunded once, when the outcome is recorded.
+   */
+  private settleDispatchAttempt(
+    item: OutboxRecord,
+    attempts: number,
+    outcome: TransportSendResult,
+    recipientJid: string,
+  ): void {
+    const delayMs = this.outboxRetryDelaysMs[attempts - 1];
+    if (
+      outcome.outcome !== 'failed_prewrite' ||
+      !OUTBOX_RETRYABLE_ERROR_CODES.has(outcome.errorCode) ||
+      delayMs === undefined ||
+      this.isStopped()
+    ) {
+      this.pendingOutboxRetries.delete(item.id);
+      this.recordOutboxOutcome(item, outcome);
+      return;
+    }
+
+    const state: PendingOutboxRetry = {
+      attempts,
+      dueAtMs: Date.now() + delayMs,
+      lastOutcome: outcome,
+      recipientJid,
+    };
+    this.pendingOutboxRetries.set(item.id, state);
+    this.store.audit.append({
+      severity: 'info',
+      eventType: 'outbox_retry_scheduled',
+      actorType: 'broker',
+      actorId: 'broker',
+      accountId: item.accountId,
+      aliasId: item.aliasId,
+      outboxId: item.id,
+      mandateId: item.mandateId,
+      metadata: {
+        action: item.action,
+        attempt: attempts,
+        delayMs,
+        errorCode: outcome.errorCode,
+      },
+    });
+
+    const timer = setTimeout(() => {
+      this.outboxRetryTimers.delete(item.id);
+      // Timers can fire a hair before Date.now() reaches the due time.
+      state.dueAtMs = Math.min(state.dueAtMs, Date.now());
+      this.triggerOutboxDispatch();
+    }, delayMs);
+    timer.unref();
+    this.outboxRetryTimers.set(item.id, timer);
+  }
+
+  private forgetOutboxRetry(outboxId: string): void {
+    const timer = this.outboxRetryTimers.get(outboxId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.outboxRetryTimers.delete(outboxId);
+    }
+    this.pendingOutboxRetries.delete(outboxId);
+  }
+
+  /**
+   * Drops a waiting retry and records its last outcome as final. Used when the retry
+   * must not run any more: an orderly stop, or the owner or agent asking to cancel.
+   * A failure is logged so that it never blocks the caller or the other retries.
+   */
+  private endPendingOutboxRetry(outboxId: string): void {
+    const state = this.pendingOutboxRetries.get(outboxId);
+    this.forgetOutboxRetry(outboxId);
+    if (state === undefined) {
+      return;
+    }
+    try {
+      const row = this.store.outbox.getById(outboxId);
+      if (row?.status === 'claimed') {
+        this.recordOutboxOutcome(row, state.lastOutcome);
+      }
+    } catch (err) {
+      this.logger.error(
+        { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+        'Closing a pending outbox retry failed',
+      );
+    }
+  }
+
+  private async dispatchDueOutboxRetries(): Promise<number> {
+    let handled = 0;
+    const nowMs = Date.now();
+    const dueIds = [...this.pendingOutboxRetries]
+      .filter(([, state]) => state.dueAtMs <= nowMs)
+      .map(([outboxId]) => outboxId);
+
+    for (const outboxId of dueIds) {
+      if (this.isStopped()) {
+        break;
+      }
+      const state = this.pendingOutboxRetries.get(outboxId);
+      if (state === undefined) {
+        continue;
+      }
+      // Own the retry while it runs so that nothing else can pick it up.
+      this.forgetOutboxRetry(outboxId);
+      handled += 1;
+      try {
+        await this.runOutboxRetry(outboxId, state);
+      } catch (err) {
+        // The row stays `claimed`; startup recovery resolves it.
+        this.logger.error(
+          { outboxId, err: err instanceof Error ? err.message : 'unknown' },
+          'Outbox retry failed',
+        );
+      }
+    }
+    return handled;
+  }
+
+  private async runOutboxRetry(outboxId: string, state: PendingOutboxRetry): Promise<void> {
+    // A receipt or a recovery may have moved the row while it waited.
+    const row = this.store.outbox.getById(outboxId);
+    if (row?.status !== 'claimed' || row.messageId === null) {
+      return;
+    }
+    const messageId = row.messageId;
+    const consumeAttempt = (): void => {
+      this.settleDispatchAttempt(row, state.attempts + 1, state.lastOutcome, state.recipientJid);
+    };
+
+    const slotId = this.store.accounts.getById(row.accountId)?.slotId;
+    if (!slotId || !this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+
+    let seen: boolean;
+    try {
+      seen = (await this.slotRpc.queryOutboxSeen(slotId, outboxId)).seen;
+    } catch {
+      seen = true;
+    }
+    if (seen) {
+      this.recordOutboxOutcome(row, state.lastOutcome);
+      return;
+    }
+    if (this.isStopped()) {
+      return;
+    }
+
+    // Authorization is judged after the query, with nothing awaited before the send, so
+    // that a revocation during the query is seen.
+    const current = this.store.outbox.getById(outboxId);
+    if (current?.status !== 'claimed' || current.messageId !== messageId) {
+      return;
+    }
+    if (!this.slotRpc.isSlotOnline(slotId)) {
+      consumeAttempt();
+      return;
+    }
+    const reeval = this.reevaluateOutboxRow('claim', current);
+    if (!reeval.allowed && reeval.defer !== true) {
+      this.recordOutboxOutcome(current, state.lastOutcome, reeval.errorCode);
+      return;
+    }
+    if (!reeval.allowed) {
+      consumeAttempt();
+      return;
+    }
+    const alias = this.store.aliases.getById(current.aliasId);
+    if (alias === null) {
+      this.recordOutboxOutcome(current, { outcome: 'failed_prewrite', errorCode: 'ERR_NOT_FOUND' });
+      return;
+    }
+    if (alias.jid !== state.recipientJid) {
+      this.recordOutboxOutcome(current, state.lastOutcome, 'ERR_POLICY_DENIED');
+      return;
+    }
+
+    const outcome = await this.dispatchClaimedOnce(slotId, current, messageId, alias);
+    this.settleDispatchAttempt(current, state.attempts + 1, outcome, state.recipientJid);
+  }
+
+  private windowRetryDelay(expiresAtMs: number, nowMs: number): number {
+    return Math.min(
+      DEFERRED_DISPATCH_MAX_DELAY_MS,
+      Math.max(
+        DEFERRED_DISPATCH_MIN_DELAY_MS,
+        expiresAtMs - nowMs + DEFERRED_DISPATCH_WINDOW_CUSHION_MS,
+      ),
+    );
+  }
+
+  private scheduleDeferredDispatchForSkipped(
+    skippedOutboxIds: Iterable<string>,
+    quotaRetries: ReadonlyMap<string, number>,
+  ): void {
     const nowMs = Date.now();
     let earliestDelayMs: number | null = null;
 
     for (const outboxId of skippedOutboxIds) {
       const item = this.store.outbox.getById(outboxId);
       if (item?.status !== 'queued') {
+        continue;
+      }
+      const quotaRetry = quotaRetries.get(outboxId);
+      if (quotaRetry !== undefined) {
+        const delay = this.windowRetryDelay(quotaRetry, nowMs);
+        earliestDelayMs = Math.min(earliestDelayMs ?? delay, delay);
         continue;
       }
       let periodSeconds: number;
@@ -1969,13 +2381,7 @@ export class BrokerCore {
         continue;
       }
       const expiresAtMs = oldestMs + periodSeconds * 1000;
-      const candidateDelay = Math.min(
-        DEFERRED_DISPATCH_MAX_DELAY_MS,
-        Math.max(
-          DEFERRED_DISPATCH_MIN_DELAY_MS,
-          expiresAtMs - nowMs + DEFERRED_DISPATCH_WINDOW_CUSHION_MS,
-        ),
-      );
+      const candidateDelay = this.windowRetryDelay(expiresAtMs, nowMs);
       earliestDelayMs =
         earliestDelayMs === null ? candidateDelay : Math.min(earliestDelayMs, candidateDelay);
     }
@@ -2102,7 +2508,7 @@ export class BrokerCore {
   private computeAutoAliasState(account: AccountRecord): AutoAliasState {
     const autoAliasCount = this.store.aliases.countAutoByAccount(account.id);
     const eligibility = isAccountAutoAliasEligible(account);
-    if (account.readMode !== 'all_except_blacklist') {
+    if (account.readMode !== 'all_except_blacklist' && account.readMode !== 'full') {
       return {
         enabled: false,
         disabledReason: null,
@@ -2180,14 +2586,26 @@ export class BrokerCore {
     return this.stepUp.bootstrapInit(input);
   }
 
-  public ownerCreateStepUpChallenge(input: {
+  public async ownerCreateStepUpChallenge(input: {
     readonly operation: StepUpGatedOp;
     readonly params: unknown;
     readonly mode?: StepUpChallengeMode;
     readonly factorId?: string;
     readonly accountId?: string;
+    readonly notifyOwner?: boolean;
   }): Promise<StepUpChallengeResponse> {
-    return this.stepUp.createChallenge(input);
+    const { notifyOwner, ...challengeInput } = input;
+    const challenge = await this.stepUp.createChallenge(challengeInput);
+    if (notifyOwner !== true) {
+      return challenge;
+    }
+    // Only a passkey challenge in factor mode carries a link the owner can approve.
+    const ownerNotified =
+      this.approvalNotifier !== undefined &&
+      challenge.mode === 'factor' &&
+      challenge.factorType === 'passkey' &&
+      (await this.approvalNotifier.notify(challenge));
+    return { ...challenge, ownerNotified };
   }
 
   public ownerGetStepUpChallengeDetails(challengeId: string): StepUpChallengeDetailsView {
@@ -2348,8 +2766,11 @@ export class BrokerCore {
 
     const existingBeforeStepUp = this.store.accounts.getById(input.accountId);
 
+    const narrowingFromFull =
+      existingBeforeStepUp?.readMode === 'full' && normalizedReadMode === 'all_except_blacklist';
     const isWideningOrDestructive =
-      normalizedReadMode === 'all_except_blacklist' ||
+      normalizedReadMode === 'full' ||
+      (normalizedReadMode === 'all_except_blacklist' && !narrowingFromFull) ||
       input.allowUnresolvedLidAutoAlias === true ||
       input.purgeAutoAliases === true ||
       (normalizedRole !== undefined && normalizedRole !== existingBeforeStepUp?.role);
@@ -2358,7 +2779,7 @@ export class BrokerCore {
       !isWideningOrDestructive &&
       normalizedDisplayName === undefined &&
       normalizedRole === undefined &&
-      (normalizedReadMode === 'whitelist' || input.allowUnresolvedLidAutoAlias === false);
+      (normalizedReadMode === 'whitelist' || narrowingFromFull || input.allowUnresolvedLidAutoAlias === false);
 
     // Axis fields are compared against the stored account (never the client's claim). With no
     // axis field present the decision is exactly the pre-existing one. With axis fields, the
@@ -2443,6 +2864,9 @@ export class BrokerCore {
             ? { allowUnresolvedLidAutoAlias: input.allowUnresolvedLidAutoAlias }
             : {}),
         });
+        if (!input.purgeAutoAliases && (normalizedReadMode === 'full' || input.allowUnresolvedLidAutoAlias === true)) {
+          this.syncKnownChatAliases(nextAccount);
+        }
         let deletedAliases = 0;
         let deletedMessages = 0;
         if (input.purgeAutoAliases === true) {
@@ -2692,36 +3116,15 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', `Alias '${alias}' not found on account '${account.id}'`);
     }
 
-    const oldest = this.store.messages.getOldestForAlias(account.id, aliasRecord.id);
-    let anchor: { messageId: string; fromMe: boolean; timestampMs: number };
-    let anchorKind: 'stored' | 'synthetic';
-    if (oldest !== null) {
-      const parsedTs = Date.parse(oldest.timestamp);
-      anchor = {
-        messageId: oldest.messageId,
-        fromMe: oldest.direction === 'outbound',
-        timestampMs: Number.isFinite(parsedTs) && parsedTs >= 0 ? parsedTs : Date.now(),
-      };
-      anchorKind = 'stored';
-    } else {
-      // No stored message exists to anchor on. A synthetic key is best-effort: whether the
-      // phone honours it is being verified live, so this branch stays deliberately small.
-      anchor = {
-        messageId: randomBytes(10).toString('hex').toUpperCase(),
-        fromMe: true,
-        timestampMs: Date.now(),
-      };
-      anchorKind = 'synthetic';
+    if (this.activeBulkBackfills.has(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_UNAVAILABLE', 'History import already running');
     }
-
-    const { received, timedOut } = await this.slotRpc.fetchHistory(account.slotId, {
-      remoteJid: aliasRecord.jid,
-      ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
-        ? { altJids: aliasRecord.altJids.slice(0, 16) }
-        : {}),
-      count,
-      anchor,
-    });
+    if (isFullSyncAlias(aliasRecord.alias) && account.readMode !== 'full') {
+      throw new GatewayError('ERR_POLICY_DENIED', 'History alias requires full read mode');
+    }
+    const oldest = this.store.messages.getOldestForAlias(account.id, aliasRecord.id);
+    const { received, timedOut, anchorKind } =
+      await this.fetchHistoryPage(account.slotId, aliasRecord, oldest && this.historyAnchor(oldest), count);
 
     this.store.audit.append({
       severity: 'info',
@@ -2747,6 +3150,203 @@ export class BrokerCore {
       anchor: anchorKind,
       timedOut,
     });
+  }
+
+  private historyAnchor(record: StoredMessageRecord) {
+    const timestampMs = Date.parse(record.timestamp);
+    return {
+      messageId: record.messageId,
+      fromMe: record.direction === 'outbound',
+      timestampMs: Number.isFinite(timestampMs) && timestampMs >= 0 ? timestampMs : Date.now(),
+    };
+  }
+
+  private async fetchHistoryPage(
+    slotId: string,
+    aliasRecord: AliasRecord,
+    anchor: TransportFetchHistoryAnchor | null,
+    count: number,
+    includeOldest = false,
+  ) {
+    const result = await this.slotRpc.fetchHistory(slotId, {
+      remoteJid: aliasRecord.jid,
+      ...(aliasRecord.altJids && aliasRecord.altJids.length > 0
+        ? { altJids: aliasRecord.altJids.slice(0, 16) }
+        : {}),
+      count,
+      ...(includeOldest ? { includeOldest: true } : {}),
+      anchor: anchor ?? {
+        messageId: randomBytes(10).toString('hex').toUpperCase(),
+        fromMe: true,
+        timestampMs: Date.now(),
+      },
+    });
+
+    return { ...result, anchorKind: anchor === null ? 'synthetic' : 'stored' };
+  }
+
+  private requireFullHistoryAccount(accountId: string, original?: AccountRecord) {
+    const account = this.store.accounts.getById(accountId);
+    if (account === null) {
+      throw new GatewayError('ERR_NOT_FOUND', 'History account not found');
+    }
+    if (account.readMode !== 'full' || !isAccountAutoAliasEligible(account).enabled ||
+        (original && (original.slotId !== account.slotId || original.pnJid !== account.pnJid ||
+          original.lidJid !== account.lidJid))) {
+      throw new GatewayError('ERR_POLICY_DENIED', 'History import requires the same full-read account and both self identities');
+    }
+    if (account.slotId === null || !isAccountLinkedForGroupCreate(account)) {
+      throw new GatewayError('ERR_ACCOUNT_NOT_LINKED', 'Link the account before importing history');
+    }
+    if (!this.slotRpc.isSlotOnline(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_OFFLINE', 'History transport is offline');
+    }
+    return { ...account, slotId: account.slotId };
+  }
+
+  public async backfillAllChats(input: OwnerBulkBackfillBody): Promise<OwnerBulkBackfillResponse> {
+    const accountId = input.accountId;
+    const countPerChat = input.countPerChat ?? MAX_CHAT_BACKFILL_COUNT;
+    const params = input.allAvailable
+      ? { accountId, allAvailable: true }
+      : { accountId, countPerChat };
+    this.stepUp.verifyOperationStepUp({
+      operation: 'chat:backfill-all',
+      params,
+      stepUp: input.stepUp,
+    });
+    const account = this.requireFullHistoryAccount(accountId);
+    if (this.activeBulkBackfills.has(account.slotId)) {
+      throw new GatewayError('ERR_SLOT_UNAVAILABLE', 'History import already running');
+    }
+    this.activeBulkBackfills.set(account.slotId, { account });
+    try {
+      const skipped = this.syncKnownChatAliases(account);
+      const aliases = this.store.aliases.listByAccount(accountId);
+      const summary = {
+        accountId, chats: aliases.length, received: 0, timedOut: 0, failed: 0, incomplete: 0, skipped,
+      };
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'chat_history_import_started',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: { ...params, chats: aliases.length },
+      });
+      for (const target of aliases) {
+        let remaining = input.allAvailable ? Infinity : countPerChat;
+        let received = 0;
+        let outcome: 'complete' | 'skipped' | 'timedOut' | 'failed' | 'incomplete' = 'complete';
+        let initialFailure: 'timedOut' | 'failed' | undefined;
+        // A stored cursor alone would skip gaps and owner messages from before full mode.
+        const start = input.allAvailable ? null : this.store.messages.getOldestForAlias(accountId, target.id);
+        let anchor = start && this.historyAnchor(start);
+        const seen = new Set<string>();
+        while (remaining > 0) {
+          const current = this.requireFullHistoryAccount(accountId, account);
+          const alias = this.store.aliases.getById(target.id);
+          if (alias?.accountId !== accountId || alias.jid !== target.jid ||
+              this.store.blacklists.resolveExcludedAliasIds(accountId, null, 'read').has(alias.id)) {
+            outcome = 'skipped';
+            break;
+          }
+          const jids = [alias.jid, ...(alias.altJids ?? [])];
+          const related = this.store.jidPairs.resolveRelatedJids(accountId, jids);
+          if (jids.some(jid => !isAutoAliasAllowedJid(jid)) ||
+              related.some(jid => isSelfChatTarget(jid, current)) ||
+              this.store.blacklists.hasActiveMatchByJids(accountId, jids, 'read', null)) {
+            outcome = 'skipped';
+            break;
+          }
+
+          this.activeBulkBackfills.set(account.slotId, { account, aliasId: alias.id });
+          let page;
+          try {
+            page = await this.fetchHistoryPage(
+              current.slotId, alias, anchor, Math.min(remaining, MAX_CHAT_BACKFILL_COUNT), true,
+            );
+          } catch (error) {
+            if (!isGatewayError(error)) {
+              throw error;
+            }
+            outcome = 'failed';
+          }
+          this.requireFullHistoryAccount(accountId, account);
+          received += page?.received ?? 0;
+          remaining -= page?.received ?? 0;
+          if (page?.incomplete) {
+            outcome = 'incomplete';
+          }
+          if (anchor === null && input.allAvailable && !page?.received) {
+            // Some phones require a real key. Retry once, reporting the possible gap.
+            const [latest] = this.store.messages.list({
+              accountId, aliasId: alias.id, order: 'backward', limit: 1,
+            }).messages;
+            if (latest) {
+              initialFailure = page === undefined ? 'failed' : page.timedOut ? 'timedOut' : undefined;
+              anchor = this.historyAnchor(latest);
+              outcome = 'incomplete';
+              continue;
+            }
+          }
+          if (page === undefined) {
+            break;
+          }
+          if (page.timedOut) {
+            outcome = 'timedOut';
+            break;
+          }
+          if (page.received === 0 || remaining === 0) {
+            break;
+          }
+          const next = page.oldest;
+          if (anchor) {
+            seen.add(anchor.messageId);
+          }
+          if (!next || seen.has(next.messageId) || (anchor && next.timestampMs > anchor.timestampMs)) {
+            outcome = 'incomplete';
+            break;
+          }
+          anchor = next;
+        }
+        outcome = initialFailure ?? outcome;
+        if (outcome !== 'complete') {
+          summary[outcome]++;
+        }
+        summary.received += received;
+        this.store.audit.append({
+          severity: outcome === 'complete' ? 'info' : 'warn',
+          eventType: 'chat_history_import_progress',
+          actorType: 'owner',
+          actorId: 'owner',
+          accountId,
+          aliasId: target.id,
+          metadata: { received, outcome },
+        });
+      }
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'chat_history_import_finished',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: summary,
+      });
+      return OwnerBulkBackfillResponseSchema.parse(summary);
+    } catch (error) {
+      this.store.audit.append({
+        severity: 'warn',
+        eventType: 'chat_history_import_interrupted',
+        actorType: 'owner',
+        actorId: 'owner',
+        accountId,
+        metadata: { reason: isGatewayError(error) ? error.code : 'unexpected' },
+      });
+      throw error;
+    } finally {
+      this.activeBulkBackfills.delete(account.slotId);
+    }
   }
 
   public ownerListAccounts(): {
@@ -2797,6 +3397,7 @@ export class BrokerCore {
     );
 
     this.auditPurgedSelfChatAutoAliases(updated.id, purgedAutoAliases, 'owner', 'owner');
+    this.syncKnownChatAliases(updated);
     this.store.audit.append({
       severity: 'info',
       eventType: 'account_identity_updated',
@@ -4480,7 +5081,95 @@ export class BrokerCore {
     };
   }
 
+  /**
+   * Batch-only: creates the outbox row through the agent send path (same policy, blacklist,
+   * quota, secret scan and grant/mandate checks) and records the owner approval in one step.
+   * Dispatch is left to the caller so it can run after the batch transaction commits.
+   */
+  private sendApprovedOutboxForBatch(
+    p: z.infer<typeof BatchOutboxSendParamsSchema>,
+  ): { readonly view: OwnerOutboxView; readonly shouldDispatch: boolean } {
+    const token = this.store.tokens.getById(p.tokenId);
+    if (token === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Token '${p.tokenId}' not found`);
+    }
+    const alias = this.store.aliases.getById(p.aliasId);
+    if (alias?.accountId !== p.accountId || alias.jid !== normalizeJid(p.recipientJid)) {
+      throw new GatewayError(
+        'ERR_POLICY_DENIED',
+        'Alias does not match the signed account and recipient',
+        { aliasId: p.aliasId },
+      );
+    }
+
+    let sent: WaSendTextOutput | WaSendMediaOutput;
+    if (p.action === 'send:text') {
+      sent = this.agentSendText(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          text: p.text,
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    } else {
+      const staged = this.resolveStagedMediaRef(token.id, p.accountId, p.mediaRef);
+      if (
+        staged.sha256 !== p.mediaSha256 ||
+        staged.mimeType !== p.mimeType ||
+        staged.fileName !== p.fileName
+      ) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'Staged media does not match the signed sha256, mimeType and fileName',
+          { field: 'mediaRef' },
+        );
+      }
+      sent = this.agentSendMedia(
+        token,
+        {
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          mediaRef: p.mediaRef,
+          ...(p.caption !== undefined ? { caption: p.caption } : {}),
+          idempotencyKey: p.idempotencyKey,
+        },
+        { deferDispatch: true },
+      );
+    }
+
+    // A signature must never approve or resend something that was already handled.
+    if (sent.replayed) {
+      throw new GatewayError(
+        'ERR_IDEMPOTENCY_CONFLICT',
+        `Idempotency key '${p.idempotencyKey}' was already used`,
+        { outboxId: sent.outboxId },
+      );
+    }
+
+    const row = this.store.outbox.getById(sent.outboxId);
+    if (row === null) {
+      throw new GatewayError('ERR_NOT_FOUND', `Outbox item '${sent.outboxId}' not found`);
+    }
+    if (row.status !== 'pending_approval') {
+      return { view: toOwnerOutboxView(row), shouldDispatch: row.status === 'queued' };
+    }
+    const approved = this.approveOutboxNoStepUp(row.id);
+    if (approved.view.status === 'cancelled') {
+      throw new GatewayError(
+        approved.view.errorCode ?? 'ERR_POLICY_DENIED',
+        approved.view.cancelReason ?? 'Outbox approval was cancelled by policy re-evaluation',
+        { outboxId: row.id },
+      );
+    }
+    return approved;
+  }
+
   public ownerRejectOutbox(outboxId: string): OwnerOutboxView {
+    // A claimed row cannot be rejected, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const rejected = this.store.outbox.reject(outboxId);
     this.store.audit.append({
       severity: 'info',
@@ -4622,6 +5311,11 @@ export class BrokerCore {
           parsedOps.push({ op: entry.op, parsedParams: parsed });
           break;
         }
+        case 'outbox:send': {
+          const parsed = BatchOutboxSendParamsSchema.parse(entry.params);
+          parsedOps.push({ op: entry.op, parsedParams: parsed });
+          break;
+        }
       }
     }
 
@@ -4671,9 +5365,6 @@ export class BrokerCore {
       if (input.batchId === undefined) {
         return;
       }
-      if (isGatewayError(err) && err.code === 'ERR_IDEMPOTENCY_CONFLICT') {
-        return;
-      }
       if (this.store.stepUp.getBatchExecution(input.batchId) !== null) {
         return;
       }
@@ -4721,6 +5412,26 @@ export class BrokerCore {
       assertBatchAllowedForAcr(input.operations, verified.achievedAcr, {
         resolvedMandateRenewals,
       });
+      // The secret scan audit event must outlive a rollback of the batch transaction, so the
+      // scan runs here as well as inside the send path.
+      for (const entry of parsedOps) {
+        if (entry.op !== 'outbox:send') {
+          continue;
+        }
+        const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+        this.checkOutboundSecretsWithAudit({
+          tokenId: p.tokenId,
+          accountId: p.accountId,
+          aliasId: p.aliasId,
+          fields:
+            p.action === 'send:text'
+              ? { text: p.text }
+              : {
+                  ...(p.caption !== undefined ? { caption: p.caption } : {}),
+                  fileName: p.fileName,
+                },
+        });
+      }
     } catch (err) {
       recordFailedBatchExecution(err);
       throw err;
@@ -4967,6 +5678,22 @@ export class BrokerCore {
               index: i,
               op: entry.op,
               resourceId: approved.view.outboxId,
+            });
+            break;
+          }
+          case 'outbox:send': {
+            const p = entry.parsedParams as z.infer<typeof BatchOutboxSendParamsSchema>;
+            const sent = this.sendApprovedOutboxForBatch(p);
+            if (sent.shouldDispatch) {
+              postCommitCallbacks.push(() => {
+                this.triggerOutboxDispatch();
+              });
+            }
+            opResults.push({ index: i, op: entry.op, result: { item: sent.view } });
+            sanitizedSummaryItems.push({
+              index: i,
+              op: entry.op,
+              resourceId: sent.view.outboxId,
             });
             break;
           }
@@ -5231,7 +5958,8 @@ export class BrokerCore {
     if (excludedAliasIds.has(alias.id)) {
       return true;
     }
-    return account.readMode === 'whitelist' && alias.source === 'auto';
+    return (account.readMode === 'whitelist' && alias.source === 'auto') ||
+      (account.readMode !== 'full' && isFullSyncAlias(alias.alias));
   }
 
   public agentListAliases(
@@ -5245,13 +5973,10 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
     const visibleAliases = this.store.aliases
       .listByAccount(accountId)
-      .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+      .filter((a) => !this.isAliasHiddenFromAgentRead(account, excludedAliasIds, a));
 
     const authorizedAliasIds = resolveAuthorizedReadAliases(
       token,
@@ -5284,9 +6009,31 @@ export class BrokerCore {
       nextCursor = null;
     }
 
+    const names = new Map<string, string>();
+    if (account.readMode === 'full') {
+      for (const chat of this.store.knownChats.listByAccount(accountId)) {
+        const name = chat.displayName;
+        if (chat.registeredAliasId && !names.has(chat.registeredAliasId) &&
+            !name.includes('@') && !/^\+?[\d\s().-]+$/.test(name)) {
+          names.set(chat.registeredAliasId, name);
+        }
+      }
+    }
+    const aliases = filtered.map(alias => {
+      const name = names.get(alias.id);
+      return {
+        ...toAgentAlias(alias),
+        ...(name && canProjectParticipantAlias(token, alias.id)
+          ? { untrustedName: sanitizeUntrustedText(name, 256) }
+          : {}),
+      };
+    });
+    if (!token.tainted && aliases.some(alias => alias.untrustedName !== undefined)) {
+      this.store.tokens.markTainted(token.id);
+    }
     return {
       accountId,
-      aliases: filtered.map(toAgentAlias),
+      aliases,
       ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
@@ -5309,6 +6056,9 @@ export class BrokerCore {
     const { excludedAliasIds, excludedParticipantJids, hideAutoAliases } =
       this.getAgentReadExclusionContext(account, token.id);
 
+    if (account.readMode !== 'full' && (input.search !== undefined || input.order === 'backward')) {
+      throw createOracleFreeForbiddenError();
+    }
     const requestedAliasIds = resolveRequestedAliasFilter(input);
     // Validate every requested alias against token.readAliasIds BEFORE querying aliases or messages!
     if (requestedAliasIds !== undefined) {
@@ -5319,7 +6069,7 @@ export class BrokerCore {
     if (token.readAliasIds !== null) {
       const visibleAliases = this.store.aliases
         .listByAccount(input.accountId)
-        .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+        .filter((a) => !this.isAliasHiddenFromAgentRead(account, excludedAliasIds, a));
       effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
         token,
         input.accountId,
@@ -5334,20 +6084,6 @@ export class BrokerCore {
             }
           }
         }
-        if (effectiveAllowedAliasIds.length === 0) {
-          if (input.cursor !== undefined) {
-            decodeMessageCursor(input.cursor, input.accountId);
-          }
-          if (shouldTaintOnToolCall('wa_messages_list') && !token.tainted) {
-            this.store.tokens.markTainted(token.id);
-          }
-          return {
-            accountId: input.accountId,
-            messages: [],
-            nextCursor: input.cursor ?? null,
-            cursorExpired: false,
-          };
-        }
       }
     }
 
@@ -5357,6 +6093,8 @@ export class BrokerCore {
 
     const result = this.store.messages.list({
       accountId: input.accountId,
+      order: input.order,
+      search: input.search,
       ...(input.aliasId !== undefined ? { aliasId: input.aliasId } : {}),
       ...(input.aliasIds !== undefined ? { aliasIds: input.aliasIds } : {}),
       ...(effectiveAllowedAliasIds !== null ? { allowedAliasIds: effectiveAllowedAliasIds } : {}),
@@ -5373,10 +6111,9 @@ export class BrokerCore {
       accountId: input.accountId,
       messages: this.projectAgentMessages(
         token,
-        input.accountId,
+        account,
         result.messages,
         excludedAliasIds,
-        hideAutoAliases,
         excludedParticipantJids,
       ),
       nextCursor: result.nextCursor,
@@ -5433,7 +6170,7 @@ export class BrokerCore {
       if (freshToken.readAliasIds !== null) {
         const visibleAliases = this.store.aliases
           .listByAccount(input.accountId)
-          .filter((a) => !excludedAliasIds.has(a.id) && (!hideAutoAliases || a.source !== 'auto'));
+          .filter((a) => !this.isAliasHiddenFromAgentRead(freshAccount, excludedAliasIds, a));
         effectiveAllowedAliasIds = resolveAuthorizedReadAliases(
           freshToken,
           input.accountId,
@@ -5495,16 +6232,13 @@ export class BrokerCore {
       }
 
       const postExclusion = this.getAgentReadExclusionContext(postAccount, postToken.id);
-      const autoAliasIds = postExclusion.hideAutoAliases
-        ? new Set(
-            this.store.aliases
-              .listByAccount(input.accountId)
-              .filter((a) => a.source === 'auto')
-              .map((a) => a.id),
-          )
-        : null;
+      const autoAliasIds = this.hiddenAutoAliasIds(postAccount);
 
       const filteredMessages = result.messages.filter((m) => {
+        if (m.history || (postToken.readAliasIds !== null && !postToken.readAliasIds.includes(m.aliasId)) ||
+            this.store.messages.getByMessageId(input.accountId, m.messageId)?.seq !== m.seq) {
+          return false;
+        }
         if (postExclusion.excludedAliasIds.has(m.aliasId)) {
           return false;
         }
@@ -5542,10 +6276,9 @@ export class BrokerCore {
           accountId: result.accountId,
           messages: this.projectAgentMessages(
             postToken,
-            result.accountId,
+            postAccount,
             filteredMessages,
             postExclusion.excludedAliasIds,
-            postExclusion.hideAutoAliases,
             postExclusion.excludedParticipantJids,
           ),
           cursor: result.cursor,
@@ -5571,7 +6304,11 @@ export class BrokerCore {
     }
   }
 
-  public agentSendText(token: TokenRecord, input: WaSendTextInput): WaSendTextOutput {
+  public agentSendText(
+    token: TokenRecord,
+    input: WaSendTextInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendTextOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({ token, toolName: 'wa_send_text', accountId: input.accountId, account });
 
@@ -5694,7 +6431,7 @@ export class BrokerCore {
             : {}),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -5706,7 +6443,11 @@ export class BrokerCore {
     );
   }
 
-  public agentSendMedia(token: TokenRecord, input: WaSendMediaInput): WaSendMediaOutput {
+  public agentSendMedia(
+    token: TokenRecord,
+    input: WaSendMediaInput,
+    options?: { readonly deferDispatch?: boolean },
+  ): WaSendMediaOutput {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
@@ -5732,19 +6473,7 @@ export class BrokerCore {
       );
     }
 
-    // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
-    let mediaRefRecord;
-    try {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: token.id,
-        accountId: input.accountId,
-      });
-    } catch {
-      mediaRefRecord = this.store.mediaBlobs.getScopedRef(input.mediaRef, {
-        tokenId: 'owner',
-        accountId: input.accountId,
-      });
-    }
+    const mediaRefRecord = this.resolveStagedMediaRef(token.id, input.accountId, input.mediaRef);
 
     this.checkOutboundSecretsWithAudit({
       tokenId: token.id,
@@ -5852,7 +6581,7 @@ export class BrokerCore {
           ...sendAuthAuditMetadata(decision),
         },
       });
-      if (executed.response.status === 'queued') {
+      if (executed.response.status === 'queued' && options?.deferDispatch !== true) {
         this.triggerOutboxDispatch();
       }
     }
@@ -6007,20 +6736,14 @@ export class BrokerCore {
     account: AccountRecord,
     outboxId: string,
   ): OutboxRecord {
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
     const item = this.store.outbox.getById(outboxId, account.id);
     if (item === null) {
       assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
     const itemAlias = this.store.aliases.getById(item.aliasId);
-    if (
-      excludedAliasIds.has(item.aliasId) ||
-      (hideAutoAliases && itemAlias?.source === 'auto')
-    ) {
+    if (this.isAliasHiddenFromAgentRead(account, excludedAliasIds, itemAlias)) {
       // M4: Oracle-free parity — identical response as nonexistent outbox item.
       assertOutboxItemAccessible(token, null);
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
@@ -6071,6 +6794,8 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
+    // A claimed row cannot be cancelled, so a send waiting for its retry stops here first.
+    this.endPendingOutboxRetry(outboxId);
     const cancelled = this.store.outbox.cancel(outboxId, {
       accountId,
       cancelReason: 'agent_cancelled',
@@ -6102,18 +6827,8 @@ export class BrokerCore {
       throw new GatewayError('ERR_NOT_FOUND', 'Requested resource was not found');
     }
 
-    const { excludedAliasIds, hideAutoAliases } = this.getAgentReadExclusionContext(
-      account,
-      token.id,
-    );
-    const hiddenAutoAliasIds = hideAutoAliases
-      ? new Set(
-          this.store.aliases
-            .listByAccount(accountId)
-            .filter((a) => a.source === 'auto')
-            .map((a) => a.id),
-        )
-      : null;
+    const { excludedAliasIds } = this.getAgentReadExclusionContext(account, token.id);
+    const hiddenAutoAliasIds = this.hiddenAutoAliasIds(account);
 
     const isVisibleAliasId = (aliasId: string): boolean =>
       !excludedAliasIds.has(aliasId) && !hiddenAutoAliasIds?.has(aliasId);
@@ -6263,10 +6978,10 @@ export class BrokerCore {
     };
   }
 
-  public async agentDownloadMedia(
+  private authorizeMediaRead(
     token: TokenRecord,
     input: { readonly accountId: string; readonly messageId: string },
-  ): Promise<WaMediaDownloadOutput> {
+  ) {
     const account = this.store.accounts.getById(input.accountId);
     authorizeAgentToolCall({
       token,
@@ -6339,7 +7054,15 @@ export class BrokerCore {
     const maxBytes = message.direction === 'inbound'
       ? agentDownloadByteCap(message.media.mimeType)
       : MAX_AGENT_MEDIA_BYTES;
-    const downloaded = await this.slotRpc.downloadMedia(account.slotId, {
+    return { slotId: account.slotId, message, alias, maxBytes };
+  }
+
+  public async agentDownloadMedia(
+    token: TokenRecord,
+    input: { readonly accountId: string; readonly messageId: string },
+  ): Promise<WaMediaDownloadOutput> {
+    const { slotId, message, alias, maxBytes } = this.authorizeMediaRead(token, input);
+    const downloaded = await this.slotRpc.downloadMedia(slotId, {
       messageId: input.messageId,
       remoteJid: alias.jid,
       ...(alias.altJids && alias.altJids.length > 0
@@ -6348,6 +7071,15 @@ export class BrokerCore {
       fromMe: message.direction === 'outbound',
       maxBytes,
     });
+
+    const current = this.store.tokens.getById(token.id);
+    if (current === null) {
+      throw createOracleFreeForbiddenError();
+    }
+    const post = this.authorizeMediaRead(current, input);
+    if (post.slotId !== slotId || post.message.seq !== message.seq || post.alias.id !== alias.id) {
+      throw createOracleFreeForbiddenError();
+    }
 
     const validated = validateMediaBytes({
       bytes: downloaded.bytes,
@@ -6385,26 +7117,31 @@ export class BrokerCore {
     };
   }
 
+  private hiddenAutoAliasIds(account: AccountRecord): ReadonlySet<string> | null {
+    if (account.readMode === 'full') {
+      return null;
+    }
+    if (account.readMode === 'all_except_blacklist') {
+      return this.store.aliases.listFullSyncAliasIds(account.id);
+    }
+    return new Set(
+      this.store.aliases.listByAccount(account.id).filter((a) => a.source === 'auto').map((a) => a.id),
+    );
+  }
+
   private projectAgentMessages(
     token: TokenRecord,
-    accountId: string,
+    account: AccountRecord,
     records: readonly StoredMessageRecord[],
     excludedAliasIds?: ReadonlySet<string>,
-    hideAutoAliases = false,
     excludedParticipantJids?: ReadonlySet<string>,
   ): AgentMessage[] {
+    const accountId = account.id;
     if (records.length === 0) {
       return [];
     }
 
-    const hiddenAutoAliasIds = hideAutoAliases
-      ? new Set(
-          this.store.aliases
-            .listByAccount(accountId)
-            .filter((a) => a.source === 'auto')
-            .map((a) => a.id),
-        )
-      : null;
+    const hiddenAutoAliasIds = this.hiddenAutoAliasIds(account);
 
     const isParticipantHidden = (participantId: string): boolean =>
       Boolean(excludedAliasIds?.has(participantId)) || Boolean(hiddenAutoAliasIds?.has(participantId));
@@ -6484,6 +7221,7 @@ export class BrokerCore {
 
       return {
         messageId: record.messageId,
+        ...(record.history ? { history: true } : {}),
         accountId: record.accountId,
         aliasId: record.aliasId,
         direction: record.direction,
@@ -6535,7 +7273,7 @@ export class BrokerCore {
         new Date(nowMs - windowSeconds * 1000).toISOString(),
         {
           ...(opts?.targetAliasId !== undefined ? { targetAliasId: opts.targetAliasId } : {}),
-          ...(excludeOutboxId !== undefined ? { excludeOutboxId } : {}),
+          ...(excludeOutboxId !== undefined ? { excludeOutboxId, atClaim: true } : {}),
         },
       );
     };
@@ -6571,6 +7309,15 @@ export class BrokerCore {
       ...(messageId !== undefined ? { messageId } : {}),
       replayed,
     };
+  }
+
+  // Resolve mediaRef strictly bound to (tokenId, accountId) or owner origin for this account.
+  private resolveStagedMediaRef(tokenId: string, accountId: string, mediaRef: string) {
+    try {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId, accountId });
+    } catch {
+      return this.store.mediaBlobs.getScopedRef(mediaRef, { tokenId: 'owner', accountId });
+    }
   }
 
   private checkOutboundSecretsWithAudit(params: {

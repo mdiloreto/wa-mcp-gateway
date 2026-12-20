@@ -1072,6 +1072,43 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
       }
     });
 
+    it('forwards literal history searches and keeps untrusted names separate from alias display names', async () => {
+      fakeBroker.aliases.set('acct-a', [{
+        id: 'alias-a1', accountId: 'acct-a', alias: 'alice', type: 'dm',
+        displayName: 'Alice', allowlisted: true,
+        untrustedName: { value: 'Ali\u202ece', untrusted: true, truncated: false },
+      }]);
+      fakeBroker.messages.set('acct-a', [{
+        messageId: 'old-1', accountId: 'acct-a', aliasId: 'alias-a1',
+        direction: 'outbound', origin: 'device', history: true, untrusted: true,
+        timestamp: '2026-12-03T10:00:00Z', cursor: 'cur-1',
+        fields: sanitizeUntrustedInboundFields({ text: 'Café & tea' }),
+      }]);
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const aliases = await client.callTool({
+          name: 'wa_aliases_list', arguments: { accountId: 'acct-a' },
+        });
+        expect(aliases.structuredContent).toMatchObject({
+          aliases: [{ displayName: 'Alice', untrustedName: { value: 'Alice', untrusted: true } }],
+        });
+        const search = 'Café & tea';
+        const list = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a', order: 'backward', search, cursor: 'older' },
+        });
+        expect(list.structuredContent).toMatchObject({
+          messages: [{ history: true, messageId: 'old-1', untrusted: true }],
+        });
+        const query = new URLSearchParams(fakeBroker.stats.toolApiCalls.at(-1)?.query);
+        expect(query.get('order')).toBe('backward');
+        expect(query.get('search')).toBe(search);
+        expect(query.get('cursor')).toBe('older');
+      } finally {
+        await client.close();
+      }
+    });
+
     it('forwards aliasIds as repeated query params on GET /v1/messages and JSON body on POST /v1/messages/wait', async () => {
       fakeBroker.messages.set('acct-a', [
         {

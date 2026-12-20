@@ -291,6 +291,8 @@ export class HttpBrokerAgentClient implements BrokerAgentClient {
         accountId: input.accountId,
         aliasId: input.aliasId,
         aliasIds: input.aliasIds,
+        order: input.order,
+        search: input.search,
         cursor: input.cursor,
         limit: input.limit,
       }),
