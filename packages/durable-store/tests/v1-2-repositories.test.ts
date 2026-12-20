@@ -461,4 +461,68 @@ describe('V1.2 durable-store repositories (account role, menuOptions, known_chat
       store.close();
     }
   });
+
+  it('persists and re-parses the optional positive directText indicator on stored messages', () => {
+    const { store } = createTestStore();
+    try {
+      store.accounts.create({ id: 'acc_direct', displayName: 'Direct' });
+      const alias = store.aliases.create({
+        id: 'als_direct',
+        accountId: 'acc_direct',
+        alias: 'direct',
+        jid: '15550001111@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'Direct',
+      });
+
+      const directFields = {
+        ...sanitizeUntrustedInboundFields({ text: 'Direct hello' }),
+        directText: true as const,
+      };
+      const directOutcome = store.messages.append({
+        accountId: 'acc_direct',
+        aliasId: alias.id,
+        messageId: 'msg_direct_1',
+        direction: 'inbound',
+        timestamp: '2026-12-20T10:00:00.000Z',
+        fields: directFields,
+      });
+      expect(directOutcome.record.fields).toEqual(directFields);
+      expect(directOutcome.record.fields.directText).toBe(true);
+      expect(store.messages.getByMessageId('acc_direct', 'msg_direct_1')?.fields).toEqual(
+        directFields,
+      );
+      const listedDirect = store.messages
+        .list({ accountId: 'acc_direct' })
+        .messages.find((message) => message.messageId === 'msg_direct_1');
+      expect(listedDirect?.fields).toEqual(directFields);
+
+      const missingFields = sanitizeUntrustedInboundFields({ text: 'No indicator' });
+      store.messages.append({
+        accountId: 'acc_direct',
+        aliasId: alias.id,
+        messageId: 'msg_missing_1',
+        direction: 'inbound',
+        timestamp: '2026-12-20T10:01:00.000Z',
+        fields: missingFields,
+      });
+      const missing = store.messages.getByMessageId('acc_direct', 'msg_missing_1');
+      expect(missing?.fields).toEqual(missingFields);
+      expect('directText' in (missing?.fields ?? {})).toBe(false);
+
+      expect(() =>
+        store.messages.append({
+          accountId: 'acc_direct',
+          aliasId: alias.id,
+          messageId: 'msg_bad_direct_1',
+          direction: 'inbound',
+          timestamp: '2026-12-20T10:02:00.000Z',
+          fields: { ...missingFields, directText: false as unknown as true },
+        }),
+      ).toThrow();
+      expect(store.messages.getByMessageId('acc_direct', 'msg_bad_direct_1')).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });
