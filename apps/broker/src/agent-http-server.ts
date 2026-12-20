@@ -275,10 +275,26 @@ export class AgentHttpServer {
             { field: 'expiringWithinDays' },
           );
         }
+        const checkAliasId = url.searchParams.get('checkAliasId') ?? undefined;
+        const checkAction = url.searchParams.get('checkAction') ?? undefined;
+        const checkMandateId = url.searchParams.get('checkMandateId') ?? undefined;
+        const hasCheck =
+          checkAliasId !== undefined ||
+          checkAction !== undefined ||
+          checkMandateId !== undefined;
         const parsed = WaMandatesListInputSchema.parse({
           accountId: url.searchParams.get('accountId') ?? '',
+          ...(hasCheck
+            ? {
+                check: {
+                  ...(checkAliasId !== undefined ? { aliasId: checkAliasId } : {}),
+                  ...(checkAction !== undefined ? { action: checkAction } : {}),
+                  ...(checkMandateId !== undefined ? { mandateId: checkMandateId } : {}),
+                },
+              }
+            : {}),
         });
-        sendJson(res, 200, this.core.agentListMandates(token, parsed.accountId));
+        sendJson(res, 200, this.core.agentListMandates(token, parsed.accountId, parsed.check));
         return;
       }
 

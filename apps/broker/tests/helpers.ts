@@ -499,6 +499,25 @@ export interface HttpJsonResult {
   readonly body: unknown;
 }
 
+export async function agentHttpRequest(
+  baseUrl: string,
+  method: 'GET' | 'POST',
+  reqPath: string,
+  bearerToken: string,
+  body?: unknown,
+): Promise<HttpJsonResult> {
+  const res = await fetch(`${baseUrl}${reqPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${bearerToken}`,
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text.trim().length > 0 ? (JSON.parse(text) as unknown) : {} };
+}
+
 export function ownerUnixRequest(
   socketPath: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',

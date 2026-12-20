@@ -63,4 +63,28 @@ export class SlidingWindowRateLimiter {
   public reset(): void {
     this.buckets.clear();
   }
+
+  /**
+   * Read-only counterpart to `consume`: reports whether a request would be rate-limited
+   * without recording a new request or mutating buckets.
+   */
+  public wouldExceed(
+    key: string,
+    override?: { readonly maxRequests?: number; readonly windowMs?: number },
+  ): boolean {
+    const maxRequests = override?.maxRequests ?? this.defaultMaxRequests;
+    const windowMs = override?.windowMs ?? this.defaultWindowMs;
+    const cutoff = this.nowFn() - windowMs;
+    const timestamps = this.buckets.get(key);
+    if (timestamps === undefined) {
+      return false;
+    }
+    let activeCount = 0;
+    for (const timestamp of timestamps) {
+      if (timestamp > cutoff) {
+        activeCount += 1;
+      }
+    }
+    return activeCount >= maxRequests;
+  }
 }

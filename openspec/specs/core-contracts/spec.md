@@ -51,6 +51,17 @@ The `Mandate` DTO MUST define `id`, `version`, `accountId`, `tokenIds[]`, `alias
 - **THEN** schema validation fails with `ERR_VALIDATION`
 - **AND** valid `Mandate` DTOs expose `rateUsedInWindow: number | null` (`null` when `rateLimit` is `null`), `expiringSoon: false` for already-expired mandates, and `lowBudget` safely handling nullable `budgetTotal`
 
+### Requirement: Send preflight check contract
+`WaMandatesListInputSchema`/`WaMandatesListOutputSchema` MUST add optional strict `check`: input `{ aliasId, action: send:text|send:media|send:menu, mandateId? }` with no payload fields; output `{ decision: queued|pending_approval|denied, authPath?, approvalReason?, errorCode? }`. `GET /v1/mandates` carries optional `checkAliasId`, `checkAction`, `checkMandateId` query parameters; omitting them keeps existing responses.
+
+#### Scenario: Strict check schemas reject payload, unknown fields, and undeclared outcomes
+- **WHEN** a caller sends `text`, `caption`, an undeclared decision, an unknown auth path or error code, or another extra key inside `check`
+- **THEN** validation fails closed with `ERR_VALIDATION` while a valid check request and output round-trip unchanged
+
+#### Scenario: Agent HTTP mandates route carries check as optional query parameters
+- **WHEN** `mcp-server` forwards a `wa_mandates_list` check to the broker
+- **THEN** `GET /v1/mandates` receives optional `checkAliasId`, `checkAction`, and `checkMandateId` query parameters alongside `accountId`, and a request without them returns the backward-compatible response with no `check` field
+
 ### Requirement: Transport RPC framing and HMAC handshake contract
 `core-contracts` MUST define the Transport RPC protocol using length-prefixed JSON control frames capped at 1 MiB, 64 KiB chunked binary `blobStream` frames, an HMAC-SHA256 challenge-response handshake using each slot's unique secret, and typed command and server-push event DTOs.
 

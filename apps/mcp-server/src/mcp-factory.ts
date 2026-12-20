@@ -77,7 +77,7 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_mandates_list: {
     title: 'List Active Mandates',
     description:
-      'List token-bound mandates, permitted actions, remaining budgets, rolling rate limits, lifecycle signals, and approval modes for an authorized account.',
+      'List token-bound mandates, permitted actions, remaining budgets, rolling rate limits, lifecycle signals, and approval modes for an authorized account. Accepts optional payload-free advisory send preflight check {aliasId, action, mandateId?} using current policy, quota, mandates, and elevation grants without creating an outbox item or consuming budget.',
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   },
   wa_send_text: {
