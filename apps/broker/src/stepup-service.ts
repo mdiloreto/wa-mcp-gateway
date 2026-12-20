@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -38,12 +38,15 @@ import {
   computeWebAuthnPopChallenge,
   computeWebAuthnStepUpChallenge,
   createEnrollPassphraseCommitment,
+  decryptTotpSeed,
   derivePassphraseKey,
   deriveStepUpAcr,
+  encryptTotpSeed,
   generateBootstrapSecret,
   generateOobStepUpCode,
   generateTotpSecret,
   hashBootstrapSecret,
+  loadTotpMasterKey,
   parseAndValidatePasskeySpki,
   validatePasskeyRpId,
   verifyBootstrapSecretHash,
@@ -190,6 +193,7 @@ export interface BrokerStepUpServiceOptions {
   readonly slotRpc: SlotRpcServer;
   readonly logger: Logger;
   readonly bootstrapSecretFilePath: string;
+  readonly totpMasterKeyFilePath?: string;
   readonly maxAttempts?: number;
   readonly challengeTtlMs?: number;
   /** Lifetime of passkey challenges in factor mode; defaults to `challengeTtlMs`. */
@@ -269,7 +273,7 @@ export function sanitizeChallengeParamsForDisplay(
       hasPassphraseSecret = true;
       continue;
     }
-    if (key === 'secretBase32' || key === 'secretBase32Sha256') {
+    if (key === 'secretBase32' || key === 'secretBase32Sha256' || key === 'secretEnc') {
       hasTotpSecret = true;
       continue;
     }
@@ -656,8 +660,39 @@ function toPublicFactorView(record: StepUpFactorRecord): StepUpFactorPublicView 
   };
 }
 
-function parseTotpMetadata(metadata: Record<string, unknown>): TotpStoredMetadata {
-  const secretBase32 = typeof metadata.secretBase32 === 'string' ? metadata.secretBase32 : '';
+function parseTotpMetadata(
+  metadata: Record<string, unknown>,
+  factorId: string,
+  totpMasterKey: Buffer | null,
+): TotpStoredMetadata {
+  const hasSecretEnc =
+    Object.prototype.hasOwnProperty.call(metadata, 'secretEnc') &&
+    metadata.secretEnc !== undefined;
+  const hasLegacyPlaintext =
+    Object.prototype.hasOwnProperty.call(metadata, 'secretBase32') &&
+    metadata.secretBase32 !== undefined;
+  if (hasSecretEnc && hasLegacyPlaintext) {
+    throw new GatewayError('ERR_STEP_UP_INVALID', 'TOTP seed metadata is ambiguous');
+  }
+
+  let secretBase32: string;
+  if (hasSecretEnc) {
+    if (totpMasterKey === null) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'encrypted TOTP seed cannot be read without the master key',
+      );
+    }
+    if (typeof metadata.secretEnc !== 'string') {
+      throw new GatewayError('ERR_STEP_UP_INVALID', 'TOTP seed envelope is invalid', {
+        reason: 'seed_envelope_invalid',
+      });
+    }
+    secretBase32 = decryptTotpSeed(totpMasterKey, factorId, metadata.secretEnc);
+  } else {
+    secretBase32 = typeof metadata.secretBase32 === 'string' ? metadata.secretBase32 : '';
+  }
+
   const periodSeconds =
     typeof metadata.periodSeconds === 'number'
       ? metadata.periodSeconds
@@ -698,7 +733,11 @@ function parsePassphraseMetadata(metadata: Record<string, unknown>): PassphraseK
   };
 }
 
-function prepareNonPasskeyEnrollment(input: StepUpFactorEnrollmentInput): {
+function prepareNonPasskeyEnrollment(
+  input: StepUpFactorEnrollmentInput,
+  factorId: string,
+  totpMasterKey: Buffer | null,
+): {
   readonly metadata: Record<string, unknown>;
   readonly totpProvisioning?: { readonly secretBase32: string; readonly otpauthUri: string };
 } {
@@ -727,9 +766,14 @@ function prepareNonPasskeyEnrollment(input: StepUpFactorEnrollmentInput): {
       window: 0,
     });
 
+    const seedField =
+      totpMasterKey !== null
+        ? { secretEnc: encryptTotpSeed(totpMasterKey, factorId, secretBase32) }
+        : { secretBase32 };
+
     return {
       metadata: {
-        secretBase32,
+        ...seedField,
         periodSeconds,
         digits,
         window,
@@ -809,6 +853,7 @@ export class BrokerStepUpService {
   private readonly slotRpc: SlotRpcServer;
   private readonly logger: Logger;
   private readonly bootstrapSecretFilePath: string;
+  private readonly totpMasterKey: Buffer | null;
   private readonly maxAttempts: number;
   private readonly challengeTtlMs: number;
   private readonly passkeyChallengeTtlMs: number;
@@ -825,12 +870,17 @@ export class BrokerStepUpService {
   private startupFallbackAudited = false;
   private startupFallbackSelfChatNotified = false;
   private startupLocksResetExecuted = false;
+  private seedStartupMigrationExecuted = false;
 
   public constructor(options: BrokerStepUpServiceOptions) {
     this.store = options.store;
     this.slotRpc = options.slotRpc;
     this.logger = options.logger;
     this.bootstrapSecretFilePath = path.resolve(options.bootstrapSecretFilePath);
+    this.totpMasterKey =
+      options.totpMasterKeyFilePath !== undefined
+        ? loadTotpMasterKey(options.totpMasterKeyFilePath)
+        : null;
     this.maxAttempts = options.maxAttempts ?? STEP_UP_MAX_ATTEMPTS;
     this.challengeTtlMs = options.challengeTtlMs ?? STEP_UP_CHALLENGE_TTL_MS;
     this.passkeyChallengeTtlMs = options.passkeyChallengeTtlMs ?? this.challengeTtlMs;
@@ -894,12 +944,107 @@ export class BrokerStepUpService {
       });
   }
 
+  private runTotpSeedEncryptionStartupMigration(): void {
+    if (this.seedStartupMigrationExecuted) {
+      return;
+    }
+    const key = this.totpMasterKey;
+    if (key === null) {
+      const totpFactors = this.store.stepUp
+        .listAllFactors()
+        .filter((factor) => factor.factorType === 'totp');
+      const hasEncrypted = totpFactors.some(
+        (factor) =>
+          Object.prototype.hasOwnProperty.call(factor.metadata, 'secretEnc') &&
+          factor.metadata.secretEnc !== undefined,
+      );
+      if (hasEncrypted) {
+        throw new GatewayError(
+          'ERR_STEP_UP_INVALID',
+          'TOTP seeds are encrypted but WA_TOTP_MASTER_KEY_FILE is not configured',
+        );
+      }
+      const hasLegacyPlaintext = totpFactors.some(
+        (factor) =>
+          Object.prototype.hasOwnProperty.call(factor.metadata, 'secretBase32') &&
+          factor.metadata.secretBase32 !== undefined,
+      );
+      if (hasLegacyPlaintext) {
+        this.logger.warn('TOTP seeds are stored unencrypted; configure WA_TOTP_MASTER_KEY_FILE');
+      }
+      this.seedStartupMigrationExecuted = true;
+      return;
+    }
+
+    const result = this.store.database.transaction(() => {
+      let migratedCount = 0;
+      let validatedCount = 0;
+      const totpFactors = this.store.stepUp
+        .listAllFactors()
+        .filter((factor) => factor.factorType === 'totp');
+      for (const factor of totpFactors) {
+        const metadata = factor.metadata;
+        const hasSecretEnc =
+          Object.prototype.hasOwnProperty.call(metadata, 'secretEnc') &&
+          metadata.secretEnc !== undefined;
+        const hasLegacyPlaintext =
+          Object.prototype.hasOwnProperty.call(metadata, 'secretBase32') &&
+          metadata.secretBase32 !== undefined;
+        if (hasSecretEnc && hasLegacyPlaintext) {
+          throw new GatewayError('ERR_STEP_UP_INVALID', 'TOTP seed metadata is ambiguous');
+        }
+        if (hasSecretEnc) {
+          if (typeof metadata.secretEnc !== 'string') {
+            throw new GatewayError('ERR_STEP_UP_INVALID', 'TOTP seed envelope is invalid', {
+              reason: 'seed_envelope_invalid',
+            });
+          }
+          // Probe-decrypt validates envelope integrity and AAD binding before startup.
+          decryptTotpSeed(key, factor.id, metadata.secretEnc);
+          validatedCount += 1;
+          continue;
+        }
+        if (
+          !hasLegacyPlaintext ||
+          typeof metadata.secretBase32 !== 'string' ||
+          metadata.secretBase32.length === 0
+        ) {
+          throw new GatewayError('ERR_STEP_UP_INVALID', 'Corrupted TOTP factor metadata');
+        }
+        const secretEnc = encryptTotpSeed(key, factor.id, metadata.secretBase32);
+        const { secretBase32: _legacyPlaintextSecret, ...restMetadata } = metadata;
+        this.store.stepUp.updateFactorMetadata(factor.id, {
+          ...restMetadata,
+          secretEnc,
+        });
+        migratedCount += 1;
+      }
+      return { migratedCount, validatedCount };
+    });
+
+    if (result.migratedCount > 0) {
+      this.store.audit.append({
+        severity: 'info',
+        eventType: 'stepup_seed_encryption_migrated',
+        actorType: 'broker',
+        actorId: 'broker',
+        metadata: {
+          migratedCount: result.migratedCount,
+          validatedCount: result.validatedCount,
+        },
+      });
+    }
+    this.seedStartupMigrationExecuted = true;
+  }
+
   /**
    * Initializes a one-time owner-readable bootstrap secret file on first run
    * if step-up has not been bootstrapped or enrolled yet, and audits startup-only
    * `WA_ALLOW_ACR_FALLBACK=1` if enabled.
    */
   public ensureBootstrapInitialized(): { readonly initializedNewSecret: boolean } {
+    this.runTotpSeedEncryptionStartupMigration();
+
     if (this.resetLocksOnStartup && !this.startupLocksResetExecuted) {
       this.startupLocksResetExecuted = true;
       this.resetOobFailures();
@@ -1113,14 +1258,16 @@ export class BrokerStepUpService {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Invalid bootstrap secret');
     }
 
+    const factorId = `fac_${randomUUID()}`;
     const prepared =
       input.factor.factorType === 'passkey'
         ? this.prepareAndVerifyPasskeyEnrollment(input.factor)
-        : prepareNonPasskeyEnrollment(input.factor);
+        : prepareNonPasskeyEnrollment(input.factor, factorId, this.totpMasterKey);
 
     const presentedSecretHash = hashBootstrapSecret(input.bootstrapSecret.trim());
 
     const factor = this.store.stepUp.consumeBootstrapAndEnrollFactor({
+      id: factorId,
       presentedSecretHash,
       factorType: input.factor.factorType,
       label: input.factor.label.trim(),
@@ -1882,7 +2029,7 @@ export class BrokerStepUpService {
         throw err;
       }
     } else if (factor.factorType === 'totp') {
-      const meta = parseTotpMetadata(factor.metadata);
+      const meta = parseTotpMetadata(factor.metadata, factor.id, this.totpMasterKey);
       const lastAcceptedStep =
         this.totpLastAcceptedStep.get(factor.id) ?? meta.lastAcceptedStep ?? null;
       const totpRes = verifyTotpCode(meta.secretBase32, input.stepUp.code ?? '', {
@@ -2092,12 +2239,14 @@ export class BrokerStepUpService {
       stepUp: input.stepUp,
     });
 
+    const factorId = `fac_${randomUUID()}`;
     const prepared =
       effectiveFactor.factorType === 'passkey'
         ? this.prepareAndVerifyPasskeyEnrollment(effectiveFactor)
-        : prepareNonPasskeyEnrollment(effectiveFactor);
+        : prepareNonPasskeyEnrollment(effectiveFactor, factorId, this.totpMasterKey);
 
     const enrolled = this.store.stepUp.enrollFactor({
+      id: factorId,
       factorType: input.factor.factorType,
       label: trimmedLabel,
       metadata: prepared.metadata,
@@ -2353,6 +2502,11 @@ export class BrokerStepUpService {
     }
 
     if (operation === 'stepup:enroll') {
+      if (Object.prototype.hasOwnProperty.call(rec, 'secretEnc')) {
+        throw new GatewayError('ERR_VALIDATION', 'secretEnc is a storage-internal field', {
+          field: 'secretEnc',
+        });
+      }
       const next: Record<string, unknown> = { ...rec };
       if (typeof next.label === 'string') {
         next.label = next.label.trim();
