@@ -649,6 +649,7 @@ export async function createTestBroker(
       | 'factorChallengeRateLimitMax'
       | 'factorChallengeRateLimitWindowMs'
       | 'egress'
+      | 'totpMasterKeyFile'
     >
   >,
 ): Promise<TestBrokerHarness> {
@@ -718,6 +719,9 @@ export async function createTestBroker(
       ? { factorChallengeRateLimitWindowMs: overrides.factorChallengeRateLimitWindowMs }
       : {}),
     ...(overrides?.egress !== undefined ? { egress: overrides.egress } : {}),
+    ...(overrides?.totpMasterKeyFile !== undefined
+      ? { totpMasterKeyFile: overrides.totpMasterKeyFile }
+      : {}),
     logLevel: 'debug',
     logDestination,
   });

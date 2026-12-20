@@ -267,6 +267,7 @@ export function buildBrokerOptionsFromEnv(
   const ownerSocketPath = env.BROKER_OWNER_SOCKET?.trim() ?? DEFAULT_OWNER_SOCKET_PATH;
   const bootstrapSecretFilePath =
     env.BROKER_BOOTSTRAP_SECRET_FILE?.trim() ?? path.join(path.dirname(dbPath), 'bootstrap-secret');
+  const totpMasterKeyFile = env.WA_TOTP_MASTER_KEY_FILE?.trim();
   const agentHttpHost = env.BROKER_HTTP_HOST?.trim() ?? '127.0.0.1';
   const agentHttpPort = parsePortEnv(env.BROKER_HTTP_PORT, 8080, 'BROKER_HTTP_PORT');
   const logLevel = env.LOG_LEVEL?.trim() ?? 'info';
@@ -318,6 +319,9 @@ export function buildBrokerOptionsFromEnv(
     backupsDir,
     ownerSocketPath,
     bootstrapSecretFilePath,
+    ...(totpMasterKeyFile !== undefined && totpMasterKeyFile.length > 0
+      ? { totpMasterKeyFile }
+      : {}),
     agentHttpHost,
     agentHttpPort,
     slots,
