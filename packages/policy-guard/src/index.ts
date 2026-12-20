@@ -5,5 +5,6 @@ export * from './policy.js';
 export * from './totp.js';
 export * from './webauthn.js';
 export * from './stepup.js';
+export * from './seed-encryption.js';
 export * from './secret-tripwire.js';
 export * from './media-validator.js';

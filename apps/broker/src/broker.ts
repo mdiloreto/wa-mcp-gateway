@@ -33,6 +33,7 @@ export interface BrokerDaemonOptions {
   readonly backupsDir: string;
   readonly ownerSocketPath?: string;
   readonly bootstrapSecretFilePath?: string;
+  readonly totpMasterKeyFile?: string;
   readonly agentHttpHost?: string;
   readonly agentHttpPort?: number;
   readonly ownerHttpBridge?: OwnerHttpBridgeConfig;
@@ -158,6 +159,9 @@ export class BrokerDaemon {
       slotRpc: this.slotRpc,
       logger: this.logger,
       bootstrapSecretFilePath: this.bootstrapSecretFilePath,
+      ...(options.totpMasterKeyFile !== undefined
+        ? { totpMasterKeyFilePath: options.totpMasterKeyFile }
+        : {}),
       ...(options.allowAcrFallback !== undefined
         ? { allowAcrFallback: options.allowAcrFallback }
         : {}),
