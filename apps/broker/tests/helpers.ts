@@ -14,6 +14,7 @@ import {
   computeHandshakeHmac,
   encodeBlobChunkFrame,
   encodeControlFrame,
+  isGatewayError,
   type RpcCommandRequest,
   type RpcCommandResponse,
   type RpcPushEvent,
@@ -484,7 +485,7 @@ export class FakeSlotRpcClient {
       type: 'response',
       requestId,
       ok: false,
-      error: {
+      error: isGatewayError(err) ? err.toEnvelope() : {
         code: 'ERR_TRANSPORT_DISCONNECTED',
         message: err instanceof Error ? err.message : 'Fake slot error',
         retryable: true,

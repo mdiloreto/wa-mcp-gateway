@@ -1372,6 +1372,7 @@ export class BaileysAccountTransport implements AccountTransport {
       throw new GatewayError(
         'ERR_TRANSPORT_DISCONNECTED',
         'Account transport must be connected and linked to fetch chat history',
+        { disconnected: true },
       );
     }
 
@@ -1448,6 +1449,9 @@ export class BaileysAccountTransport implements AccountTransport {
       ]);
     } catch (error) {
       this.finishPendingHistoryFetch(true, pending);
+      if (pending.includeOldest && this.socket !== socket) {
+        throw new GatewayError('ERR_TRANSPORT_DISCONNECTED', undefined, { disconnected: true });
+      }
       if (isGatewayError(error)) {
         throw error;
       }
@@ -1457,7 +1461,12 @@ export class BaileysAccountTransport implements AccountTransport {
       );
     }
 
-    return resultPromise;
+    const result = await resultPromise;
+    // Teardown can resolve a pending bulk page before the broker learns of the disconnect.
+    if (pending.includeOldest && this.socket !== socket) {
+      throw new GatewayError('ERR_TRANSPORT_DISCONNECTED', undefined, { disconnected: true });
+    }
+    return result;
   }
 
   /**

@@ -6,7 +6,7 @@ import {
   generateTotpCode,
   generateTotpSecret,
 } from '@wa-mcp-gateway/policy-guard';
-import { sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
+import { GatewayError, sanitizeUntrustedInboundFields } from '@wa-mcp-gateway/core-contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BATCH_OPERATION_PARAM_SCHEMAS, OWNER_GATED_ROUTE_BODY_SCHEMAS } from '../src/index.js';
 import {
@@ -1533,6 +1533,48 @@ describe('Owner Unix socket (0600) lifecycle & step-up enforcement', () => {
     expect(offlineRes.status).toBe(503);
     expect((offlineRes.body as { code: string }).code).toBe('ERR_SLOT_OFFLINE');
     expect(h.broker.store.aliases.getByName('acct_bot', 'alias_offline_group')).toBeNull();
+  });
+
+  it('interrupts bulk history when WhatsApp disconnects while the slot stays online', async () => {
+    const h = await setup();
+    await h.initPassphrase();
+    const accountId = 'acct_history_disconnect';
+    const { store } = h.broker;
+    const slot = await h.connectSlot('slot-1', {
+      onFetchHistory: () => {
+        store.accounts.update(accountId, { status: 'disconnected' });
+        throw new Error('Lost WhatsApp connection');
+      },
+    });
+    h.broker.core.ownerAddAccount({
+      id: accountId, displayName: 'History', slotId: 'slot-1',
+      pnJid: '15550001001@s.whatsapp.net', lidJid: '1001001001@lid',
+    });
+    store.accounts.update(accountId, { status: 'connected', readMode: 'full' });
+    store.knownChats.upsertBatch(accountId, [
+      { jid: '15559990001@s.whatsapp.net', chatType: 'dm', displayName: 'First' },
+      { jid: '15559990002@s.whatsapp.net', chatType: 'dm', displayName: 'Second' },
+    ]);
+    const params = { accountId, countPerChat: 10 };
+    const run = async () => ownerUnixRequest(h.socketPath, 'POST', '/owner/chats/backfill-all', {
+      ...params, stepUp: await createStepUpCred(h.socketPath, 'chat:backfill-all', params),
+    });
+    const unavailable = { status: 503, body: { code: 'ERR_TRANSPORT_DISCONNECTED' } };
+    expect(await run()).toMatchObject(unavailable);
+    expect(store.audit.list({ accountId, eventType: 'chat_history_import_interrupted' })).toHaveLength(1);
+    expect(await run()).toMatchObject(unavailable);
+    expect(slot.fetchedHistories).toHaveLength(1);
+
+    store.accounts.update(accountId, { status: 'connected' });
+    slot.handlers.onFetchHistory = () => {
+      throw new GatewayError('ERR_TRANSPORT_DISCONNECTED', undefined, { disconnected: true });
+    };
+    expect(await run()).toMatchObject(unavailable);
+    expect(slot.fetchedHistories).toHaveLength(2);
+
+    slot.handlers.onFetchHistory = () => ({ received: 0, timedOut: false });
+    expect(await run()).toMatchObject({ status: 200, body: { chats: 2, failed: 0 } });
+    expect(slot.fetchedHistories).toHaveLength(4);
   });
 
   it('binds full mode and all-available history separately, pages serially, and stops on downgrade', async () => {
