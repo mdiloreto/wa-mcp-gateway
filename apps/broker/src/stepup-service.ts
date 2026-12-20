@@ -19,7 +19,6 @@ import {
   DEFAULT_STEPUP_VERIFIED_TTL_MS,
   STEPUP_FACTOR_LOCKOUT_DECAY_MS,
   STEPUP_FACTOR_LOCKOUT_THRESHOLD,
-  computeFactorLockoutBackoffMs,
   generateBaileysMessageId,
   type DurableStore,
   type StepUpChallengeRecord,
@@ -47,6 +46,7 @@ import {
   hashBootstrapSecret,
   parseAndValidatePasskeySpki,
   validatePasskeyRpId,
+  verifyBootstrapSecretHash,
   verifyOobStepUpCode,
   verifyPassphrase,
   verifyTotpCode,
@@ -822,9 +822,6 @@ export class BrokerStepUpService {
   private readonly totpLastAcceptedStep = new Map<string, number>();
   private readonly oobChallengeTimestamps: number[] = [];
   private readonly factorChallengeTimestamps = new Map<string, number[]>();
-  private oobFailedAttempts = 0;
-  private oobLastFailedAtMs: number | null = null;
-  private oobLockedUntilMs: number | null = null;
   private startupFallbackAudited = false;
   private startupFallbackSelfChatNotified = false;
   private startupLocksResetExecuted = false;
@@ -1095,6 +1092,25 @@ export class BrokerStepUpService {
   }): StepUpEnrollResponse {
     if (input.bootstrapSecret.trim().length === 0) {
       throw new GatewayError('ERR_STEP_UP_INVALID', 'Bootstrap secret is required');
+    }
+
+    // Fail fast before any passkey PoP challenge is consumed: the bootstrap secret
+    // must be valid and unconsumed before enrollment prerequisites are checked.
+    const bootstrapState = this.store.stepUp.getBootstrapState();
+    if (bootstrapState === null) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Bootstrap secret is missing or has already been consumed',
+      );
+    }
+    if (bootstrapState.consumedAt !== null) {
+      throw new GatewayError(
+        'ERR_STEP_UP_INVALID',
+        'Bootstrap secret is missing or has already been consumed',
+      );
+    }
+    if (!verifyBootstrapSecretHash(input.bootstrapSecret.trim(), bootstrapState.secretHash)) {
+      throw new GatewayError('ERR_STEP_UP_INVALID', 'Invalid bootstrap secret');
     }
 
     const prepared =
@@ -2456,29 +2472,30 @@ export class BrokerStepUpService {
     nowMs: number = Date.now(),
   ): { readonly failedAttempts: number; readonly lockedUntil: string | null } {
     this.decayOobFailuresIfQuiet(nowMs);
+    const state = this.store.stepUp.getOobLockState();
     return {
-      failedAttempts: this.oobFailedAttempts,
-      lockedUntil:
-        this.oobLockedUntilMs !== null ? new Date(this.oobLockedUntilMs).toISOString() : null,
+      failedAttempts: state.failedAttempts,
+      lockedUntil: state.lockedUntil,
     };
   }
 
   private decayOobFailuresIfQuiet(nowMs: number): void {
-    if (this.oobLockedUntilMs !== null) {
-      if (this.oobLockedUntilMs > nowMs) {
+    const state = this.store.stepUp.getOobLockState();
+    if (state.lockedUntil !== null) {
+      const lockedUntilMs = Date.parse(state.lockedUntil);
+      if (lockedUntilMs > nowMs) {
         return;
       }
-      if (nowMs - this.oobLockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
+      if (nowMs - lockedUntilMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
         this.resetOobFailures();
       }
       return;
     }
-    if (
-      this.oobFailedAttempts > 0 &&
-      this.oobLastFailedAtMs !== null &&
-      nowMs - this.oobLastFailedAtMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS
-    ) {
-      this.resetOobFailures();
+    if (state.failedAttempts > 0 && state.lastFailedAt !== null) {
+      const lastFailedAtMs = Date.parse(state.lastFailedAt);
+      if (nowMs - lastFailedAtMs >= STEPUP_FACTOR_LOCKOUT_DECAY_MS) {
+        this.resetOobFailures();
+      }
     }
   }
 
@@ -2491,27 +2508,31 @@ export class BrokerStepUpService {
     },
   ): void {
     this.decayOobFailuresIfQuiet(nowMs);
-    if (this.oobLockedUntilMs !== null && this.oobLockedUntilMs > nowMs) {
-      const lockedUntil = new Date(this.oobLockedUntilMs).toISOString();
-      this.store.audit.append({
-        severity: 'warn',
-        eventType: 'stepup_oob_locked',
-        actorType: 'owner',
-        actorId: 'owner',
-        metadata: {
-          mode: 'oob_self_chat',
-          failedAttempts: this.oobFailedAttempts,
-          lockedUntil,
-          ...(context?.challengeId !== undefined ? { challengeId: context.challengeId } : {}),
-          ...(context?.operation !== undefined ? { operation: context.operation } : {}),
-          ...(context?.stage !== undefined ? { stage: context.stage } : {}),
-        },
-      });
-      throw new GatewayError(
-        'ERR_RATE_LIMITED',
-        'Self-chat OOB step-up verification is temporarily locked due to repeated failed attempts',
-        { mode: 'oob_self_chat', lockedUntil },
-      );
+    const state = this.store.stepUp.getOobLockState();
+    if (state.lockedUntil !== null) {
+      const lockedUntilMs = Date.parse(state.lockedUntil);
+      if (lockedUntilMs > nowMs) {
+        const lockedUntil = state.lockedUntil;
+        this.store.audit.append({
+          severity: 'warn',
+          eventType: 'stepup_oob_locked',
+          actorType: 'owner',
+          actorId: 'owner',
+          metadata: {
+            mode: 'oob_self_chat',
+            failedAttempts: state.failedAttempts,
+            lockedUntil,
+            ...(context?.challengeId !== undefined ? { challengeId: context.challengeId } : {}),
+            ...(context?.operation !== undefined ? { operation: context.operation } : {}),
+            ...(context?.stage !== undefined ? { stage: context.stage } : {}),
+          },
+        });
+        throw new GatewayError(
+          'ERR_RATE_LIMITED',
+          'Self-chat OOB step-up verification is temporarily locked due to repeated failed attempts',
+          { mode: 'oob_self_chat', lockedUntil },
+        );
+      }
     }
   }
 
@@ -2519,21 +2540,11 @@ export class BrokerStepUpService {
     nowMs: number,
   ): { readonly failedAttempts: number; readonly lockedUntil: string | null } {
     this.decayOobFailuresIfQuiet(nowMs);
-    this.oobFailedAttempts += 1;
-    this.oobLastFailedAtMs = nowMs;
-    const backoffMs = computeFactorLockoutBackoffMs(this.oobFailedAttempts);
-    this.oobLockedUntilMs = backoffMs !== null ? nowMs + backoffMs : null;
-    return {
-      failedAttempts: this.oobFailedAttempts,
-      lockedUntil:
-        this.oobLockedUntilMs !== null ? new Date(this.oobLockedUntilMs).toISOString() : null,
-    };
+    return this.store.stepUp.recordOobFailure(nowMs);
   }
 
   private resetOobFailures(): void {
-    this.oobFailedAttempts = 0;
-    this.oobLastFailedAtMs = null;
-    this.oobLockedUntilMs = null;
+    this.store.stepUp.resetOobLock();
   }
 
   private auditOobVerificationFailure(input: {

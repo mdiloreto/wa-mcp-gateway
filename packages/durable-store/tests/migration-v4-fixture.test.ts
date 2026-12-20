@@ -152,7 +152,7 @@ describe('V1.2 (schema v3) -> V1.3 (schema v4) migration fixture (C4 FK-safe ste
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(applied[3]?.name).toBe('v4_permission_hierarchy_and_passkey_stepup');
       expect(applied[4]?.name).toBe('v5_stepup_factor_lockout_and_compat');
 
@@ -280,7 +280,7 @@ describe('V1.2 (schema v3) -> V1.3 (schema v4) migration fixture (C4 FK-safe ste
     // Reopening after v4 is completely idempotent.
     const reopened = openDurableStore({ dbPath, blobsDir });
     try {
-      expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(reopened.getPragmaStatus().foreignKeys).toBe(1);
       expect(reopened.stepUp.getChallengeById('chg_v4_new')).not.toBeNull();
     } finally {

@@ -99,7 +99,7 @@ describe('schema v5 -> v6 migration fixture (open permission axes)', () => {
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(applied[5]?.name).toBe('v6_open_permission_axes');
 
       // Existing rows read back with the narrow defaults.
@@ -179,7 +179,7 @@ describe('schema v5 -> v6 migration fixture (open permission axes)', () => {
     const reopened = openDurableStore({ dbPath, blobsDir });
     try {
       expect(reopened.database.getAppliedMigrations().map((m) => m.version)).toEqual([
-        1, 2, 3, 4, 5, 6, 7,
+        1, 2, 3, 4, 5, 6, 7, 8,
       ]);
       expect(reopened.accounts.getById('acc_v5')?.writeScope).toBe('mandate');
       expect(reopened.outbox.getById('obx_v5')?.authPath).toBeNull();
@@ -203,7 +203,7 @@ describe('schema v6 -> v7 full history', () => {
           VALUES ('m1', 'acct_a', 'als_a', 'msg_1', 1, 'inbound', 'now',
                   '{"untrusted":true,"text":{"untrusted":true,"value":"earlier","truncated":false},"truncated":false}', 'now');
       `);
-      expect(applyMigrations(db)).toEqual([7]);
+      expect(applyMigrations(db)).toEqual([7, 8]);
       expect(applyMigrations(db)).toEqual([]);
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys).toBe(1);

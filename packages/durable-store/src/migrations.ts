@@ -808,6 +808,19 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       END;
     `,
   },
+  {
+    version: 8,
+    name: 'v8_stepup_oob_lock_state',
+    upSql: `
+      CREATE TABLE stepup_oob_lock (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+        locked_until TEXT NULL,
+        last_failed_at TEXT NULL
+      );
+      INSERT INTO stepup_oob_lock (id) VALUES (1);
+    `,
+  },
 ]);
 
 export function applyMigrations(

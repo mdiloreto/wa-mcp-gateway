@@ -302,6 +302,7 @@ export class BrokerDaemon {
         try {
           this.core.runMediaGc();
           this.core.purgeExpiredIdempotency();
+          this.core.purgeExpiredStepUpRecords();
         } catch (err) {
           this.logger.warn(
             { err: err instanceof Error ? err.message : 'unknown' },
