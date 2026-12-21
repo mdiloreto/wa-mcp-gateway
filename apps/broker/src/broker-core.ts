@@ -6634,13 +6634,16 @@ export class BrokerCore {
       );
     }
 
-    if (input.selectedText !== undefined) {
-      this.checkOutboundSecretsWithAudit({
-        tokenId: token.id,
-        accountId: input.accountId,
-        aliasId: input.aliasId,
-        fields: { text: input.selectedText },
-      });
+    // The option id reaches the chat in every reply, and is its visible text when there is no label.
+    for (const text of [input.selectedText, input.selectedOptionId]) {
+      if (text !== undefined) {
+        this.checkOutboundSecretsWithAudit({
+          tokenId: token.id,
+          accountId: input.accountId,
+          aliasId: input.aliasId,
+          fields: { text },
+        });
+      }
     }
 
     const alias = this.store.aliases.getById(input.aliasId);
