@@ -117,6 +117,11 @@ function safeParseMenuJson(raw: string): Record<string, unknown> | null {
   return parsed as Record<string, unknown>;
 }
 
+// The sender controls these numbers, and toISOString throws outside Date's range.
+function msToIso(ms: number): string | undefined {
+  return Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : undefined;
+}
+
 function extractExpiresAtHint(obj: Record<string, unknown>): string | undefined {
   for (const key of ['expiresAtHint', 'expires_at_hint', 'expiresAt', 'expires_at'] as const) {
     const value = obj[key];
@@ -125,7 +130,7 @@ function extractExpiresAtHint(obj: Record<string, unknown>): string | undefined 
     }
     if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
       const ms = value > 1e12 ? value : value * 1000;
-      return new Date(ms).toISOString();
+      return msToIso(ms);
     }
   }
   return undefined;
@@ -361,7 +366,7 @@ function optionalSecondsToIso(seconds: number | undefined): string | undefined {
     return undefined;
   }
   const ms = seconds > 1e12 ? seconds : seconds * 1000;
-  return new Date(ms).toISOString();
+  return msToIso(ms);
 }
 
 export function mapChatsToKnownChats(

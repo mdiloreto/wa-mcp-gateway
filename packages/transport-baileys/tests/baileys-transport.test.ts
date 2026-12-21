@@ -2841,6 +2841,66 @@ describe('BaileysAccountTransport', () => {
       expect(cacheSpy).not.toHaveBeenCalled();
     });
 
+    it('keeps the batch going when a message fails to map or carries a menu date outside Date range', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const menu = (id: string, expiresAt: number) => ({
+        key: { id, remoteJid: '15550001111@s.whatsapp.net', fromMe: false },
+        message: {
+          interactiveMessage: {
+            body: { text: 'menu' },
+            nativeFlowMessage: {
+              buttons: [
+                { name: 'quick_reply', buttonParamsJson: JSON.stringify({ id: 'a', display_text: 'A', expiresAt }) },
+              ],
+            },
+          },
+        },
+      });
+      vi.spyOn(transport, 'cacheInboundMessageForLookup').mockImplementationOnce(() => {
+        throw new Error('boom');
+      });
+      fakeSocket.emit('messages.upsert', {
+        type: 'notify',
+        messages: [menu('MENU-BOOM', 1_800_000_000), menu('MENU-FAR', 9e15), menu('MENU-OK', 1_800_000_000)],
+      });
+      const rows = inbound(events);
+      expect(rows.map((row) => row.messageId)).toEqual(['MENU-FAR', 'MENU-OK']);
+      expect(rows[0]?.menuOptions?.expiresAtHint).toBeUndefined();
+      expect(rows[1]?.menuOptions?.expiresAtHint).toBe('2027-01-15T08:00:00.000Z');
+    });
+
+    it('keeps receipt batches going when a receipt timestamp is outside Date range', async () => {
+      const { fakeSocket, events } = await openTransport();
+      const jid = '15550001111@s.whatsapp.net';
+      fakeSocket.emit('messages.update', [
+        {
+          key: { id: 'UPD-FAR', remoteJid: jid, fromMe: true },
+          update: { status: proto.WebMessageInfo.Status.READ, messageTimestamp: 9e15 },
+        },
+        {
+          key: { id: 'UPD-OK', remoteJid: jid, fromMe: true },
+          update: { status: proto.WebMessageInfo.Status.READ, messageTimestamp: 1_800_000_000 },
+        },
+      ]);
+      fakeSocket.emit('message-receipt.update', [
+        {
+          key: { id: 'RCPT-FAR', remoteJid: jid, fromMe: true },
+          receipt: { userJid: jid, readTimestamp: 9e15 },
+        },
+        {
+          key: { id: 'RCPT-OK', remoteJid: jid, fromMe: true },
+          receipt: { userJid: jid, readTimestamp: 1_800_000_000 },
+        },
+      ]);
+      const receipts = events.flatMap((event) =>
+        event.event === 'receipt' ? [[event.payload.messageId, event.payload.timestamp]] : [],
+      );
+      expect(receipts).toEqual([
+        ['UPD-OK', '2027-01-15T08:00:00.000Z'],
+        ['RCPT-OK', '2027-01-15T08:00:00.000Z'],
+      ]);
+    });
+
     it('does not emit group messages from senders whose PN user part is invalid', async () => {
       const { transport, fakeSocket, events } = await openTransport();
       const fetchPromise = transport.fetchHistory(request(GROUP));
