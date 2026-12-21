@@ -1535,8 +1535,8 @@ describe('V1.3 Round C: Real Route-Level 26-Op R1 Per-Field Tamper Suite & Regre
     }
 
     // ------------------------------------------------------------------------
-    const previousMode = h.broker.store.accounts.getById('acct-1')?.readMode;
-    h.broker.store.accounts.update('acct-1', { readMode: 'full' });
+    const beforeBulk = h.broker.store.accounts.getById('acct-1');
+    h.broker.store.accounts.update('acct-1', { readMode: 'full', status: 'connected' });
     const bulkBase = { accountId: 'acct-1', countPerChat: 5 };
     const { baseRouteOpHash: bulkHash } = await assertPositiveControl({
       op: 'chat:backfill-all',
@@ -1561,7 +1561,7 @@ describe('V1.3 Round C: Real Route-Level 26-Op R1 Per-Field Tamper Suite & Regre
         schemaKeys: [label],
       });
     }
-    h.broker.store.accounts.update('acct-1', { readMode: previousMode });
+    h.broker.store.accounts.update('acct-1', { readMode: beforeBulk?.readMode, status: beforeBulk?.status });
 
     // 22. stepup:batch (positive control + top-level fields + ALL 9 batchable ops! R3-5)
     // ------------------------------------------------------------------------

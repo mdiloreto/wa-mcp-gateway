@@ -2314,6 +2314,15 @@ describe('BaileysAccountTransport', () => {
       });
     }
 
+    it('reports a confirmed disconnect during a bulk history page and before the next request', async () => {
+      const { transport } = await openTransport();
+      const input = { ...request(PN), includeOldest: true };
+      const page = transport.fetchHistory(input);
+      const disconnected = { code: 'ERR_TRANSPORT_DISCONNECTED', details: { disconnected: true } };
+      await Promise.all([expect(page).rejects.toMatchObject(disconnected), transport.disconnect()]);
+      await expect(transport.fetchHistory(input)).rejects.toMatchObject(disconnected);
+    });
+
     it('adds participantAlt to a LID group participant from the socket mapping store and skips unresolvable ones', async () => {
       const { transport, fakeSocket, events } = await openTransport();
       withLidStore(fakeSocket, [{ lid: '9001@lid', pn: '15550202002:7@s.whatsapp.net' }]);

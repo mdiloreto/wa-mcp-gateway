@@ -3212,6 +3212,9 @@ export class BrokerCore {
     if (!this.slotRpc.isSlotOnline(account.slotId)) {
       throw new GatewayError('ERR_SLOT_OFFLINE', 'History transport is offline');
     }
+    if (account.status !== 'connected') {
+      throw new GatewayError('ERR_TRANSPORT_DISCONNECTED');
+    }
     return { ...account, slotId: account.slotId };
   }
 
@@ -3278,7 +3281,8 @@ export class BrokerCore {
               current.slotId, alias, anchor, Math.min(remaining, MAX_CHAT_BACKFILL_COUNT), true,
             );
           } catch (error) {
-            if (!isGatewayError(error)) {
+            if (!isGatewayError(error) ||
+                (error.code === 'ERR_TRANSPORT_DISCONNECTED' && error.details?.disconnected === true)) {
               throw error;
             }
             outcome = 'failed';
