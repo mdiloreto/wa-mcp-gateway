@@ -4320,16 +4320,13 @@ export async function runOwnerCli(
         const outboxId = requireTargetId(parsed, ['id'], 2, 'outboxId');
 
         // M12: Never ask for a credential before the content to approve has been shown.
-        const pending = await client.listOutbox({ status: 'pending_approval', limit: 1000 });
-        let previewItem = pending.items.find((item) => item.outboxId === outboxId);
-        if (previewItem === undefined) {
-          const all = await client.listOutbox({ limit: 1000 });
-          previewItem = all.items.find((item) => item.outboxId === outboxId);
-        }
+        // An older broker ignores the filter and returns other items, so pick by id.
+        const listed = await client.listOutbox({ outboxId });
+        const previewItem = listed.items.find((item) => item.outboxId === outboxId);
         if (previewItem?.payloadPreview === undefined) {
           throw new GatewayError(
             'ERR_NOT_FOUND',
-            `Could not show the content of outbox item '${outboxId}', so nothing was approved. Only the first 1000 items are searched.`,
+            `Could not show the content of outbox item '${outboxId}', so nothing was approved.`,
           );
         }
         stderr(formatOutboxApprovalPreview(previewItem));

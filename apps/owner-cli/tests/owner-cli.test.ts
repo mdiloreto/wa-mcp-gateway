@@ -3214,7 +3214,7 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
           approvalReason: 'default_policy',
         }).id,
     );
-    return { socketPath, ids };
+    return { socketPath, ids, broker, aliasId, tokenId };
   }
 
   it('prints no raw C1 control character from broker data, as JSON or as text', async () => {
@@ -3254,6 +3254,47 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(previews[3]).toContain('Preview text: one \u23CE  \u23CE two');
   });
 
+  it('approves an item that is outside the first 1000 pending rows', async () => {
+    const { socketPath, broker, aliasId, tokenId } = await seedPreviewOutbox([]);
+    const base = Date.now() - 60_000;
+    const create = (i: number, text: string, at: number): string =>
+      broker.store.outbox.create({
+        accountId: 'work',
+        aliasId,
+        tokenId,
+        mandateId: null,
+        elevationGrantId: null,
+        action: 'send:text',
+        initialStatus: 'pending_approval',
+        idempotencyKey: `cli-window-${i}`,
+        payload: { action: 'send:text', text },
+        approvalReason: 'default_policy',
+        now: new Date(at).toISOString(),
+      }).id;
+    let targetId = '';
+    broker.store.database.transaction(() => {
+      for (let i = 0; i < 1000; i += 1) {
+        create(i, `older ${i}`, base);
+      }
+      targetId = create(1000, 'newest item text', base + 5_000);
+    });
+    const window = broker.store.outbox.list({ status: 'pending_approval', limit: 1000 });
+    expect(window.some((item) => item.id === targetId)).toBe(false);
+
+    const run = await execCli(socketPath, [
+      'outbox',
+      'approve',
+      targetId,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(run.stderr).toContain('Preview text: newest item text');
+    expect(run.result.exitCode).toBe(0);
+    expect((run.json as { item: { outboxId: string } }).item.outboxId).toBe(targetId);
+    expect(broker.store.outbox.getById(targetId)?.status).not.toBe('pending_approval');
+  });
+
   describe('approval needs a preview', () => {
     async function withFakeBroker(
       respond: (url: string) => { readonly status: number; readonly body: unknown },
@@ -3289,6 +3330,33 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
         async (socketPath, requests) => {
           const run = await execCli(socketPath, approveArgs);
           expect(run.result.exitCode).not.toBe(0);
+          expect(requests.every((r) => r.startsWith('GET /owner/outbox'))).toBe(true);
+        },
+      );
+    });
+
+    it('stops when the broker answers with a different item that has a preview', async () => {
+      await withFakeBroker(
+        () => ({
+          status: 200,
+          body: {
+            items: [
+              {
+                outboxId: 'obx_other',
+                accountId: 'work',
+                aliasId: 'als_other',
+                action: 'send:text',
+                status: 'pending_approval',
+                payloadPreview: { text: 'CONTENT OF ANOTHER ITEM' },
+              },
+            ],
+          },
+        }),
+        async (socketPath, requests) => {
+          const run = await execCli(socketPath, approveArgs);
+          expect(run.result.exitCode).not.toBe(0);
+          expect(run.stderr).not.toContain('CONTENT OF ANOTHER ITEM');
+          expect(run.stdout).not.toContain('CONTENT OF ANOTHER ITEM');
           expect(requests.every((r) => r.startsWith('GET /owner/outbox'))).toBe(true);
         },
       );

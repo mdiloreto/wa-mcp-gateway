@@ -5083,6 +5083,7 @@ export class BrokerCore {
 
   public ownerListOutbox(options?: {
     readonly accountId?: string;
+    readonly outboxId?: string;
     readonly status?: OutboxStatus;
     readonly limit?: number;
   }): OwnerOutboxView[] {
