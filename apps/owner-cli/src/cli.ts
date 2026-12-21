@@ -1404,6 +1404,8 @@ async function resolveStepUpCredential(
 }
 
 const PREVIEW_BLANK_RUN = /[\s\u2800]{9,}/gu;
+// Shared by the display form and the size line so the two cannot disagree about what a line is.
+const PREVIEW_LINE_BREAK = /\r\n|[\r\n\u2028\u2029]/g;
 
 /**
  * One display form for every preview field. Stripping comes before collapsing so an invisible
@@ -1412,10 +1414,17 @@ const PREVIEW_BLANK_RUN = /[\s\u2800]{9,}/gu;
  */
 function formatPreviewField(val: string): string {
   return sanitizeUntrustedText(val, 4096)
-    .value.replace(/\r\n|[\r\u2028\u2029]/g, '\n')
+    .value.replace(PREVIEW_LINE_BREAK, '\n')
     .replace(CLI_UNSAFE_DISPLAY_CHARS, (ch) => (ch === '\n' ? ch : ''))
     .replace(PREVIEW_BLANK_RUN, (run) => ` [${run.length} blank characters] `)
     .replace(/\n/g, ' \u23CE ');
+}
+
+/** Size of what the preview received, so a wall of short lines cannot hide where the message starts. */
+function formatPreviewSize(label: string, val: string): string {
+  const characters = Array.from(val).length;
+  const lines = val.split(PREVIEW_LINE_BREAK).length;
+  return `  ${label} size: ${characters} character${characters === 1 ? '' : 's'}, ${lines} line${lines === 1 ? '' : 's'}`;
 }
 
 function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
@@ -1430,6 +1439,7 @@ function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
   if (preview !== undefined) {
     if (preview.text !== undefined) {
       lines.push(`  Preview text: ${formatPreviewField(preview.text)}`);
+      lines.push(formatPreviewSize('Preview text', preview.text));
     }
     if (preview.quotedMessageId !== undefined) {
       lines.push(`  Preview quoted message: ${formatPreviewField(preview.quotedMessageId)}`);
@@ -1445,6 +1455,7 @@ function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
     }
     if (preview.caption !== undefined) {
       lines.push(`  Preview caption: ${formatPreviewField(preview.caption)}`);
+      lines.push(formatPreviewSize('Preview caption', preview.caption));
     }
     if (preview.targetMessageId !== undefined) {
       lines.push(`  Preview menu message: ${formatPreviewField(preview.targetMessageId)}`);

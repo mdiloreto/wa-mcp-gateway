@@ -430,7 +430,7 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 wa-owner outbox list --account work --status pending_approval --json
 
 # Approve (fetches & displays target alias, action, and sanitized payloadPreview before confirming so approvals are never blind; it stops before asking for a credential if the item cannot be fetched with a preview:
-# full text/caption with line breaks shown as " ⏎ " and long blank runs shown as "[N blank characters]", quoted message id, menu target, media type and hash, a warning when the message carries hidden characters, and a note when special characters are shown in a simplified form)
+# full text/caption with line breaks shown as " ⏎ " and long blank runs shown as "[N blank characters]", a size line after each (characters and lines), quoted message id, menu target, media type and hash, a warning when the message carries hidden characters, and a note when special characters are shown in a simplified form)
 wa-owner outbox approve <outboxId> --stepup-code 123456 --json
 wa-owner outbox reject <outboxId> --json
 

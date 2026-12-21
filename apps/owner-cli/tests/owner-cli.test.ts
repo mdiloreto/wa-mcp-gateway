@@ -3295,33 +3295,89 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect(broker.store.outbox.getById(targetId)?.status).not.toBe('pending_approval');
   });
 
-  describe('approval needs a preview', () => {
-    async function withFakeBroker(
-      respond: (url: string) => { readonly status: number; readonly body: unknown },
-      run: (socketPath: string, requests: string[]) => Promise<void>,
-    ) {
-      const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-fake-'));
-      const socketPath = path.join(rootDir, 'owner.sock');
-      const requests: string[] = [];
-      const server = createServer((req, res) => {
-        requests.push(`${req.method ?? ''} ${req.url ?? ''}`);
-        const answer = respond(req.url ?? '');
-        res.writeHead(answer.status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(answer.body));
-      });
-      await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-      try {
-        await run(socketPath, requests);
-      } finally {
-        await new Promise<void>((resolve) => {
-          server.close(() => {
-            resolve();
-          });
+  async function withFakeBroker(
+    respond: (url: string) => { readonly status: number; readonly body: unknown },
+    run: (socketPath: string, requests: string[]) => Promise<void>,
+  ) {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-fake-'));
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(`${req.method ?? ''} ${req.url ?? ''}`);
+      const answer = respond(req.url ?? '');
+      res.writeHead(answer.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(answer.body));
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      await run(socketPath, requests);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
         });
-        rmSync(rootDir, { recursive: true, force: true });
-      }
+      });
+      rmSync(rootDir, { recursive: true, force: true });
     }
+  }
 
+  describe('approval preview size lines', () => {
+    const approvalArgs = (id: string): string[] => [
+      'outbox',
+      'approve',
+      id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ];
+
+    it('prints the whole text of many short lines, then its size', async () => {
+      const text = Array.from({ length: 1000 }, () => 'x').join('\n');
+      const { socketPath, ids } = await seedPreviewOutbox([text]);
+      const run = await execCli(socketPath, approvalArgs(ids[0] ?? ''));
+      const shown = ` ${Array.from({ length: 1000 }, () => 'x').join(' \u23CE ')}`;
+      expect(run.stderr).toContain(`Preview text:${shown}\n  Preview text size: 1999 characters, 1000 lines\n`);
+    });
+
+    it('counts a caption, an emoji as one character and every kind of line break', async () => {
+      await withFakeBroker(
+        () => ({
+          status: 200,
+          body: {
+            items: [
+              {
+                outboxId: 'obx_missing',
+                accountId: 'work',
+                aliasId: 'als_x',
+                action: 'send:media',
+                status: 'pending_approval',
+                payloadPreview: { caption: 'a\u{1F600}\r\nb\rc\u2028d\u2029e\nf' },
+              },
+            ],
+          },
+        }),
+        async (socketPath) => {
+          const run = await execCli(socketPath, [
+            'outbox',
+            'approve',
+            'obx_missing',
+            '--stepup-passphrase',
+            PASSPHRASE,
+            '--json',
+          ]);
+          expect(run.stderr).toContain('\n  Preview caption size: 13 characters, 6 lines\n');
+        },
+      );
+    });
+
+    it('says 1 line for a one-line text', async () => {
+      const { socketPath, ids } = await seedPreviewOutbox(['h']);
+      const run = await execCli(socketPath, approvalArgs(ids[0] ?? ''));
+      expect(run.stderr).toContain('  Preview text size: 1 character, 1 line\n');
+    });
+  });
+
+  describe('approval needs a preview', () => {
     const approveArgs = ['outbox', 'approve', 'obx_missing', '--stepup-passphrase', PASSPHRASE, '--json'];
 
     it('stops when the outbox list fails', async () => {
