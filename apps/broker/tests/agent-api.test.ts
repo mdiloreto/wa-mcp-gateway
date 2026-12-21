@@ -778,14 +778,15 @@ describe('Broker Agent HTTP API v1', () => {
     const secret = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234';
     // The transport shows the option id when there is no label, and always sends it in the
     // reply's machine-readable fields, so both must pass the same scan as the label.
-    const replies = [
+    const blocked = [
       { selectedOptionId: 'opt_yes', selectedText: `Yes ${secret}` },
       { selectedOptionId: secret },
       { selectedOptionId: secret, selectedText: 'Yes' },
     ];
+    const clean = [{ selectedOptionId: 'opt_yes' }, { selectedOptionId: 'opt_yes', selectedText: 'Yes' }];
 
     const results: { httpStatus: number; code?: string; outboxStatus?: string }[] = [];
-    for (const [i, reply] of replies.entries()) {
+    for (const [i, reply] of [...blocked, ...clean].entries()) {
       const res = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.sendMenuReply, sendOnlyToken, {
         accountId: 'acct-1',
         aliasId,
@@ -813,10 +814,13 @@ describe('Broker Agent HTTP API v1', () => {
       dispatchedOptionIds: slot1.sentMenuReplies.map((m) => m.selectedOptionId),
       tripwireAuditEvents: h.broker.store.audit.list({ eventType: 'secret_tripwire_blocked' }).length,
     }).toEqual({
-      results: replies.map(() => ({ httpStatus: 422, code: 'ERR_SECRET_TRIPWIRE' })),
-      menuOutboxRows: 0,
-      dispatchedOptionIds: [],
-      tripwireAuditEvents: replies.length,
+      results: [
+        ...blocked.map(() => ({ httpStatus: 422, code: 'ERR_SECRET_TRIPWIRE' })),
+        ...clean.map(() => ({ httpStatus: 200, outboxStatus: 'queued' })),
+      ],
+      menuOutboxRows: clean.length,
+      dispatchedOptionIds: clean.map((reply) => reply.selectedOptionId),
+      tripwireAuditEvents: blocked.length,
     });
   });
 
