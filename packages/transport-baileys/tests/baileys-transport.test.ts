@@ -2225,6 +2225,9 @@ describe('BaileysAccountTransport', () => {
     transport.onEvent((event) => events.push(event));
     await transport.connect();
     fakeSocket.emit('connection.update', { connection: 'open' });
+    vi.spyOn(transport, 'cacheInboundMessageForLookup').mockImplementationOnce(() => {
+      throw new Error('boom');
+    });
 
     const requestedJid = '15550101001@s.whatsapp.net';
     const fetchPromise = transport.fetchHistory({
@@ -2238,10 +2241,10 @@ describe('BaileysAccountTransport', () => {
       contacts: [],
       messages: [
         {
-          // A timestamp outside the JS Date range makes the inbound mapper throw.
+          // The first mapping throws, whatever the cause.
           key: { id: 'HIST-BAD', remoteJid: requestedJid, fromMe: false },
           message: { conversation: 'malformed' },
-          messageTimestamp: 1e16,
+          messageTimestamp: 1_690_000_001,
         },
         {
           key: { id: 'HIST-GOOD', remoteJid: requestedJid, fromMe: false },
@@ -2896,9 +2899,90 @@ describe('BaileysAccountTransport', () => {
         event.event === 'receipt' ? [[event.payload.messageId, event.payload.timestamp]] : [],
       );
       expect(receipts).toEqual([
+        ['UPD-FAR', '2026-12-08T12:00:00.000Z'],
         ['UPD-OK', '2027-01-15T08:00:00.000Z'],
+        ['RCPT-FAR', '2026-12-08T12:00:00.000Z'],
         ['RCPT-OK', '2027-01-15T08:00:00.000Z'],
       ]);
+    });
+
+    it('keeps a message whose timestamp is outside Date range, and accepts only four-digit years', async () => {
+      const { fakeSocket, events } = await openTransport();
+      const jid = '15550001111@s.whatsapp.net';
+      const text = (id: string, messageTimestamp: number) => ({
+        key: { id, remoteJid: jid, fromMe: false },
+        message: { conversation: 'hi' },
+        messageTimestamp,
+      });
+      fakeSocket.emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          text('TS-FAR', 9e15),
+          text('TS-Y10000', 253_402_300_800),
+          text('TS-Y9999', 253_402_300_799),
+        ],
+      });
+      expect(inbound(events).map((row) => [row.messageId, row.timestamp])).toEqual([
+        ['TS-FAR', '2026-12-08T12:00:00.000Z'],
+        ['TS-Y10000', '2026-12-08T12:00:00.000Z'],
+        ['TS-Y9999', '9999-12-31T23:59:59.000Z'],
+      ]);
+    });
+
+    it('drops a menu date in year 10000 or later and keeps one in year 9999', async () => {
+      const { fakeSocket, events } = await openTransport();
+      const menu = (id: string, expiresAt: number) => ({
+        key: { id, remoteJid: '15550001111@s.whatsapp.net', fromMe: false },
+        message: {
+          interactiveMessage: {
+            body: { text: 'menu' },
+            nativeFlowMessage: {
+              buttons: [
+                { name: 'quick_reply', buttonParamsJson: JSON.stringify({ id: 'a', display_text: 'A', expiresAt }) },
+              ],
+            },
+          },
+        },
+      });
+      fakeSocket.emit('messages.upsert', {
+        type: 'notify',
+        messages: [menu('M-Y10000', 253_402_300_800), menu('M-Y9999', 253_402_300_799)],
+      });
+      expect(inbound(events).map((row) => row.menuOptions?.expiresAtHint)).toEqual([
+        undefined,
+        '9999-12-31T23:59:59.000Z',
+      ]);
+    });
+
+    it('never takes a message with an out-of-range timestamp as the history anchor', async () => {
+      const { transport, fakeSocket, events } = await openTransport();
+      const page = (messages: object[]) => {
+        fakeSocket.emit('messaging-history.set', {
+          chats: [],
+          contacts: [],
+          messages,
+          syncType: proto.HistorySync.HistorySyncType.ON_DEMAND,
+        });
+      };
+      const row = (id: string, messageTimestamp: number) => ({
+        key: { id, remoteJid: PN, fromMe: false },
+        message: { conversation: id },
+        messageTimestamp,
+      });
+
+      const mixed = transport.fetchHistory({ ...request(PN), includeOldest: true });
+      page([row('H-FAR', 9e15), row('H-OK', 1_690_000_000)]);
+      await expect(mixed).resolves.toMatchObject({
+        received: 2,
+        oldest: { messageId: 'H-OK', fromMe: false, timestampMs: 1_690_000_000_000 },
+      });
+      expect(inbound(events).map((r) => r.messageId)).toEqual(['H-FAR', 'H-OK']);
+
+      const onlyFar = transport.fetchHistory({ ...request(PN), includeOldest: true });
+      page([row('H-FAR-2', 9e15)]);
+      const result = await onlyFar;
+      expect(result.received).toBe(1);
+      expect(result.oldest).toBeUndefined();
     });
 
     it('does not emit group messages from senders whose PN user part is invalid', async () => {

@@ -75,6 +75,7 @@ import { AtomicAuthStore } from './auth-store.js';
 import type { AtomicFsOps } from './fs-atomic.js';
 import {
   extractMediaDescriptor,
+  hasUsableMessageTimestamp,
   mapChatsToKnownChats,
   mapContactsToKnownChats,
   mapGroupsToKnownChats,
@@ -1588,7 +1589,7 @@ export class BaileysAccountTransport implements AccountTransport {
         }
         pending.received += 1;
         const timestampMs = Date.parse(row.timestamp);
-        if (msg.messageTimestamp == null || !Number.isFinite(timestampMs) || timestampMs < 0) {
+        if (!hasUsableMessageTimestamp(msg.messageTimestamp) || !Number.isFinite(timestampMs) || timestampMs < 0) {
           pending.incomplete = true;
         } else if (pending.oldest === undefined || timestampMs < pending.oldest.timestampMs) {
           pending.oldest = { messageId: row.messageId, fromMe: row.fromMe, timestampMs };
