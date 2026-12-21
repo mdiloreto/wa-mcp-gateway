@@ -258,4 +258,20 @@ describe('untrusted inbound data framing and Unicode sanitization', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('accepts an optional positive directText indicator and rejects non-true values', () => {
+    const base = sanitizeUntrustedInboundFields({ text: 'Plain hello' });
+    expect('directText' in base).toBe(false);
+    expect(UntrustedInboundFieldsSchema.parse(base)).toEqual(base);
+
+    const direct = { ...base, directText: true as const };
+    expect(UntrustedInboundFieldsSchema.parse(direct)).toEqual(direct);
+
+    expect(
+      UntrustedInboundFieldsSchema.safeParse({ ...base, directText: false }).success,
+    ).toBe(false);
+    expect(
+      UntrustedInboundFieldsSchema.safeParse({ ...base, directText: 'true' }).success,
+    ).toBe(false);
+  });
 });

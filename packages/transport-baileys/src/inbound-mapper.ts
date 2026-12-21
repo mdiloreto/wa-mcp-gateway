@@ -587,6 +587,103 @@ function extractQuotedText(quoted: WAMessageContent | null | undefined): string 
   return undefined;
 }
 
+interface ForwardingContextInfo {
+  readonly forwardingScore?: number | null;
+  readonly isForwarded?: boolean | null;
+  readonly forwardOrigin?: number | null;
+  readonly forwardedNewsletterMessageInfo?: unknown;
+  readonly businessMessageForwardInfo?: unknown;
+  readonly forwardedAiBotMessageInfo?: unknown;
+}
+
+interface DirectOriginalText {
+  readonly text: string;
+}
+
+const DIRECT_TEXT_COMPANION_KEYS = new Set([
+  'conversation',
+  'extendedTextMessage',
+  'messageContextInfo',
+  'senderKeyDistributionMessage',
+  'fastRatchetKeySenderKeyDistributionMessage',
+]);
+
+const FORWARDED_CONTEXT_FIELDS = [
+  'forwardedNewsletterMessageInfo',
+  'businessMessageForwardInfo',
+  'forwardedAiBotMessageInfo',
+] as const;
+
+function hasForwardingMarker(contextInfo: ForwardingContextInfo | null | undefined): boolean {
+  if (contextInfo === null || contextInfo === undefined) {
+    return false;
+  }
+  if (contextInfo.isForwarded === true) {
+    return true;
+  }
+  if (
+    contextInfo.forwardingScore !== undefined &&
+    contextInfo.forwardingScore !== null &&
+    contextInfo.forwardingScore !== 0
+  ) {
+    return true;
+  }
+  if (
+    contextInfo.forwardOrigin !== undefined &&
+    contextInfo.forwardOrigin !== null &&
+    contextInfo.forwardOrigin !== 0
+  ) {
+    return true;
+  }
+  return FORWARDED_CONTEXT_FIELDS.some((key) => {
+    const value = contextInfo[key];
+    return value !== undefined && value !== null;
+  });
+}
+
+function extractDirectOriginalText(
+  rawMessage: WAMessageContent | null | undefined,
+): DirectOriginalText | undefined {
+  if (rawMessage === null || rawMessage === undefined || typeof rawMessage !== 'object') {
+    return undefined;
+  }
+  if (normalizeMessageContent(rawMessage) !== rawMessage) {
+    return undefined;
+  }
+  const rawRecord = rawMessage as unknown as Record<string, unknown>;
+  const ownKeys = Object.keys(rawRecord).filter((key) => {
+    const value = rawRecord[key];
+    return value !== undefined && value !== null;
+  });
+  if (ownKeys.some((key) => !DIRECT_TEXT_COMPANION_KEYS.has(key))) {
+    return undefined;
+  }
+  const hasConversation = typeof rawRecord.conversation === 'string';
+  const extendedRaw = rawRecord.extendedTextMessage;
+  const hasExtendedText = extendedRaw !== undefined && extendedRaw !== null;
+  if (hasConversation === hasExtendedText) {
+    return undefined;
+  }
+  if (hasConversation) {
+    return { text: rawRecord.conversation as string };
+  }
+  if (typeof extendedRaw !== 'object') {
+    return undefined;
+  }
+  const extended = extendedRaw as {
+    readonly text?: unknown;
+    readonly viewOnce?: unknown;
+    readonly contextInfo?: ForwardingContextInfo | null;
+  };
+  if (typeof extended.text !== 'string' || extended.viewOnce === true) {
+    return undefined;
+  }
+  if (hasForwardingMarker(extended.contextInfo)) {
+    return undefined;
+  }
+  return { text: extended.text };
+}
+
 export interface MediaDescriptor {
   readonly hasMedia: boolean;
   readonly mimeType?: string;
@@ -732,6 +829,16 @@ export function mapInboundWAMessage(
   };
 
   const fields = sanitizeUntrustedInboundFields(rawFields);
+  const directOriginalText = extractDirectOriginalText(msg.message);
+  if (
+    directOriginalText !== undefined &&
+    fields.text !== undefined &&
+    !fields.text.truncated &&
+    fields.text.value.length > 0 &&
+    fields.text.value === directOriginalText.text
+  ) {
+    fields.directText = true;
+  }
   const menuOptions = extractMenuOptions(content);
   const participantJid =
     typeof msg.key.participant === 'string' && msg.key.participant.length > 0

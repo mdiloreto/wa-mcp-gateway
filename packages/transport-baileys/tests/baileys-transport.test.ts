@@ -4588,3 +4588,280 @@ describe('mapInboundWAMessage structured menuOptions extraction', () => {
     expect(TransportInboundMessageEventPayloadSchema.safeParse(mixed).success).toBe(true);
   });
 });
+
+describe('mapInboundWAMessage directText positive original-text indicator', () => {
+  const fixedNowMs = Date.parse('2026-12-20T12:00:00.000Z');
+
+  function baseKey(id: string) {
+    return {
+      id,
+      remoteJid: '15550101001@s.whatsapp.net',
+      fromMe: false,
+    };
+  }
+
+  function expectDirectTextAbsent(fields: Record<string, unknown> | undefined): void {
+    expect(fields).toBeDefined();
+    expect('directText' in (fields ?? {})).toBe(false);
+  }
+
+  it('sets directText for unmodified direct conversation and extendedTextMessage only', () => {
+    const conversation = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-DIRECT-CONV'),
+        messageTimestamp: 1700003000,
+        message: { conversation: 'Plain hello' },
+      },
+      fixedNowMs,
+    );
+    expect(conversation?.fields.text?.value).toBe('Plain hello');
+    expect(conversation?.fields.directText).toBe(true);
+    expect(TransportInboundMessageEventPayloadSchema.parse(conversation)).toMatchObject({
+      fields: { directText: true },
+    });
+
+    const extended = mapInboundWAMessage(
+      {
+        key: {
+          id: 'MSG-DIRECT-EXT',
+          remoteJid: '120363012345678901@g.us',
+          participant: '1234567890:2@lid',
+          fromMe: false,
+        },
+        messageTimestamp: 1700003001,
+        message: {
+          messageContextInfo: { messageSecret: new Uint8Array([1, 2, 3]) },
+          senderKeyDistributionMessage: { groupId: '120363012345678901@g.us' },
+          extendedTextMessage: { text: 'Direct extended text' },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(extended?.fields.text?.value).toBe('Direct extended text');
+    expect(extended?.fields.directText).toBe(true);
+    expect(TransportInboundMessageEventPayloadSchema.parse(extended)).toMatchObject({
+      fields: { directText: true },
+    });
+  });
+
+  it('keeps directText for quoted replies and never infers it from quoted or media content', () => {
+    const reply = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-DIRECT-REPLY'),
+        messageTimestamp: 1700003002,
+        message: {
+          extendedTextMessage: {
+            text: 'Reply body',
+            contextInfo: {
+              stanzaId: '3EB0AABBCCDD',
+              quotedMessage: { conversation: 'Quoted looking plain' },
+              forwardingScore: 0,
+              isForwarded: false,
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(reply?.fields.text?.value).toBe('Reply body');
+    expect(reply?.fields.quotedMessage?.value).toBe('Quoted looking plain');
+    expect(reply?.fields.directText).toBe(true);
+    expect(TransportInboundMessageEventPayloadSchema.parse(reply)).toMatchObject({
+      fields: { directText: true },
+    });
+
+    const quotedOnly = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-QUOTED-ONLY'),
+        messageTimestamp: 1700003003,
+        message: {
+          imageMessage: {
+            mimetype: 'image/jpeg',
+            contextInfo: {
+              stanzaId: '3EB0AABBCCDE',
+              quotedMessage: { conversation: 'Quoted plain content' },
+            },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(quotedOnly?.fields.text).toBeUndefined();
+    expect(quotedOnly?.fields.quotedMessage?.value).toBe('Quoted plain content');
+    expectDirectTextAbsent(quotedOnly?.fields);
+
+    const captionOnly = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-CAPTION-ONLY'),
+        messageTimestamp: 1700003004,
+        message: {
+          imageMessage: {
+            mimetype: 'image/jpeg',
+            caption: 'Media caption',
+          },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(captionOnly?.fields.caption?.value).toBe('Media caption');
+    expect(captionOnly?.fields.text).toBeUndefined();
+    expectDirectTextAbsent(captionOnly?.fields);
+  });
+
+  it('omits directText for forwarded messages including forwardingScore', () => {
+    const forwardedContextCases = [
+      { forwardingScore: 1 },
+      { isForwarded: true },
+      { forwardingScore: 2, isForwarded: false },
+      { forwardOrigin: proto.ContextInfo.ForwardOrigin.CHAT },
+    ] as const;
+
+    for (const [idx, contextInfo] of forwardedContextCases.entries()) {
+      const mapped = mapInboundWAMessage(
+        {
+          key: baseKey(`MSG-FORWARDED-${idx}`),
+          messageTimestamp: 1700003010 + idx,
+          message: {
+            extendedTextMessage: {
+              text: 'Forwarded body',
+              contextInfo,
+            },
+          },
+        },
+        fixedNowMs,
+      );
+      expect(mapped?.fields.text?.value).toBe('Forwarded body');
+      expectDirectTextAbsent(mapped?.fields);
+      expect(TransportInboundMessageEventPayloadSchema.safeParse(mapped).success).toBe(true);
+    }
+  });
+
+  it('omits directText for edited messages and ambiguous protocol companions', () => {
+    const editedWrapper = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-EDITED-WRAPPER'),
+        messageTimestamp: 1700003020,
+        message: {
+          editedMessage: { message: { extendedTextMessage: { text: 'Edited wrapper body' } } },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(editedWrapper?.fields.text?.value).toBe('Edited wrapper body');
+    expectDirectTextAbsent(editedWrapper?.fields);
+
+    const protocolEdit = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-EDITED-PROTOCOL'),
+        messageTimestamp: 1700003021,
+        message: {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+            key: { id: 'MSG-PROTOCOL-OLD' },
+            editedMessage: { conversation: 'Edited via protocol' },
+          },
+        },
+      },
+      fixedNowMs,
+    );
+    expect(protocolEdit?.fields.text).toBeUndefined();
+    expectDirectTextAbsent(protocolEdit?.fields);
+
+    const mixedProtocol = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-PROTOCOL-MIXED'),
+        messageTimestamp: 1700003022,
+        message: {
+          protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT },
+          conversation: 'Ambiguous companion',
+        },
+      },
+      fixedNowMs,
+    );
+    expect(mixedProtocol?.fields.text?.value).toBe('Ambiguous companion');
+    expectDirectTextAbsent(mixedProtocol?.fields);
+  });
+
+  it('omits directText for wrapped, view-once flag, interactive, and indirection-only content', () => {
+    const wrappedCases: WAMessage['message'][] = [
+      { ephemeralMessage: { message: { conversation: 'Ephemeral body' } } },
+      { viewOnceMessageV2: { message: { extendedTextMessage: { text: 'View once body' } } } },
+      {
+        documentWithCaptionMessage: {
+          message: { extendedTextMessage: { text: 'Caption wrapper body' } },
+        },
+      },
+      { associatedChildMessage: { message: { conversation: 'Child body' } } },
+      { extendedTextMessage: { text: 'View once flag body', viewOnce: true } },
+    ];
+
+    for (const [idx, message] of wrappedCases.entries()) {
+      const mapped = mapInboundWAMessage(
+        {
+          key: baseKey(`MSG-WRAPPED-${idx}`),
+          messageTimestamp: 1700003030 + idx,
+          message,
+        },
+        fixedNowMs,
+      );
+      expect(mapped?.fields.text?.value).toMatch(/body$/);
+      expectDirectTextAbsent(mapped?.fields);
+      expect(TransportInboundMessageEventPayloadSchema.safeParse(mapped).success).toBe(true);
+    }
+
+    const interactiveCases: WAMessage['message'][] = [
+      { buttonsMessage: { contentText: 'Button body', buttons: [] } },
+      { listMessage: { description: 'List body', sections: [] } },
+      { interactiveMessage: { body: { text: 'Interactive body' } } },
+    ];
+
+    for (const [idx, message] of interactiveCases.entries()) {
+      const mapped = mapInboundWAMessage(
+        {
+          key: baseKey(`MSG-INTERACTIVE-${idx}`),
+          messageTimestamp: 1700003040 + idx,
+          message,
+        },
+        fixedNowMs,
+      );
+      expect(mapped?.fields.text?.value).toMatch(/body$/);
+      expectDirectTextAbsent(mapped?.fields);
+      expect(TransportInboundMessageEventPayloadSchema.safeParse(mapped).success).toBe(true);
+    }
+  });
+
+  it('omits directText when text is truncated or changed by sanitization', () => {
+    const truncated = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-DIRECT-TRUNCATED'),
+        messageTimestamp: 1700003050,
+        message: { conversation: 'A'.repeat(4097) },
+      },
+      fixedNowMs,
+    );
+    expect(truncated?.fields.text?.truncated).toBe(true);
+    expectDirectTextAbsent(truncated?.fields);
+
+    const hiddenControl = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-DIRECT-HIDDEN'),
+        messageTimestamp: 1700003051,
+        message: { conversation: 'Hello\u202E world' },
+      },
+      fixedNowMs,
+    );
+    expect(hiddenControl?.fields.text?.value).toBe('Hello world');
+    expectDirectTextAbsent(hiddenControl?.fields);
+
+    const nfkcChanged = mapInboundWAMessage(
+      {
+        key: baseKey('MSG-DIRECT-NFKC'),
+        messageTimestamp: 1700003052,
+        message: { conversation: '\uFF28\uFF45\uFF4C\uFF4C\uFF4F' },
+      },
+      fixedNowMs,
+    );
+    expect(nfkcChanged?.fields.text?.value).toBe('Hello');
+    expectDirectTextAbsent(nfkcChanged?.fields);
+  });
+});

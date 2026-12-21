@@ -123,6 +123,7 @@ export const UntrustedInboundFieldsSchema = z.strictObject({
   vcard: UntrustedTextSchema.optional(),
   locationName: UntrustedTextSchema.optional(),
   reaction: UntrustedTextSchema.optional(),
+  directText: z.literal(true).optional(),
   truncated: z.boolean(),
 });
 

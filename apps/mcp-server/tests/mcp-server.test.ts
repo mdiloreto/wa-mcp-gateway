@@ -762,6 +762,89 @@ describe('apps/mcp-server — hardened stateless Streamable HTTP MCP server', ()
       }
     });
 
+    it('preserves a valid directText indicator and drops it when re-sanitization changes or truncates text', async () => {
+      fakeBroker.messages.set('acct-a', [
+        {
+          messageId: 'msg-direct-1',
+          accountId: 'acct-a',
+          aliasId: 'alias-a1',
+          direction: 'inbound',
+          origin: 'device',
+          timestamp: '2026-12-03T11:10:00Z',
+          cursor: 'cur-direct-1',
+          untrusted: true,
+          fields: {
+            untrusted: true,
+            truncated: false,
+            text: { untrusted: true, value: 'Direct hello', truncated: false },
+            directText: true,
+          },
+        },
+        {
+          messageId: 'msg-direct-changed',
+          accountId: 'acct-a',
+          aliasId: 'alias-a1',
+          direction: 'inbound',
+          origin: 'device',
+          timestamp: '2026-12-03T11:11:00Z',
+          cursor: 'cur-direct-2',
+          untrusted: true,
+          fields: {
+            untrusted: true,
+            truncated: false,
+            text: { untrusted: true, value: 'Changed\u202Etext', truncated: false },
+            directText: true,
+          },
+        },
+        {
+          messageId: 'msg-direct-truncated',
+          accountId: 'acct-a',
+          aliasId: 'alias-a1',
+          direction: 'inbound',
+          origin: 'device',
+          timestamp: '2026-12-03T11:12:00Z',
+          cursor: 'cur-direct-3',
+          untrusted: true,
+          fields: {
+            untrusted: true,
+            truncated: true,
+            text: { untrusted: true, value: 'A'.repeat(4096), truncated: true },
+            directText: true,
+          },
+        },
+      ]);
+      const client = await connectMcpClient(mcpUrl, TOKEN_A);
+      try {
+        const res = await client.callTool({
+          name: 'wa_messages_list',
+          arguments: { accountId: 'acct-a' },
+        });
+        expect(res.isError).not.toBe(true);
+        const data = res.structuredContent as {
+          messages: {
+            messageId: string;
+            fields: {
+              directText?: boolean;
+              text?: { untrusted: boolean; value: string; truncated: boolean };
+            };
+          }[];
+        };
+        const direct = data.messages.find((message) => message.messageId === 'msg-direct-1');
+        expect(direct?.fields.text?.value).toBe('Direct hello');
+        expect(direct?.fields.directText).toBe(true);
+        const changed = data.messages.find((message) => message.messageId === 'msg-direct-changed');
+        expect(changed?.fields.text?.value).toBe('Changedtext');
+        expect('directText' in (changed?.fields ?? {})).toBe(false);
+        const truncated = data.messages.find(
+          (message) => message.messageId === 'msg-direct-truncated',
+        );
+        expect(truncated?.fields.text?.truncated).toBe(true);
+        expect('directText' in (truncated?.fields ?? {})).toBe(false);
+      } finally {
+        await client.close();
+      }
+    });
+
     it('returns unchanged cursor without mutating token taint on empty wait timeout', async () => {
       fakeBroker.waitBehavior = 'timeout_fast';
       const tokenBefore = fakeBroker.tokens.get(TOKEN_READ_ONLY);

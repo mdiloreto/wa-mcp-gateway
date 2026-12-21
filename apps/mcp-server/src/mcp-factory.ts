@@ -255,6 +255,17 @@ function hardenUntrustedFields(fields: UntrustedInboundFields): UntrustedInbound
   }
 
   hardened.truncated = anyTruncated;
+  if (
+    fields.directText === true &&
+    fields.text !== undefined &&
+    hardened.text !== undefined &&
+    !fields.text.truncated &&
+    !hardened.text.truncated &&
+    hardened.text.value.length > 0 &&
+    hardened.text.value === fields.text.value
+  ) {
+    hardened.directText = true;
+  }
   return hardened;
 }
 
