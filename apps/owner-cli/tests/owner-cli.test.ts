@@ -3271,12 +3271,82 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
         approvalReason: 'default_policy',
         now: new Date(at).toISOString(),
       }).id;
+    const policy = await execCli(socketPath, [
+      'policy',
+      'set',
+      '--account',
+      'work',
+      '--profiles',
+      'mandate-scoped',
+      '--approval-default',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(policy.result.exitCode).toBe(0);
+    const l4Token = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'preview-l4',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--tier',
+      'L4',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(l4Token.result.exitCode).toBe(0);
+    const l4TokenId = (l4Token.json as { record: { id: string } }).record.id;
+    const grant = await execCli(socketPath, [
+      'elevation',
+      'grant',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--actions',
+      'send:text',
+      '--ttl',
+      '15m',
+      '--budget',
+      '10',
+      '--reason',
+      'preview lookup',
+      '--target-mode',
+      'whitelist',
+      '--aliases',
+      aliasId,
+      '--approval',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(grant.result.exitCode).toBe(0);
+    const grantId = (grant.json as { elevation: { id: string } }).elevation.id;
     let targetId = '';
     broker.store.database.transaction(() => {
       for (let i = 0; i < 1000; i += 1) {
         create(i, `older ${i}`, base);
       }
-      targetId = create(1000, 'newest item text', base + 5_000);
+      targetId = broker.store.outbox.create({
+        accountId: 'work',
+        aliasId,
+        tokenId: l4TokenId,
+        mandateId: null,
+        elevationGrantId: grantId,
+        action: 'send:text',
+        initialStatus: 'pending_approval',
+        idempotencyKey: 'cli-window-target',
+        payload: { action: 'send:text', text: 'newest item text' },
+        approvalReason: 'default_policy',
+        now: new Date(base + 5_000).toISOString(),
+      }).id;
     });
     const window = broker.store.outbox.list({ status: 'pending_approval', limit: 1000 });
     expect(window.some((item) => item.id === targetId)).toBe(false);
@@ -3291,7 +3361,10 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     ]);
     expect(run.stderr).toContain('Preview text: newest item text');
     expect(run.result.exitCode).toBe(0);
-    expect((run.json as { item: { outboxId: string } }).item.outboxId).toBe(targetId);
+    expect((run.json as { item: { outboxId: string; status: string } }).item).toMatchObject({
+      outboxId: targetId,
+      status: 'queued',
+    });
     expect(broker.store.outbox.getById(targetId)?.status).not.toBe('pending_approval');
   });
 
