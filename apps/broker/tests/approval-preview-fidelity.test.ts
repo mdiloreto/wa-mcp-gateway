@@ -219,7 +219,7 @@ describe('approval preview fidelity', () => {
     expect(pendingView(plain.body.outboxId)?.payloadPreview?.hiddenCharactersRemoved).toBe(false);
   });
 
-  it('shows the whole menu reply, with its target and flags', async () => {
+  it('shows the whole menu reply, with its target and flags', () => {
     const longLabel = `${'l'.repeat(399)}Z`;
     const row = h.broker.store.outbox.create({
       accountId: 'acct-1',
