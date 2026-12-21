@@ -147,6 +147,7 @@ export interface OwnerOutboxPayloadPreview {
   readonly caption?: string;
   readonly fileName?: string;
   readonly quotedMessageId?: string;
+  readonly targetMessageId?: string;
   readonly mimeType?: string;
   readonly mediaSha256?: string;
   readonly hiddenCharactersRemoved?: boolean;

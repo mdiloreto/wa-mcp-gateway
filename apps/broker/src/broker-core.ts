@@ -268,6 +268,7 @@ export interface OwnerOutboxPayloadPreview {
   readonly caption?: string;
   readonly fileName?: string;
   readonly quotedMessageId?: string;
+  readonly targetMessageId?: string;
   readonly mimeType?: string;
   readonly mediaSha256?: string;
   /** True when the text, caption or file name carries characters a reader cannot see. */
@@ -539,11 +540,6 @@ function sanitizePreviewField(
   };
 }
 
-function sanitizePreviewString(raw: string, fieldName: 'text' | 'caption' | 'fileName'): string {
-  const sanitized = sanitizePreviewField(raw, fieldName).value;
-  return sanitized.length > 256 ? `${sanitized.slice(0, 253)}...` : sanitized;
-}
-
 function previewFlags(
   fields: readonly SanitizedPreviewField[],
 ): Pick<
@@ -579,11 +575,14 @@ function buildOwnerOutboxPayloadPreview(record: OutboxRecord): OwnerOutboxPayloa
       ...previewFlags(caption !== undefined ? [fileName, caption] : [fileName]),
     };
   }
+  const selectedOptionId = sanitizePreviewField(payload.selectedOptionId, 'text');
+  const selectedText =
+    payload.selectedText !== undefined ? sanitizePreviewField(payload.selectedText, 'text') : undefined;
   return {
-    selectedOptionId: sanitizePreviewString(payload.selectedOptionId, 'text'),
-    ...(payload.selectedText !== undefined
-      ? { selectedText: sanitizePreviewString(payload.selectedText, 'text') }
-      : {}),
+    targetMessageId: payload.targetMessageId,
+    selectedOptionId: selectedOptionId.value,
+    ...(selectedText !== undefined ? { selectedText: selectedText.value } : {}),
+    ...previewFlags(selectedText !== undefined ? [selectedOptionId, selectedText] : [selectedOptionId]),
   };
 }
 
@@ -6432,19 +6431,24 @@ export class BrokerCore {
       getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
 
-    if (
-      input.quotedMessageId !== undefined &&
-      !this.store.messages
-        .verifySameChatQuotedMessageIds(input.accountId, [
-          { aliasId: input.aliasId, quotedMessageId: input.quotedMessageId },
-        ])
-        .has(formatSameChatQuoteKey(input.aliasId, input.quotedMessageId))
-    ) {
-      throw new GatewayError(
-        'ERR_VALIDATION',
-        'quotedMessageId does not reference a message in this chat',
-        { field: 'quotedMessageId' },
+    if (input.quotedMessageId !== undefined) {
+      if (account === null) {
+        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+      }
+      const readExclusions = this.getAgentReadExclusionContext(account, token.id);
+      const verifiedQuotes = this.verifyReadableSameChatQuotes(
+        input.accountId,
+        [{ aliasId: input.aliasId, quotedMessageId: input.quotedMessageId }],
+        readExclusions.excludedAliasIds,
+        readExclusions.excludedParticipantJids,
       );
+      if (!verifiedQuotes.has(formatSameChatQuoteKey(input.aliasId, input.quotedMessageId))) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'quotedMessageId does not reference a message in this chat',
+          { field: 'quotedMessageId' },
+        );
+      }
     }
 
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
@@ -7297,6 +7301,54 @@ export class BrokerCore {
     );
   }
 
+  /**
+   * Keys (`formatSameChatQuoteKey`) of the quoted messages that are stored in the same chat and whose
+   * author the token may read. A quote of a message that fails either test looks the same to callers.
+   */
+  private verifyReadableSameChatQuotes(
+    accountId: string,
+    quoteRefs: readonly { readonly aliasId: string; readonly quotedMessageId: string }[],
+    excludedAliasIds?: ReadonlySet<string>,
+    excludedParticipantJids?: ReadonlySet<string>,
+  ): Set<string> {
+    const verified =
+      quoteRefs.length > 0
+        ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
+        : new Set<string>();
+
+    if (
+      ((excludedAliasIds === undefined || excludedAliasIds.size === 0) &&
+        (excludedParticipantJids === undefined || excludedParticipantJids.size === 0)) ||
+      verified.size === 0
+    ) {
+      return verified;
+    }
+
+    // A quote of a message authored by a read-blacklisted participant is not verified (#8).
+    for (const ref of quoteRefs) {
+      const key = formatSameChatQuoteKey(ref.aliasId, ref.quotedMessageId);
+      if (!verified.has(key)) {
+        continue;
+      }
+      const quotedMsg = this.store.messages.getByMessageId(accountId, ref.quotedMessageId);
+      const quotedParticipantJid =
+        excludedParticipantJids !== undefined && excludedParticipantJids.size > 0
+          ? this.store.messages.getParticipantJidByMessageId(accountId, ref.quotedMessageId)
+          : null;
+      if (
+        (quotedMsg !== null &&
+          (excludedAliasIds?.has(quotedMsg.aliasId) === true ||
+            (quotedMsg.participantAliasId !== undefined &&
+              excludedAliasIds?.has(quotedMsg.participantAliasId) === true))) ||
+        (quotedParticipantJid !== null &&
+          excludedParticipantJids?.has(quotedParticipantJid) === true)
+      ) {
+        verified.delete(key);
+      }
+    }
+    return verified;
+  }
+
   private projectAgentMessages(
     token: TokenRecord,
     account: AccountRecord,
@@ -7338,39 +7390,12 @@ export class BrokerCore {
         ? this.store.aliases.getExistingIds(accountId, candidateParticipantIds)
         : new Set<string>();
 
-    const verifiedQuotes =
-      quoteRefs.length > 0
-        ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
-        : new Set<string>();
-
-    // Strip quotedMessageId if the referenced message was authored by a read-blacklisted participant (#8).
-    if (
-      ((excludedAliasIds !== undefined && excludedAliasIds.size > 0) ||
-        (excludedParticipantJids !== undefined && excludedParticipantJids.size > 0)) &&
-      verifiedQuotes.size > 0
-    ) {
-      for (const ref of quoteRefs) {
-        const key = formatSameChatQuoteKey(ref.aliasId, ref.quotedMessageId);
-        if (!verifiedQuotes.has(key)) {
-          continue;
-        }
-        const quotedMsg = this.store.messages.getByMessageId(accountId, ref.quotedMessageId);
-        const quotedParticipantJid =
-          excludedParticipantJids !== undefined && excludedParticipantJids.size > 0
-            ? this.store.messages.getParticipantJidByMessageId(accountId, ref.quotedMessageId)
-            : null;
-        if (
-          (quotedMsg !== null &&
-            (excludedAliasIds?.has(quotedMsg.aliasId) === true ||
-              (quotedMsg.participantAliasId !== undefined &&
-                excludedAliasIds?.has(quotedMsg.participantAliasId) === true))) ||
-          (quotedParticipantJid !== null &&
-            excludedParticipantJids?.has(quotedParticipantJid) === true)
-        ) {
-          verifiedQuotes.delete(key);
-        }
-      }
-    }
+    const verifiedQuotes = this.verifyReadableSameChatQuotes(
+      accountId,
+      quoteRefs,
+      excludedAliasIds,
+      excludedParticipantJids,
+    );
 
     return records.map((record) => {
       const participantAliasId =

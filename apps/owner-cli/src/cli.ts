@@ -1439,6 +1439,9 @@ function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
     if (preview.caption !== undefined) {
       lines.push(`  Preview caption: ${safeMultiline(preview.caption)}`);
     }
+    if (preview.targetMessageId !== undefined) {
+      lines.push(`  Preview menu message: ${safeText(preview.targetMessageId)}`);
+    }
     if (preview.selectedOptionId !== undefined) {
       lines.push(`  Preview option: ${safeText(preview.selectedOptionId)}`);
     }

@@ -15,6 +15,7 @@ const STORED_MESSAGE_ID = 'INBOUNDMSG0001';
 describe('approval preview fidelity', () => {
   let h: TestBrokerHarness;
   let token: string;
+  let tokenId: string;
   let aliasId: string;
   let slot: Awaited<ReturnType<TestBrokerHarness['connectSlot']>>;
 
@@ -47,6 +48,7 @@ describe('approval preview fidelity', () => {
       stepUp: await createStepUpCred(h.socketPath, 'token:issue', tokParams),
     });
     token = issued.token;
+    tokenId = issued.record.id;
     const polParams = {
       accountId: 'acct-1',
       aliasId: null,
@@ -215,5 +217,140 @@ describe('approval preview fidelity', () => {
 
     const plain = await sendText({ text: 'payment', idempotencyKey: 'k-plain' });
     expect(pendingView(plain.body.outboxId)?.payloadPreview?.hiddenCharactersRemoved).toBe(false);
+  });
+
+  it('shows the whole menu reply, with its target and flags', async () => {
+    const longLabel = `${'l'.repeat(399)}Z`;
+    const row = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId,
+      tokenId,
+      mandateId: null,
+      elevationGrantId: null,
+      action: 'send:menu',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'k-menu',
+      payload: {
+        action: 'send:menu',
+        targetMessageId: STORED_MESSAGE_ID,
+        selectedOptionId: `${'o'.repeat(299)}\u200BZ`,
+        selectedText: longLabel,
+      },
+      approvalReason: 'default_policy',
+    });
+    const preview = pendingView(row.id)?.payloadPreview;
+    expect(preview?.targetMessageId).toBe(STORED_MESSAGE_ID);
+    expect(preview?.selectedText).toBe(longLabel);
+    expect(preview?.selectedOptionId).toBe(`${'o'.repeat(299)}Z`);
+    expect(preview?.hiddenCharactersRemoved).toBe(true);
+  });
+
+  describe('quotes of messages the token may not read', () => {
+    const GROUP_JID = '120363000000000001@g.us';
+    const LISTED_JID = '15551110002@s.whatsapp.net';
+    const UNLISTED_JID = '15551110003@s.whatsapp.net';
+    const OK_JID = '15551110004@s.whatsapp.net';
+    let groupAliasId: string;
+    let listedAliasId: string;
+
+    async function addAlias(alias: string, jid: string, type: 'dm' | 'group') {
+      const params = {
+        accountId: 'acct-1',
+        alias,
+        jid,
+        type,
+        displayName: alias,
+        allowlisted: true,
+      };
+      return h.broker.core.ownerAddAlias({
+        ...params,
+        stepUp: await createStepUpCred(h.socketPath, 'alias:add', params),
+      });
+    }
+
+    function inbound(messageId: string, participantJid: string) {
+      slot.emitEvent({
+        type: 'event',
+        slotId: 'slot-1',
+        event: 'inboundMessage',
+        timestamp: new Date().toISOString(),
+        payload: {
+          messageId,
+          remoteJid: GROUP_JID,
+          participantJid,
+          fromMe: false,
+          timestamp: new Date().toISOString(),
+          fields: sanitizeUntrustedInboundFields({ text: 'hello group' }),
+          hasMedia: false,
+        },
+      });
+    }
+
+    beforeEach(async () => {
+      listedAliasId = (await addAlias('listed', LISTED_JID, 'dm')).id;
+      groupAliasId = (await addAlias('team', GROUP_JID, 'group')).id;
+      const mandateParams = {
+        accountId: 'acct-1',
+        tokenIds: [tokenId],
+        aliasIds: [groupAliasId],
+        actions: ['send:text' as const],
+        budgetTotal: 10,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        approvalMode: 'required' as const,
+      };
+      h.broker.core.ownerCreateMandate({
+        ...mandateParams,
+        stepUp: await createStepUpCred(h.socketPath, 'mandate:create', mandateParams),
+      });
+      inbound('GROUPMSG_LISTED', LISTED_JID);
+      inbound('GROUPMSG_UNLISTED', UNLISTED_JID);
+      inbound('GROUPMSG_OK', OK_JID);
+      await waitUntil(
+        () => h.broker.store.messages.getByMessageId('acct-1', 'GROUPMSG_OK') !== null,
+      );
+      h.broker.core.ownerAddBlacklist({
+        accountId: 'acct-1',
+        aliasId: listedAliasId,
+        scope: 'read',
+        reason: 'read blacklist by alias',
+      });
+      h.broker.core.ownerAddBlacklist({
+        accountId: 'acct-1',
+        jids: [UNLISTED_JID],
+        scope: 'read',
+        reason: 'read blacklist by jid',
+      });
+    });
+
+    async function quote(quotedMessageId: string, key: string) {
+      const res = await fetch(`${h.baseUrl}${AGENT_API_V1_PATHS.sendText}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          accountId: 'acct-1',
+          aliasId: groupAliasId,
+          text: 'hi',
+          quotedMessageId,
+          idempotencyKey: key,
+        }),
+      });
+      return { status: res.status, body: await res.text() };
+    }
+
+    it.each(['GROUPMSG_LISTED', 'GROUPMSG_UNLISTED'])(
+      'answers a quote of %s like an unknown message and queues nothing',
+      async (quotedId) => {
+        const unknown = await quote('UNKNOWNMSG0001', 'k-unknown');
+        const blocked = await quote(quotedId, `k-${quotedId}`);
+        expect(blocked).toEqual(unknown);
+        expect(unknown.status).toBe(400);
+        expect(h.broker.store.outbox.list({ accountId: 'acct-1' })).toHaveLength(0);
+      },
+    );
+
+    it('lets a send-only token quote an allowed message', async () => {
+      const res = await quote('GROUPMSG_OK', 'k-allowed');
+      expect(res.status).toBe(200);
+    });
   });
 });
