@@ -245,6 +245,25 @@ describe('approval preview fidelity', () => {
     expect(preview?.hiddenCharactersRemoved).toBe(true);
   });
 
+  it.each([
+    ['hidden characters', 'target\u200BID0001', 'hiddenCharactersRemoved'],
+    ['more than the length cap', 'T'.repeat(5000), 'previewTruncated'],
+  ] as const)('flags a menu target id with %s', (_name, targetMessageId, flag) => {
+    const row = h.broker.store.outbox.create({
+      accountId: 'acct-1',
+      aliasId,
+      tokenId,
+      mandateId: null,
+      elevationGrantId: null,
+      action: 'send:menu',
+      initialStatus: 'pending_approval',
+      idempotencyKey: `k-menu-target-${flag}`,
+      payload: { action: 'send:menu', targetMessageId, selectedOptionId: 'opt-1' },
+      approvalReason: 'default_policy',
+    });
+    expect(pendingView(row.id)?.payloadPreview?.[flag]).toBe(true);
+  });
+
   describe('quotes of messages the token may not read', () => {
     const GROUP_JID = '120363000000000001@g.us';
     const LISTED_JID = '15551110002@s.whatsapp.net';

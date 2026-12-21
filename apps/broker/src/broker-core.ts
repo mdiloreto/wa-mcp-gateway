@@ -271,11 +271,11 @@ export interface OwnerOutboxPayloadPreview {
   readonly targetMessageId?: string;
   readonly mimeType?: string;
   readonly mediaSha256?: string;
-  /** True when the text, caption or file name carries characters a reader cannot see. */
+  /** True when any previewed field (text, caption, file name, menu target, option id or label) carries characters a reader cannot see. */
   readonly hiddenCharactersRemoved?: boolean;
   /** True when a compatibility form is shown in a simplified form (for example a superscript digit). */
   readonly charactersNormalized?: boolean;
-  /** True when the sanitizer's length cap shortened the previewed text or caption. */
+  /** True when the sanitizer's length cap shortened the previewed field. */
   readonly previewTruncated?: boolean;
   readonly selectedText?: string;
   readonly selectedOptionId?: string;
@@ -575,14 +575,19 @@ function buildOwnerOutboxPayloadPreview(record: OutboxRecord): OwnerOutboxPayloa
       ...previewFlags(caption !== undefined ? [fileName, caption] : [fileName]),
     };
   }
+  const targetMessageId = sanitizePreviewField(payload.targetMessageId, 'text');
   const selectedOptionId = sanitizePreviewField(payload.selectedOptionId, 'text');
   const selectedText =
     payload.selectedText !== undefined ? sanitizePreviewField(payload.selectedText, 'text') : undefined;
   return {
-    targetMessageId: payload.targetMessageId,
+    targetMessageId: targetMessageId.value,
     selectedOptionId: selectedOptionId.value,
     ...(selectedText !== undefined ? { selectedText: selectedText.value } : {}),
-    ...previewFlags(selectedText !== undefined ? [selectedOptionId, selectedText] : [selectedOptionId]),
+    ...previewFlags(
+      selectedText !== undefined
+        ? [targetMessageId, selectedOptionId, selectedText]
+        : [targetMessageId, selectedOptionId],
+    ),
   };
 }
 
