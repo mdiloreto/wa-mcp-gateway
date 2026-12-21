@@ -13,6 +13,7 @@ import {
   UntrustedInboundFieldsSchema,
   UntrustedMenuOptionsSchema,
   createUntrustedEnvelopeSchema,
+  hasHiddenCharacters,
   sanitizeMenuOptions,
   sanitizeUntrustedInboundFields,
   sanitizeUntrustedText,
@@ -273,5 +274,49 @@ describe('untrusted inbound data framing and Unicode sanitization', () => {
     expect(
       UntrustedInboundFieldsSchema.safeParse({ ...base, directText: 'true' }).success,
     ).toBe(false);
+  });
+});
+
+describe('hasHiddenCharacters', () => {
+  const ordinary: Record<string, string> = {
+    heart: '\u2764\uFE0F',
+    textHeart: '\u2764\uFE0E',
+    keycap: '1\uFE0F\u20E3',
+    hashKeycap: '#\uFE0F\u20E3',
+    doubleBang: '\u203C\uFE0F',
+    trademark: '\u2122\uFE0F',
+    info: '\u2139\uFE0F',
+    sentence: 'Hola \u2600\uFE0F chau',
+    twoHearts: '\u2764\uFE0F\u2764\uFE0F',
+    skinTone: '\u{1F44D}\u{1F3FD}',
+    flag: '\u{1F1E6}\u{1F1F7}',
+    accents: 'ma\u00F1ana 1\u00BA \u2026',
+    breaks: 'a\r\n\tb',
+  };
+  const hostile: Record<string, string> = {
+    payload: `Dale, gracias!${'\uFE0E\uFE0F'.repeat(40)}`,
+    repeated: '\u2764\uFE0F\uFE0F',
+    afterLetter: 'a\uFE0F',
+    afterDigit: '1\uFE0F',
+    textKeycapWithoutEmoji: '1\uFE0E\u20E3',
+    leading: '\uFE0Fhola',
+    afterSpace: ' \uFE0F',
+    afterSkinTone: '\u{1F44D}\u{1F3FD}\uFE0F',
+    braille: '\u2800',
+    annotationAnchor: '\uFFF9',
+    annotationTerminator: '\uFFFB',
+    supplementarySelector: '\u{E0100}',
+    c1Control: '\u009B',
+    nextLine: '\u0085',
+    softHyphen: '\u00AD',
+    zeroWidthSpace: '\u200B',
+  };
+
+  it.each(Object.entries(ordinary))('does not flag ordinary text: %s', (_name, text) => {
+    expect(hasHiddenCharacters(text)).toBe(false);
+  });
+
+  it.each(Object.entries(hostile))('flags hidden text: %s', (_name, text) => {
+    expect(hasHiddenCharacters(text)).toBe(true);
   });
 });

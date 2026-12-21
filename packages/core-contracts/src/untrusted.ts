@@ -144,15 +144,27 @@ export interface RawInboundFields {
 }
 
 /**
- * Characters a reader cannot see: a superset of HIDDEN_CONTROL_REGEX. Emoji and text presentation
- * selectors, tabs and line breaks are ordinary in messages, so they are left out.
+ * Characters a reader cannot see: a superset of HIDDEN_CONTROL_REGEX. Tabs and line breaks are
+ * ordinary in messages, and emoji and text presentation selectors are ordinary only after an emoji
+ * (see STRAY_SELECTOR_REGEX), so those are left out.
  */
 const INVISIBLE_CHARACTER_REGEX =
-  /(?![\uFE0E\uFE0F])\p{Default_Ignorable_Code_Point}|(?![\t\n\r])\p{Cc}/u;
+  /(?![\uFE0E\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cf}]|(?![\t\n\r])\p{Cc}|\u2800/u;
 
-/** True when `input` carries characters a reader cannot see, before or after NFKC normalization. */
+/** A presentation selector that follows neither an emoji nor a keycap base. */
+const STRAY_SELECTOR_REGEX = /(?<!\p{Extended_Pictographic}|[0-9#*](?=\uFE0F\u20E3))[\uFE0E\uFE0F]/u;
+
+/**
+ * True when `input` carries characters a reader cannot see. Invisible characters are checked before
+ * and after NFKC normalization; stray selectors only on the raw text, because NFKC turns some
+ * emoji into plain letters and would leave their selector looking stray.
+ */
 export function hasHiddenCharacters(input: string): boolean {
-  return INVISIBLE_CHARACTER_REGEX.test(input) || INVISIBLE_CHARACTER_REGEX.test(input.normalize('NFKC'));
+  return (
+    STRAY_SELECTOR_REGEX.test(input) ||
+    INVISIBLE_CHARACTER_REGEX.test(input) ||
+    INVISIBLE_CHARACTER_REGEX.test(input.normalize('NFKC'))
+  );
 }
 
 export function sanitizeUntrustedText(
