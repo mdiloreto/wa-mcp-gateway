@@ -180,8 +180,8 @@ WhatsApp multi-device sessions address a linked account's self-chat ("Message Yo
 
 Outbound `text`, `caption`, and `fileName` fields are scanned by `scanOutboundText` / `assertNoOutboundSecrets` for high-signal patterns:
 - Provider API keys and tokens: OpenAI (`sk-...`), Anthropic (`sk-ant-...`), GitHub (`ghp_`, `github_pat_`, `gho_`, `ghs_`, `ghu_`, `ghr_`), AWS (`AKIA...`/`ASIA...`), Google (`AIza...`), Slack (`xox[baprs]-`).
-- Cryptographic & auth material: JWTs (`eyJ...` with valid JSON header), PEM private key headers (`-----BEGIN ... PRIVATE KEY-----`), high-entropy `Bearer <token>` headers, and secret assignments (`password=`, `secret=`, `api_key=`, etc.).
-- Payment cards: 13–19 digit sequences passing Luhn checksum validation (excluding all-identical digit strings).
+- Cryptographic & auth material: JWTs (`eyJ...` with valid JSON header), PEM private key headers (`-----BEGIN ... PRIVATE KEY-----`), high-entropy `Bearer <token>` headers, and secret assignments (`password=`, `secret=`, `api_key=`, etc.). Assignment scans exempt only complete, delimited mask literals (`[REDACTED]`, `«redacted-secret»`, `«redacted»`) or all-star masks (three or more `*`), while other assignment values retain the four-character minimum; masked values must end the line (possibly after whitespace) or be followed by a comma/semicolon field separator whose next character is whitespace or end, and optional `.!?` prose punctuation is accepted only for unquoted colon+space assignments.
+- Payment cards: 13–19 digit runs (digit groups separated by one space or hyphen) passing Luhn checksum validation (excluding all-identical digit strings), scanning overlapping digit-group windows but never substrings inside a contiguous 20+ digit ID; only a standalone whole run of exactly two real `YYYY-MM-DD YYYY-MM-DD` calendar dates in 2000–2099 is exempt.
 
 **Zero Secret Echo**: The scanner returns and logs **only** matched `ruleIds`—never the matched secret substring.
 

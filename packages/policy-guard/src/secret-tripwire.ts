@@ -42,8 +42,14 @@ const PEM_PRIVATE_KEY_REGEX =
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/;
 const BEARER_REGEX = /\bBearer\s+([A-Za-z0-9._~+/=-]{20,})\b/gi;
 const SECRET_ASSIGNMENT_REGEX =
-  /\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key|client_secret)\s*[:=]\s*(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;]{4,}))/gi;
-const PAYMENT_CARD_CANDIDATE_REGEX = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g;
+  /\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key|client_secret)(\s*[:=]\s*)(?:"([^"\r\n]{4,}|\*{3})"|'([^'\r\n]{4,}|\*{3})'|([^\s"'`,;]{4,}|\*{3}))/gi;
+const EXPLICIT_SECRET_MASK_LITERALS = new Set([
+  '[REDACTED]',
+  '«redacted-secret»',
+  '«redacted»',
+]);
+const ISO_DATE_REGEX = /^20\d\d-\d\d-\d\d$/;
+const DATE_PAIR_TRAILING_PUNCTUATION = '.,;!?';
 
 function shannonEntropy(input: string): number {
   if (input.length === 0) {
@@ -112,16 +118,62 @@ export function isValidLuhnCardNumber(digitsOnly: string): boolean {
   return sum % 10 === 0;
 }
 
+function isValidUtcIsoDate(value: string): boolean {
+  if (!ISO_DATE_REGEX.test(value)) {
+    return false;
+  }
+  const iso = `${value}T00:00:00.000Z`;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === iso;
+}
+
+function isDatePairBoundaryAllowed(text: string, start: number, end: number): boolean {
+  if (start > 0 && !/\s/.test(text.charAt(start - 1))) {
+    return false;
+  }
+  if (end === text.length || /\s/.test(text.charAt(end))) {
+    return true;
+  }
+  const after = text.charAt(end);
+  if (!DATE_PAIR_TRAILING_PUNCTUATION.includes(after)) {
+    return false;
+  }
+  return end + 1 === text.length || /\s/.test(text.charAt(end + 1));
+}
+
+function isStandaloneIsoDatePair(text: string, start: number, end: number): boolean {
+  if (!isDatePairBoundaryAllowed(text, start, end)) {
+    return false;
+  }
+  const dates = text.slice(start, end).split(' ');
+  return dates.length === 2 && dates.every((date) => isValidUtcIsoDate(date));
+}
+
 function containsLuhnPaymentCard(text: string): boolean {
-  PAYMENT_CARD_CANDIDATE_REGEX.lastIndex = 0;
-  let match: RegExpExecArray | null = PAYMENT_CARD_CANDIDATE_REGEX.exec(text);
-  while (match !== null) {
-    const candidate = match[0];
-    const digits = candidate.replace(/[ -]/g, '');
-    if (digits.length >= 13 && digits.length <= 19 && isValidLuhnCardNumber(digits)) {
-      return true;
+  for (const match of text.matchAll(/\d+(?:[ -]\d+)*/g)) {
+    const run = match[0];
+    const runStart = match.index;
+    const runEnd = runStart + run.length;
+    if (isStandaloneIsoDatePair(text, runStart, runEnd)) {
+      continue;
     }
-    match = PAYMENT_CARD_CANDIDATE_REGEX.exec(text);
+    const groups = run.split(/[ -]/);
+    for (let end = 0; end < groups.length; end += 1) {
+      let digits = '';
+      for (let start = end; start >= 0; start -= 1) {
+        const group = groups[start];
+        if (group === undefined || group.length > 19) {
+          break;
+        }
+        digits = group + digits;
+        if (digits.length > 19) {
+          break;
+        }
+        if (digits.length >= 13 && isValidLuhnCardNumber(digits)) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -152,12 +204,48 @@ function containsHighEntropyBearer(text: string): boolean {
   return false;
 }
 
+function isAllowedAssignmentMask(separator: string, value: string, isQuoted: boolean): boolean {
+  if (/^\*+$/.test(value) || EXPLICIT_SECRET_MASK_LITERALS.has(value)) {
+    return true;
+  }
+  if (isQuoted || !/^\s*: +$/.test(separator) || !/[.!?]$/.test(value)) {
+    return false;
+  }
+  const unpunctated = value.slice(0, -1);
+  return EXPLICIT_SECRET_MASK_LITERALS.has(unpunctated) || /^\*{3,}$/.test(unpunctated);
+}
+
+function isDelimitedAfterAssignment(text: string, end: number): boolean {
+  let cursor = end;
+  while (cursor < text.length && /[^\S\r\n]/.test(text.charAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor === text.length) {
+    return true;
+  }
+  const delimiter = text.charAt(cursor);
+  if (delimiter === '\r' || delimiter === '\n') {
+    return true;
+  }
+  if (delimiter !== ',' && delimiter !== ';') {
+    return false;
+  }
+  const nextIndex = cursor + 1;
+  return nextIndex === text.length || /\s/.test(text.charAt(nextIndex));
+}
+
 function containsSecretAssignment(text: string): boolean {
   SECRET_ASSIGNMENT_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null = SECRET_ASSIGNMENT_REGEX.exec(text);
   while (match !== null) {
-    const assignedValue = match[1] ?? match[2] ?? match[3] ?? '';
-    if (assignedValue.length >= 4 && !/^\*+$/.test(assignedValue)) {
+    const separator = match[1] ?? '';
+    const isQuoted = match[2] !== undefined || match[3] !== undefined;
+    const assignedValue = match[2] ?? match[3] ?? match[4] ?? '';
+    const matchEnd = match.index + match[0].length;
+    if (
+      !isAllowedAssignmentMask(separator, assignedValue, isQuoted) ||
+      !isDelimitedAfterAssignment(text, matchEnd)
+    ) {
       return true;
     }
     match = SECRET_ASSIGNMENT_REGEX.exec(text);

@@ -204,9 +204,19 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'API_KEY: "[REDACTED]"',
     "API_KEY: '«redacted-secret»'",
     'password: "***"',
+    'password=***',
+    'password=***; next',
+    'password=***\t',
+    'password: [REDACTED]   ',
+    'API_KEY: [REDACTED]\t; rotación completa.',
+    'API_KEY: [REDACTED];\nrotación completa.',
+    'password="[REDACTED]" , next',
+    'password="[REDACTED]",',
   ])('allows explicit masks (%#)', (payload) => {
     expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
-    expect(() => assertNoOutboundSecrets(payload)).not.toThrow();
+    expect(() => {
+      assertNoOutboundSecrets(payload);
+    }).not.toThrow();
   });
 
   const blockedCases: [string, string[], string?][] = [
@@ -217,6 +227,17 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     ['API_KEY: actualizado', ['secret_assignment']],
     ['password="[REDACTED]"tail', ['secret_assignment']],
     ['password=[REDACTED]"tail', ['secret_assignment']],
+    ['password="[REDACTED]".suffix', ['secret_assignment']],
+    ['password=[REDACTED] synthetic-tail', ['secret_assignment']],
+    ['password: [REDACTED] synthetic-tail', ['secret_assignment']],
+    ['password="[REDACTED]"!', ['secret_assignment']],
+    ['API_KEY: "[REDACTED]"!', ['secret_assignment']],
+    ['password=[REDACTED],synthetic-tail', ['secret_assignment']],
+    ['password="[REDACTED]";synthetic-tail', ['secret_assignment']],
+    ['password=*** synthetic-tail', ['secret_assignment']],
+    ['password="***"!', ['secret_assignment']],
+    ['secret=pwd =synthetic-tail', ['secret_assignment']],
+    ['secret=pwd\n=synthetic-tail', ['secret_assignment']],
     ['password=***!', ['secret_assignment']],
     ['password=[REDACTED].', ['secret_assignment']],
     ['API_KEY: "[REDACTED] extra"', ['secret_assignment']],
@@ -228,7 +249,9 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     const result = scanOutboundText(payload);
     expect(result).toEqual({ blocked: true, ruleIds });
     if (leaked !== undefined) expect(JSON.stringify(result)).not.toContain(leaked);
-    const err = expectGatewayError(() => assertNoOutboundSecrets(payload), 'ERR_SECRET_TRIPWIRE');
+    const err = expectGatewayError(() => {
+      assertNoOutboundSecrets(payload);
+    }, 'ERR_SECRET_TRIPWIRE');
     expect(err.details?.ruleIds).toEqual(ruleIds);
     if (leaked !== undefined) expect(JSON.stringify(err.toEnvelope())).not.toContain(leaked);
   });
@@ -239,10 +262,14 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
       caption: 'password: «redacted»',
       fileName: 'secret=****',
     };
-    expect(() => assertNoOutboundSecrets(masked)).not.toThrow();
+    expect(() => {
+      assertNoOutboundSecrets(masked);
+    }).not.toThrow();
     const value = 'synthetic-field-value';
     const err = expectGatewayError(
-      () => assertNoOutboundSecrets({ ...masked, [field]: `password=${value}` }),
+      () => {
+        assertNoOutboundSecrets({ ...masked, [field]: `password=${value}` });
+      },
       'ERR_SECRET_TRIPWIRE',
     );
     expect(err.details?.ruleIds).toEqual(['secret_assignment']);
@@ -250,9 +277,16 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
   });
 
   it('allows valid standalone ISO date pairs without matching a payment card', () => {
-    const payload = 'Operación completada. Fechas: 2026-12-21 2026-12-25.';
-    expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
-    expect(() => assertNoOutboundSecrets(payload)).not.toThrow();
+    const payloads = [
+      'Operación completada. Fechas: 2026-12-21 2026-12-25.',
+      'Fechas: 2024-02-29 2026-01-08.',
+    ];
+    for (const payload of payloads) {
+      expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
+      expect(() => {
+        assertNoOutboundSecrets(payload);
+      }).not.toThrow();
+    }
   });
 
   it.each([
@@ -264,13 +298,18 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'Referencia: 2026122120261225',
     'Fechas: 2026-13-04 2026-12-25.',
     'Fechas: 2026-12-21 2026-12-33.',
+    'Fechas: 2026-02-29 2026-01-06.',
     'Fechas: 2026-12-21 2026-12-25. Tarjeta: 4111111111111111.',
     '2 ' + '4' + '1'.repeat(15),
     'Operación completada. Fechas: 2026-12-21 2026-12-25. Referencia: 1797884400003.',
+    'Fechas: 2026-12-21 2026-12-25x.',
+    'x2026-12-21 2026-12-25.',
   ])('blocks Luhn payment card matches (%#)', (payload) => {
     const result = scanOutboundText(payload);
     expect(result).toEqual({ blocked: true, ruleIds: ['payment_card_luhn'] });
-    const err = expectGatewayError(() => assertNoOutboundSecrets(payload), 'ERR_SECRET_TRIPWIRE');
+    const err = expectGatewayError(() => {
+      assertNoOutboundSecrets(payload);
+    }, 'ERR_SECRET_TRIPWIRE');
     expect(err.details?.ruleIds).toEqual(['payment_card_luhn']);
   });
 });
