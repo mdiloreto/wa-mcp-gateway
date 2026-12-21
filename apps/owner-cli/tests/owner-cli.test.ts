@@ -3062,6 +3062,92 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     expect((inlineBatchRun.json as { status: string }).status).toBe('completed');
   });
 
+  it('shows the quoted id, hidden-character warning and visible line break before approval', async () => {
+    const { socketPath, broker } = await setupV13Fixture();
+
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--name',
+      'Work preview',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550004444@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+    const aliasAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      'bob',
+      '--jid',
+      '15557778888@s.whatsapp.net',
+      '--type',
+      'dm',
+      '--name',
+      'Bob',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(aliasAdd.result.exitCode).toBe(0);
+    const aliasId = (aliasAdd.json as { alias: { id: string } }).alias.id;
+    const tokRes = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'preview-agent',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tokRes.result.exitCode).toBe(0);
+    const tokenId = (tokRes.json as { record: { id: string } }).record.id;
+
+    const pending = broker.store.outbox.create({
+      accountId: 'work',
+      aliasId,
+      tokenId,
+      mandateId: null,
+      elevationGrantId: null,
+      action: 'send:text',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'cli-preview-fidelity',
+      payload: {
+        action: 'send:text',
+        text: `Total 100\n000\u2028ok\u200B${'\nx'.repeat(2000)}END`,
+        quotedMessageId: 'QUOTEDMSG0001',
+      },
+      approvalReason: 'default_policy',
+    });
+
+    const approve = await execCli(socketPath, [
+      'outbox',
+      'approve',
+      pending.id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(approve.stderr).toContain('Preview quoted message: QUOTEDMSG0001');
+    expect(approve.stderr).toContain('WARNING: the message contains hidden');
+    expect(approve.stderr).toContain('Preview text: Total 100 \u23CE 000 \u23CE ok \u23CE x');
+    expect(approve.stderr).toContain('\u23CE xEND\n');
+    expect(approve.stderr).not.toContain('Total 100\n000');
+  });
+
   it('supports two-phase Passkey CLI approval (--stepup-passkey + --stepup-challenge-id and --wait-passkey)', async () => {
     const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-passkey-'));
     const dbPath = path.join(rootDir, 'broker.db');

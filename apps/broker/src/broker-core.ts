@@ -17,6 +17,7 @@ import {
   ElevationTargetModeSchema,
   GATEWAY_CAPABILITIES,
   GatewayError,
+  hasHiddenCharacters,
   DEFAULT_CHAT_BACKFILL_COUNT,
   MAX_AGENT_MEDIA_BYTES,
   MAX_AUTO_ALIASES_PER_ACCOUNT,
@@ -266,6 +267,15 @@ export interface OwnerOutboxPayloadPreview {
   readonly text?: string;
   readonly caption?: string;
   readonly fileName?: string;
+  readonly quotedMessageId?: string;
+  readonly mimeType?: string;
+  readonly mediaSha256?: string;
+  /** True when the text, caption or file name carries characters a reader cannot see. */
+  readonly hiddenCharactersRemoved?: boolean;
+  /** True when a compatibility form is shown in a simplified form (for example a superscript digit). */
+  readonly charactersNormalized?: boolean;
+  /** True when the sanitizer's length cap shortened the previewed text or caption. */
+  readonly previewTruncated?: boolean;
   readonly selectedText?: string;
   readonly selectedOptionId?: string;
 }
@@ -509,24 +519,64 @@ function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
   };
 }
 
+interface SanitizedPreviewField {
+  readonly value: string;
+  readonly hiddenRemoved: boolean;
+  readonly normalized: boolean;
+  readonly truncated: boolean;
+}
+
+function sanitizePreviewField(
+  raw: string,
+  fieldName: 'text' | 'caption' | 'fileName',
+): SanitizedPreviewField {
+  const sanitized = sanitizeUntrustedText(raw, fieldName);
+  return {
+    value: sanitized.value,
+    hiddenRemoved: hasHiddenCharacters(raw),
+    normalized: raw.normalize('NFKC') !== raw.normalize('NFC'),
+    truncated: sanitized.truncated,
+  };
+}
+
 function sanitizePreviewString(raw: string, fieldName: 'text' | 'caption' | 'fileName'): string {
-  const sanitized = sanitizeUntrustedText(raw, fieldName).value;
+  const sanitized = sanitizePreviewField(raw, fieldName).value;
   return sanitized.length > 256 ? `${sanitized.slice(0, 253)}...` : sanitized;
+}
+
+function previewFlags(
+  fields: readonly SanitizedPreviewField[],
+): Pick<
+  OwnerOutboxPayloadPreview,
+  'hiddenCharactersRemoved' | 'charactersNormalized' | 'previewTruncated'
+> {
+  return {
+    hiddenCharactersRemoved: fields.some((field) => field.hiddenRemoved),
+    charactersNormalized: fields.some((field) => field.normalized),
+    ...(fields.some((field) => field.truncated) ? { previewTruncated: true } : {}),
+  };
 }
 
 function buildOwnerOutboxPayloadPreview(record: OutboxRecord): OwnerOutboxPayloadPreview {
   const payload = record.payload;
   if (payload.action === 'send:text') {
+    const text = sanitizePreviewField(payload.text, 'text');
     return {
-      text: sanitizePreviewString(payload.text, 'text'),
+      text: text.value,
+      ...(payload.quotedMessageId !== undefined ? { quotedMessageId: payload.quotedMessageId } : {}),
+      ...previewFlags([text]),
     };
   }
   if (payload.action === 'send:media') {
+    const caption =
+      payload.caption !== undefined ? sanitizePreviewField(payload.caption, 'caption') : undefined;
+    const fileName = sanitizePreviewField(payload.fileName, 'fileName');
     return {
-      fileName: sanitizePreviewString(payload.fileName, 'fileName'),
-      ...(payload.caption !== undefined
-        ? { caption: sanitizePreviewString(payload.caption, 'caption') }
-        : {}),
+      fileName: fileName.value,
+      mimeType: payload.mimeType,
+      mediaSha256: payload.mediaSha256,
+      ...(caption !== undefined ? { caption: caption.value } : {}),
+      ...previewFlags(caption !== undefined ? [fileName, caption] : [fileName]),
     };
   }
   return {
@@ -6381,6 +6431,21 @@ export class BrokerCore {
       getElevationRateUsedInWindow: (grant) => this.getElevationRateUsedInWindow(grant, nowMs),
       getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
+
+    if (
+      input.quotedMessageId !== undefined &&
+      !this.store.messages
+        .verifySameChatQuotedMessageIds(input.accountId, [
+          { aliasId: input.aliasId, quotedMessageId: input.quotedMessageId },
+        ])
+        .has(formatSameChatQuoteKey(input.aliasId, input.quotedMessageId))
+    ) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'quotedMessageId does not reference a message in this chat',
+        { field: 'quotedMessageId' },
+      );
+    }
 
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
       principalId,

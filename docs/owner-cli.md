@@ -429,7 +429,8 @@ The anchor is the oldest stored WhatsApp timestamp for the alias (`anchor: "stor
 # Inspect pending approvals or uncertain sends (includes sanitized payloadPreview)
 wa-owner outbox list --account work --status pending_approval --json
 
-# Approve (fetches & displays target alias, action, and sanitized payloadPreview before confirming so approvals are never blind)
+# Approve (fetches & displays target alias, action, and sanitized payloadPreview before confirming so approvals are never blind:
+# full text/caption with line breaks shown as " ⏎ ", quoted message id, media type and hash, a warning when the message carries hidden characters, and a note when special characters are shown in a simplified form)
 wa-owner outbox approve <outboxId> --stepup-code 123456 --json
 wa-owner outbox reject <outboxId> --json
 

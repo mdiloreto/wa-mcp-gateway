@@ -1405,7 +1405,13 @@ async function resolveStepUpCredential(
 
 function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
   const safeText = (val: string): string =>
-    stripAsciiControls(sanitizeUntrustedText(val, 256).value);
+    stripAsciiControls(sanitizeUntrustedText(val, 4096).value);
+  // Message content must never print a raw line break, so it cannot forge a preview line. The marker
+  // is longer than a line break, so it goes in after the length cap.
+  const safeMultiline = (val: string): string =>
+    stripAsciiControls(
+      sanitizeUntrustedText(val, 4096).value.replace(/\r\n|[\r\n\u2028\u2029]/g, ' \u23CE '),
+    );
   const lines = [
     `Approving outbox item '${item.outboxId}':`,
     `  Account: ${item.accountId}`,
@@ -1416,19 +1422,41 @@ function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
   const preview = item.payloadPreview;
   if (preview !== undefined) {
     if (preview.text !== undefined) {
-      lines.push(`  Preview text: ${safeText(preview.text)}`);
+      lines.push(`  Preview text: ${safeMultiline(preview.text)}`);
+    }
+    if (preview.quotedMessageId !== undefined) {
+      lines.push(`  Preview quoted message: ${safeText(preview.quotedMessageId)}`);
     }
     if (preview.fileName !== undefined) {
       lines.push(`  Preview file: ${safeText(preview.fileName)}`);
     }
+    if (preview.mimeType !== undefined) {
+      lines.push(`  Preview media type: ${safeText(preview.mimeType)}`);
+    }
+    if (preview.mediaSha256 !== undefined) {
+      lines.push(`  Preview media sha256: ${safeText(preview.mediaSha256)}`);
+    }
     if (preview.caption !== undefined) {
-      lines.push(`  Preview caption: ${safeText(preview.caption)}`);
+      lines.push(`  Preview caption: ${safeMultiline(preview.caption)}`);
     }
     if (preview.selectedOptionId !== undefined) {
       lines.push(`  Preview option: ${safeText(preview.selectedOptionId)}`);
     }
     if (preview.selectedText !== undefined) {
       lines.push(`  Preview label: ${safeText(preview.selectedText)}`);
+    }
+    if (preview.hiddenCharactersRemoved === true) {
+      lines.push(
+        '  WARNING: the message contains hidden or non-visible characters that this preview does not show.',
+      );
+    }
+    if (preview.charactersNormalized === true) {
+      lines.push(
+        '  Note: some special characters are shown in a simplified form (for example, a superscript 2 as 2).',
+      );
+    }
+    if (preview.previewTruncated === true) {
+      lines.push('  WARNING: this preview is shorter than the message that will be sent.');
     }
   }
   return `${lines.join('\n')}\n`;

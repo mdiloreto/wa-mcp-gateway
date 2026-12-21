@@ -143,6 +143,18 @@ export interface RawInboundFields {
   readonly reaction?: string | null;
 }
 
+/**
+ * Characters a reader cannot see: a superset of HIDDEN_CONTROL_REGEX. Emoji and text presentation
+ * selectors, tabs and line breaks are ordinary in messages, so they are left out.
+ */
+const INVISIBLE_CHARACTER_REGEX =
+  /(?![\uFE0E\uFE0F])\p{Default_Ignorable_Code_Point}|(?![\t\n\r])\p{Cc}/u;
+
+/** True when `input` carries characters a reader cannot see, before or after NFKC normalization. */
+export function hasHiddenCharacters(input: string): boolean {
+  return INVISIBLE_CHARACTER_REGEX.test(input) || INVISIBLE_CHARACTER_REGEX.test(input.normalize('NFKC'));
+}
+
 export function sanitizeUntrustedText(
   input: string,
   fieldOrMaxLength: UntrustedFieldName | number,
