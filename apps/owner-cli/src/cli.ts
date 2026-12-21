@@ -1403,15 +1403,22 @@ async function resolveStepUpCredential(
   return { kind: 'credential', stepUp: undefined };
 }
 
+const PREVIEW_BLANK_RUN = /[\s\u2800]{9,}/gu;
+
+/**
+ * One display form for every preview field. Stripping comes before collapsing so an invisible
+ * character between blanks cannot split a run, and line breaks become a visible marker so message
+ * content cannot forge a preview line or push the real text off the screen.
+ */
+function formatPreviewField(val: string): string {
+  return sanitizeUntrustedText(val, 4096)
+    .value.replace(/\r\n|[\r\u2028\u2029]/g, '\n')
+    .replace(CLI_UNSAFE_DISPLAY_CHARS, (ch) => (ch === '\n' ? ch : ''))
+    .replace(PREVIEW_BLANK_RUN, (run) => ` [${run.length} blank characters] `)
+    .replace(/\n/g, ' \u23CE ');
+}
+
 function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
-  const safeText = (val: string): string =>
-    stripAsciiControls(sanitizeUntrustedText(val, 4096).value);
-  // Message content must never print a raw line break, so it cannot forge a preview line. The marker
-  // is longer than a line break, so it goes in after the length cap.
-  const safeMultiline = (val: string): string =>
-    stripAsciiControls(
-      sanitizeUntrustedText(val, 4096).value.replace(/\r\n|[\r\n\u2028\u2029]/g, ' \u23CE '),
-    );
   const lines = [
     `Approving outbox item '${item.outboxId}':`,
     `  Account: ${item.accountId}`,
@@ -1422,31 +1429,31 @@ function formatOutboxApprovalPreview(item: OwnerOutboxItemView): string {
   const preview = item.payloadPreview;
   if (preview !== undefined) {
     if (preview.text !== undefined) {
-      lines.push(`  Preview text: ${safeMultiline(preview.text)}`);
+      lines.push(`  Preview text: ${formatPreviewField(preview.text)}`);
     }
     if (preview.quotedMessageId !== undefined) {
-      lines.push(`  Preview quoted message: ${safeText(preview.quotedMessageId)}`);
+      lines.push(`  Preview quoted message: ${formatPreviewField(preview.quotedMessageId)}`);
     }
     if (preview.fileName !== undefined) {
-      lines.push(`  Preview file: ${safeText(preview.fileName)}`);
+      lines.push(`  Preview file: ${formatPreviewField(preview.fileName)}`);
     }
     if (preview.mimeType !== undefined) {
-      lines.push(`  Preview media type: ${safeText(preview.mimeType)}`);
+      lines.push(`  Preview media type: ${formatPreviewField(preview.mimeType)}`);
     }
     if (preview.mediaSha256 !== undefined) {
-      lines.push(`  Preview media sha256: ${safeText(preview.mediaSha256)}`);
+      lines.push(`  Preview media sha256: ${formatPreviewField(preview.mediaSha256)}`);
     }
     if (preview.caption !== undefined) {
-      lines.push(`  Preview caption: ${safeMultiline(preview.caption)}`);
+      lines.push(`  Preview caption: ${formatPreviewField(preview.caption)}`);
     }
     if (preview.targetMessageId !== undefined) {
-      lines.push(`  Preview menu message: ${safeText(preview.targetMessageId)}`);
+      lines.push(`  Preview menu message: ${formatPreviewField(preview.targetMessageId)}`);
     }
     if (preview.selectedOptionId !== undefined) {
-      lines.push(`  Preview option: ${safeText(preview.selectedOptionId)}`);
+      lines.push(`  Preview option: ${formatPreviewField(preview.selectedOptionId)}`);
     }
     if (preview.selectedText !== undefined) {
-      lines.push(`  Preview label: ${safeText(preview.selectedText)}`);
+      lines.push(`  Preview label: ${formatPreviewField(preview.selectedText)}`);
     }
     if (preview.hiddenCharactersRemoved === true) {
       lines.push(
@@ -1885,8 +1892,17 @@ export async function runOwnerCli(
   argv: readonly string[],
   io?: Partial<OwnerCliIo>,
 ): Promise<OwnerCliResult> {
-  const stdout = io?.stdout ?? ((text: string) => process.stdout.write(text));
-  const stderr = io?.stderr ?? ((text: string) => process.stderr.write(text));
+  // JSON.stringify leaves U+007F..U+009F raw, so escape them as text on the way out.
+  const escapeC1 = (text: string): string =>
+    text.replace(/[\u007F-\u009F]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const rawStdout = io?.stdout ?? ((text: string) => process.stdout.write(text));
+  const rawStderr = io?.stderr ?? ((text: string) => process.stderr.write(text));
+  const stdout = (text: string): void => {
+    rawStdout(escapeC1(text));
+  };
+  const stderr = (text: string): void => {
+    rawStderr(escapeC1(text));
+  };
   const env = io?.env ?? process.env;
   const renderQr = io?.renderQr ?? defaultRenderQr;
   const stepUpCtx: StepUpResolveContext = {
@@ -4303,21 +4319,20 @@ export async function runOwnerCli(
         assertAllowedFlags(parsed, 'outbox approve');
         const outboxId = requireTargetId(parsed, ['id'], 2, 'outboxId');
 
-        // M12: Always fetch and display target alias, action, and sanitized payloadPreview before confirming.
-        let previewItem: OwnerOutboxItemView | undefined;
-        try {
-          const pending = await client.listOutbox({ status: 'pending_approval', limit: 1000 });
-          previewItem = pending.items.find((item) => item.outboxId === outboxId);
-          if (previewItem === undefined) {
-            const all = await client.listOutbox({ limit: 1000 });
-            previewItem = all.items.find((item) => item.outboxId === outboxId);
-          }
-        } catch {
-          // Allow approve request to surface transport or broker errors directly.
+        // M12: Never ask for a credential before the content to approve has been shown.
+        const pending = await client.listOutbox({ status: 'pending_approval', limit: 1000 });
+        let previewItem = pending.items.find((item) => item.outboxId === outboxId);
+        if (previewItem === undefined) {
+          const all = await client.listOutbox({ limit: 1000 });
+          previewItem = all.items.find((item) => item.outboxId === outboxId);
         }
-        if (previewItem !== undefined) {
-          stderr(formatOutboxApprovalPreview(previewItem));
+        if (previewItem?.payloadPreview === undefined) {
+          throw new GatewayError(
+            'ERR_NOT_FOUND',
+            `Could not show the content of outbox item '${outboxId}', so nothing was approved. Only the first 1000 items are searched.`,
+          );
         }
+        stderr(formatOutboxApprovalPreview(previewItem));
 
         const stepUpRes = await resolveStepUpCredential(
           client,
