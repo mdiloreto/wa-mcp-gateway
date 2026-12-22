@@ -50,8 +50,9 @@ const EXPLICIT_SECRET_MASK_LITERALS = new Set([
 ]);
 const PAYMENT_CARD_CANDIDATE_REGEX = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g;
 // The lookahead lets overlapping candidates match; the digit guards keep them from slicing a longer number.
+// Four groups of four only count at the start of a series, or lists of years and amounts would match.
 const CARD_SHAPED_GROUPS_REGEX =
-  /(?<!\d)(?=(\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d))/g;
+  /(?<!\d)(?=(\d{13,19}|(?<!\b\d{4}[ -])\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d))/g;
 const ISO_DATE_REGEX = /^20\d\d-\d\d-\d\d$/;
 const DATE_RUN_TRAILING_PUNCTUATION = '.,;!?';
 // Post IDs are 19-digit snowflakes, longer than the 16 digits of the common card brands, so the

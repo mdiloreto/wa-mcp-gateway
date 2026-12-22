@@ -278,6 +278,10 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     expect(JSON.stringify(err.toEnvelope())).not.toContain(value);
   });
 
+  it('allows a list of four-digit numbers with a Luhn match in the middle', () => {
+    expect(scanOutboundText('2019 4111 1111 1111 1111 2021').blocked).toBe(false);
+  });
+
   it('allows valid standalone ISO date pairs without matching a payment card', () => {
     const payloads = [
       'Operación completada. Fechas: 2026-12-21 2026-12-25.',
