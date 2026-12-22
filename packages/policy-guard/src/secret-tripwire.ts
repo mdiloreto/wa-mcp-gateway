@@ -213,22 +213,9 @@ function isAllowedAssignmentMask(separator: string, value: string, isQuoted: boo
 }
 
 function isDelimitedAfterAssignment(text: string, end: number): boolean {
-  let cursor = end;
-  while (cursor < text.length && /[^\S\r\n]/.test(text.charAt(cursor))) {
-    cursor += 1;
-  }
-  if (cursor === text.length) {
-    return true;
-  }
-  const delimiter = text.charAt(cursor);
-  if (delimiter === '\r' || delimiter === '\n') {
-    return true;
-  }
-  if (delimiter !== ',' && delimiter !== ';') {
-    return false;
-  }
-  const nextIndex = cursor + 1;
-  return nextIndex === text.length || /\s/.test(text.charAt(nextIndex));
+  const delimiter = /[^\S\r\n]*(?:$|[\r\n]|[,;](?:\s|$))/y;
+  delimiter.lastIndex = end;
+  return delimiter.test(text);
 }
 
 function containsSecretAssignment(text: string): boolean {
@@ -239,14 +226,11 @@ function containsSecretAssignment(text: string): boolean {
     const isQuoted = match[2] !== undefined || match[3] !== undefined;
     const assignedValue = match[2] ?? match[3] ?? match[4] ?? '';
     const matchEnd = match.index + match[0].length;
-    if (/^\*+$/.test(assignedValue)) {
-      match = SECRET_ASSIGNMENT_REGEX.exec(text);
-      continue;
-    }
-    if (
-      !isAllowedAssignmentMask(separator, assignedValue, isQuoted) ||
-      !isDelimitedAfterAssignment(text, matchEnd)
-    ) {
+    const isMasked =
+      /^\*+$/.test(assignedValue) ||
+      (isAllowedAssignmentMask(separator, assignedValue, isQuoted) &&
+        isDelimitedAfterAssignment(text, matchEnd));
+    if (!isMasked) {
       return true;
     }
     match = SECRET_ASSIGNMENT_REGEX.exec(text);
