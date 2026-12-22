@@ -290,6 +290,14 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
   });
 
   it.each([
+    'parte 1/5 verificada: https://x.com/example/status/2000000000000000008',
+    'https://x.com/example/status/2000000000000000008.\nListo',
+    '(https://x.com/example/status/2000000000000000008)',
+  ])('allows an exact X post link whose ID passes Luhn (%#)', (payload) => {
+    expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
+  });
+
+  it.each([
     '1797884400003',
     'Operación autorizada. Referencia: 1797884400003',
     'https://example.com/ref/1797884400003',
@@ -304,6 +312,16 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'Operación completada. Fechas: 2026-12-21 2026-12-25. Referencia: 1797884400003.',
     'Fechas: 2026-12-21 2026-12-25x.',
     'x2026-12-21 2026-12-25.',
+    '2000000000000000008',
+    'https://x.com/example/status/4111111111111111',
+    'https://x.com/example/status/6000000000000000004',
+    'https://x.com/4111111111111111/status/2000000000000000008',
+    'https://x.com/example/status/2000000000000000008 4111 1111 1111 1111',
+    'https://x.com/example/status/2000000000000000008/4111111111111111',
+    'https://x.com/example/status/2000000000000000008?ref=1',
+    'https://x.com.example.com/example/status/2000000000000000008',
+    'https://example.com/?u=https://x.com/example/status/2000000000000000008',
+    'http://x.com/example/status/2000000000000000008',
   ])('blocks Luhn payment card matches (%#)', (payload) => {
     const result = scanOutboundText(payload);
     expect(result).toEqual({ blocked: true, ruleIds: ['payment_card_luhn'] });
