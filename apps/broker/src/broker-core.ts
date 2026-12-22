@@ -17,6 +17,7 @@ import {
   ElevationTargetModeSchema,
   GATEWAY_CAPABILITIES,
   GatewayError,
+  hasHiddenCharacters,
   DEFAULT_CHAT_BACKFILL_COUNT,
   MAX_AGENT_MEDIA_BYTES,
   MAX_AUTO_ALIASES_PER_ACCOUNT,
@@ -266,6 +267,16 @@ export interface OwnerOutboxPayloadPreview {
   readonly text?: string;
   readonly caption?: string;
   readonly fileName?: string;
+  readonly quotedMessageId?: string;
+  readonly targetMessageId?: string;
+  readonly mimeType?: string;
+  readonly mediaSha256?: string;
+  /** True when any previewed field (text, caption, file name, menu target, option id or label) carries characters a reader cannot see. */
+  readonly hiddenCharactersRemoved?: boolean;
+  /** True when a compatibility form is shown in a simplified form (for example a superscript digit). */
+  readonly charactersNormalized?: boolean;
+  /** True when the sanitizer's length cap shortened the previewed field. */
+  readonly previewTruncated?: boolean;
   readonly selectedText?: string;
   readonly selectedOptionId?: string;
 }
@@ -509,31 +520,74 @@ function toOutboxStatusView(record: OutboxRecord): OutboxStatusView {
   };
 }
 
-function sanitizePreviewString(raw: string, fieldName: 'text' | 'caption' | 'fileName'): string {
-  const sanitized = sanitizeUntrustedText(raw, fieldName).value;
-  return sanitized.length > 256 ? `${sanitized.slice(0, 253)}...` : sanitized;
+interface SanitizedPreviewField {
+  readonly value: string;
+  readonly hiddenRemoved: boolean;
+  readonly normalized: boolean;
+  readonly truncated: boolean;
+}
+
+function sanitizePreviewField(
+  raw: string,
+  fieldName: 'text' | 'caption' | 'fileName',
+): SanitizedPreviewField {
+  const sanitized = sanitizeUntrustedText(raw, fieldName);
+  return {
+    value: sanitized.value,
+    hiddenRemoved: hasHiddenCharacters(raw),
+    normalized: raw.normalize('NFKC') !== raw.normalize('NFC'),
+    truncated: sanitized.truncated,
+  };
+}
+
+function previewFlags(
+  fields: readonly SanitizedPreviewField[],
+): Pick<
+  OwnerOutboxPayloadPreview,
+  'hiddenCharactersRemoved' | 'charactersNormalized' | 'previewTruncated'
+> {
+  return {
+    hiddenCharactersRemoved: fields.some((field) => field.hiddenRemoved),
+    charactersNormalized: fields.some((field) => field.normalized),
+    ...(fields.some((field) => field.truncated) ? { previewTruncated: true } : {}),
+  };
 }
 
 function buildOwnerOutboxPayloadPreview(record: OutboxRecord): OwnerOutboxPayloadPreview {
   const payload = record.payload;
   if (payload.action === 'send:text') {
+    const text = sanitizePreviewField(payload.text, 'text');
     return {
-      text: sanitizePreviewString(payload.text, 'text'),
+      text: text.value,
+      ...(payload.quotedMessageId !== undefined ? { quotedMessageId: payload.quotedMessageId } : {}),
+      ...previewFlags([text]),
     };
   }
   if (payload.action === 'send:media') {
+    const caption =
+      payload.caption !== undefined ? sanitizePreviewField(payload.caption, 'caption') : undefined;
+    const fileName = sanitizePreviewField(payload.fileName, 'fileName');
     return {
-      fileName: sanitizePreviewString(payload.fileName, 'fileName'),
-      ...(payload.caption !== undefined
-        ? { caption: sanitizePreviewString(payload.caption, 'caption') }
-        : {}),
+      fileName: fileName.value,
+      mimeType: payload.mimeType,
+      mediaSha256: payload.mediaSha256,
+      ...(caption !== undefined ? { caption: caption.value } : {}),
+      ...previewFlags(caption !== undefined ? [fileName, caption] : [fileName]),
     };
   }
+  const targetMessageId = sanitizePreviewField(payload.targetMessageId, 'text');
+  const selectedOptionId = sanitizePreviewField(payload.selectedOptionId, 'text');
+  const selectedText =
+    payload.selectedText !== undefined ? sanitizePreviewField(payload.selectedText, 'text') : undefined;
   return {
-    selectedOptionId: sanitizePreviewString(payload.selectedOptionId, 'text'),
-    ...(payload.selectedText !== undefined
-      ? { selectedText: sanitizePreviewString(payload.selectedText, 'text') }
-      : {}),
+    targetMessageId: targetMessageId.value,
+    selectedOptionId: selectedOptionId.value,
+    ...(selectedText !== undefined ? { selectedText: selectedText.value } : {}),
+    ...previewFlags(
+      selectedText !== undefined
+        ? [targetMessageId, selectedOptionId, selectedText]
+        : [targetMessageId, selectedOptionId],
+    ),
   };
 }
 
@@ -5029,6 +5083,7 @@ export class BrokerCore {
 
   public ownerListOutbox(options?: {
     readonly accountId?: string;
+    readonly outboxId?: string;
     readonly status?: OutboxStatus;
     readonly limit?: number;
   }): OwnerOutboxView[] {
@@ -6382,6 +6437,26 @@ export class BrokerCore {
       getAccountUsageInWindow: this.buildAccountUsageGetter(input.accountId, nowMs),
     });
 
+    if (input.quotedMessageId !== undefined) {
+      if (account === null) {
+        throw new GatewayError('ERR_NOT_FOUND', `Account '${input.accountId}' not found`);
+      }
+      const readExclusions = this.getAgentReadExclusionContext(account, token.id);
+      const verifiedQuotes = this.verifyReadableSameChatQuotes(
+        input.accountId,
+        [{ aliasId: input.aliasId, quotedMessageId: input.quotedMessageId }],
+        readExclusions.excludedAliasIds,
+        readExclusions.excludedParticipantJids,
+      );
+      if (!verifiedQuotes.has(formatSameChatQuoteKey(input.aliasId, input.quotedMessageId))) {
+        throw new GatewayError(
+          'ERR_VALIDATION',
+          'quotedMessageId does not reference a message in this chat',
+          { field: 'quotedMessageId' },
+        );
+      }
+    }
+
     const executed = this.store.idempotency.execute<WaSendTextOutput>({
       principalId,
       accountId: input.accountId,
@@ -7232,6 +7307,54 @@ export class BrokerCore {
     );
   }
 
+  /**
+   * Keys (`formatSameChatQuoteKey`) of the quoted messages that are stored in the same chat and whose
+   * author the token may read. A quote of a message that fails either test looks the same to callers.
+   */
+  private verifyReadableSameChatQuotes(
+    accountId: string,
+    quoteRefs: readonly { readonly aliasId: string; readonly quotedMessageId: string }[],
+    excludedAliasIds?: ReadonlySet<string>,
+    excludedParticipantJids?: ReadonlySet<string>,
+  ): Set<string> {
+    const verified =
+      quoteRefs.length > 0
+        ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
+        : new Set<string>();
+
+    if (
+      ((excludedAliasIds === undefined || excludedAliasIds.size === 0) &&
+        (excludedParticipantJids === undefined || excludedParticipantJids.size === 0)) ||
+      verified.size === 0
+    ) {
+      return verified;
+    }
+
+    // A quote of a message authored by a read-blacklisted participant is not verified (#8).
+    for (const ref of quoteRefs) {
+      const key = formatSameChatQuoteKey(ref.aliasId, ref.quotedMessageId);
+      if (!verified.has(key)) {
+        continue;
+      }
+      const quotedMsg = this.store.messages.getByMessageId(accountId, ref.quotedMessageId);
+      const quotedParticipantJid =
+        excludedParticipantJids !== undefined && excludedParticipantJids.size > 0
+          ? this.store.messages.getParticipantJidByMessageId(accountId, ref.quotedMessageId)
+          : null;
+      if (
+        (quotedMsg !== null &&
+          (excludedAliasIds?.has(quotedMsg.aliasId) === true ||
+            (quotedMsg.participantAliasId !== undefined &&
+              excludedAliasIds?.has(quotedMsg.participantAliasId) === true))) ||
+        (quotedParticipantJid !== null &&
+          excludedParticipantJids?.has(quotedParticipantJid) === true)
+      ) {
+        verified.delete(key);
+      }
+    }
+    return verified;
+  }
+
   private projectAgentMessages(
     token: TokenRecord,
     account: AccountRecord,
@@ -7273,39 +7396,12 @@ export class BrokerCore {
         ? this.store.aliases.getExistingIds(accountId, candidateParticipantIds)
         : new Set<string>();
 
-    const verifiedQuotes =
-      quoteRefs.length > 0
-        ? this.store.messages.verifySameChatQuotedMessageIds(accountId, quoteRefs)
-        : new Set<string>();
-
-    // Strip quotedMessageId if the referenced message was authored by a read-blacklisted participant (#8).
-    if (
-      ((excludedAliasIds !== undefined && excludedAliasIds.size > 0) ||
-        (excludedParticipantJids !== undefined && excludedParticipantJids.size > 0)) &&
-      verifiedQuotes.size > 0
-    ) {
-      for (const ref of quoteRefs) {
-        const key = formatSameChatQuoteKey(ref.aliasId, ref.quotedMessageId);
-        if (!verifiedQuotes.has(key)) {
-          continue;
-        }
-        const quotedMsg = this.store.messages.getByMessageId(accountId, ref.quotedMessageId);
-        const quotedParticipantJid =
-          excludedParticipantJids !== undefined && excludedParticipantJids.size > 0
-            ? this.store.messages.getParticipantJidByMessageId(accountId, ref.quotedMessageId)
-            : null;
-        if (
-          (quotedMsg !== null &&
-            (excludedAliasIds?.has(quotedMsg.aliasId) === true ||
-              (quotedMsg.participantAliasId !== undefined &&
-                excludedAliasIds?.has(quotedMsg.participantAliasId) === true))) ||
-          (quotedParticipantJid !== null &&
-            excludedParticipantJids?.has(quotedParticipantJid) === true)
-        ) {
-          verifiedQuotes.delete(key);
-        }
-      }
-    }
+    const verifiedQuotes = this.verifyReadableSameChatQuotes(
+      accountId,
+      quoteRefs,
+      excludedAliasIds,
+      excludedParticipantJids,
+    );
 
     return records.map((record) => {
       const participantAliasId =

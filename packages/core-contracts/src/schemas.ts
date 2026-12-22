@@ -984,7 +984,7 @@ export const WaSendTextInputSchema = z.strictObject({
   aliasId: z.string().min(1),
   text: z.string().min(1).max(4096),
   idempotencyKey: z.string().min(1).max(128),
-  quotedMessageId: z.string().min(1).optional(),
+  quotedMessageId: z.string().regex(QUOTED_MESSAGE_ID_REGEX).optional(),
   mandateId: z.string().min(1).optional(),
 });
 export const WaSendTextOutputSchema = z.strictObject({

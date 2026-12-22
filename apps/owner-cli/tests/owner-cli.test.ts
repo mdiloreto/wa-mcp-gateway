@@ -1,5 +1,6 @@
 import { createHash, generateKeyPairSync, sign as cryptoSign, type KeyObject } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { createConnection, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -3060,6 +3061,450 @@ describe('wa-owner CLI end-to-end against real BrokerDaemon Owner Unix socket', 
     ]);
     expect(inlineBatchRun.result.exitCode).toBe(0);
     expect((inlineBatchRun.json as { status: string }).status).toBe('completed');
+  });
+
+  it('shows the quoted id, hidden-character warning and visible line break before approval', async () => {
+    const { socketPath, broker } = await setupV13Fixture();
+
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--name',
+      'Work preview',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550004444@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+    const aliasAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      'bob',
+      '--jid',
+      '15557778888@s.whatsapp.net',
+      '--type',
+      'dm',
+      '--name',
+      'Bob',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(aliasAdd.result.exitCode).toBe(0);
+    const aliasId = (aliasAdd.json as { alias: { id: string } }).alias.id;
+    const tokRes = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'preview-agent',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(tokRes.result.exitCode).toBe(0);
+    const tokenId = (tokRes.json as { record: { id: string } }).record.id;
+
+    const pending = broker.store.outbox.create({
+      accountId: 'work',
+      aliasId,
+      tokenId,
+      mandateId: null,
+      elevationGrantId: null,
+      action: 'send:text',
+      initialStatus: 'pending_approval',
+      idempotencyKey: 'cli-preview-fidelity',
+      payload: {
+        action: 'send:text',
+        text: `Total 100\n000\u2028ok\u200B${'\nx'.repeat(2000)}END`,
+        quotedMessageId: 'QUOTEDMSG0001',
+      },
+      approvalReason: 'default_policy',
+    });
+
+    const approve = await execCli(socketPath, [
+      'outbox',
+      'approve',
+      pending.id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(approve.stderr).toContain('Preview quoted message: QUOTEDMSG0001');
+    expect(approve.stderr).toContain('WARNING: the message contains hidden');
+    expect(approve.stderr).toContain('Preview text: Total 100 \u23CE 000 \u23CE ok \u23CE x');
+    expect(approve.stderr).toContain('\u23CE xEND\n');
+    expect(approve.stderr).not.toContain('Total 100\n000');
+  });
+
+  async function seedPreviewOutbox(texts: readonly string[]) {
+    const { socketPath, broker } = await setupV13Fixture();
+    const acctAdd = await execCli(socketPath, [
+      'account',
+      'add',
+      '--id',
+      'work',
+      '--name',
+      'Work preview',
+      '--slot',
+      'slot-1',
+      '--pn-jid',
+      '15550004444@s.whatsapp.net',
+      '--json',
+    ]);
+    expect(acctAdd.result.exitCode).toBe(0);
+    const aliasAdd = await execCli(socketPath, [
+      'alias',
+      'add',
+      '--account',
+      'work',
+      '--alias',
+      'bob',
+      '--jid',
+      '15557778888@s.whatsapp.net',
+      '--type',
+      'dm',
+      '--name',
+      'Bob',
+      '--allowlisted',
+      'true',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    const aliasId = (aliasAdd.json as { alias: { id: string } }).alias.id;
+    const tokRes = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'preview-agent',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    const tokenId = (tokRes.json as { record: { id: string } }).record.id;
+    const ids = texts.map(
+      (text, i) =>
+        broker.store.outbox.create({
+          accountId: 'work',
+          aliasId,
+          tokenId,
+          mandateId: null,
+          elevationGrantId: null,
+          action: 'send:text',
+          initialStatus: 'pending_approval',
+          idempotencyKey: `cli-preview-seed-${i}`,
+          payload: { action: 'send:text', text },
+          approvalReason: 'default_policy',
+        }).id,
+    );
+    return { socketPath, ids, broker, aliasId, tokenId };
+  }
+
+  it('prints no raw C1 control character from broker data, as JSON or as text', async () => {
+    const { socketPath } = await seedPreviewOutbox(['a\u009Bb\u0085c']);
+
+    const asJson = await execCli(socketPath, ['outbox', 'list', '--json']);
+    expect(asJson.stdout).not.toMatch(/[\u007F-\u009F]/);
+    const parsed = asJson.json as { items: { payloadPreview?: { text?: string } }[] };
+    expect(parsed.items[0]?.payloadPreview?.text).toBe('a\u009Bb\u0085c');
+
+    const asText = await execCli(socketPath, ['outbox', 'list']);
+    expect(asText.stdout).not.toMatch(/[\u007F-\u009F]/);
+  });
+
+  it('collapses blank padding in the approval preview and keeps the text after it visible', async () => {
+    const { socketPath, ids } = await seedPreviewOutbox([
+      `head${'\n'.repeat(2000)}tail`,
+      `a${' '.repeat(700)}${'\u00A0'.repeat(700)}${'\u3000'.repeat(600)}b`,
+      `a${' \u00AD'.repeat(500)}b`,
+      'one\n\ntwo',
+    ]);
+    const previews: string[] = [];
+    for (const id of ids) {
+      const run = await execCli(socketPath, [
+        'outbox',
+        'approve',
+        id,
+        '--stepup-passphrase',
+        PASSPHRASE,
+        '--json',
+      ]);
+      previews.push(run.stderr);
+    }
+    expect(previews[0]).toContain('Preview text: head [2000 blank characters] tail');
+    expect(previews[1]).toContain('Preview text: a [2000 blank characters] b');
+    expect(previews[2]).toContain('Preview text: a [500 blank characters] b');
+    expect(previews[3]).toContain('Preview text: one \u23CE  \u23CE two');
+  });
+
+  it('approves an item that is outside the first 1000 pending rows', async () => {
+    const { socketPath, broker, aliasId, tokenId } = await seedPreviewOutbox([]);
+    const base = Date.now() - 60_000;
+    const create = (i: number, text: string, at: number): string =>
+      broker.store.outbox.create({
+        accountId: 'work',
+        aliasId,
+        tokenId,
+        mandateId: null,
+        elevationGrantId: null,
+        action: 'send:text',
+        initialStatus: 'pending_approval',
+        idempotencyKey: `cli-window-${i}`,
+        payload: { action: 'send:text', text },
+        approvalReason: 'default_policy',
+        now: new Date(at).toISOString(),
+      }).id;
+    const policy = await execCli(socketPath, [
+      'policy',
+      'set',
+      '--account',
+      'work',
+      '--profiles',
+      'mandate-scoped',
+      '--approval-default',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(policy.result.exitCode).toBe(0);
+    const l4Token = await execCli(socketPath, [
+      'token',
+      'issue',
+      '--name',
+      'preview-l4',
+      '--account',
+      'work',
+      '--scope',
+      'send:text',
+      '--tier',
+      'L4',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(l4Token.result.exitCode).toBe(0);
+    const l4TokenId = (l4Token.json as { record: { id: string } }).record.id;
+    const grant = await execCli(socketPath, [
+      'elevation',
+      'grant',
+      '--account',
+      'work',
+      '--token',
+      l4TokenId,
+      '--actions',
+      'send:text',
+      '--ttl',
+      '15m',
+      '--budget',
+      '10',
+      '--reason',
+      'preview lookup',
+      '--target-mode',
+      'whitelist',
+      '--aliases',
+      aliasId,
+      '--approval',
+      'required',
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(grant.result.exitCode).toBe(0);
+    const grantId = (grant.json as { elevation: { id: string } }).elevation.id;
+    let targetId = '';
+    broker.store.database.transaction(() => {
+      for (let i = 0; i < 1000; i += 1) {
+        create(i, `older ${i}`, base);
+      }
+      targetId = broker.store.outbox.create({
+        accountId: 'work',
+        aliasId,
+        tokenId: l4TokenId,
+        mandateId: null,
+        elevationGrantId: grantId,
+        action: 'send:text',
+        initialStatus: 'pending_approval',
+        idempotencyKey: 'cli-window-target',
+        payload: { action: 'send:text', text: 'newest item text' },
+        approvalReason: 'default_policy',
+        now: new Date(base + 5_000).toISOString(),
+      }).id;
+    });
+    const window = broker.store.outbox.list({ status: 'pending_approval', limit: 1000 });
+    expect(window.some((item) => item.id === targetId)).toBe(false);
+
+    const run = await execCli(socketPath, [
+      'outbox',
+      'approve',
+      targetId,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ]);
+    expect(run.stderr).toContain('Preview text: newest item text');
+    expect(run.result.exitCode).toBe(0);
+    expect((run.json as { item: { outboxId: string; status: string } }).item).toMatchObject({
+      outboxId: targetId,
+      status: 'queued',
+    });
+    expect(broker.store.outbox.getById(targetId)?.status).not.toBe('pending_approval');
+  });
+
+  async function withFakeBroker(
+    respond: (url: string) => { readonly status: number; readonly body: unknown },
+    run: (socketPath: string, requests: string[]) => Promise<void>,
+  ) {
+    const rootDir = mkdtempSync(path.join(tmpdir(), 'wa-cli-fake-'));
+    const socketPath = path.join(rootDir, 'owner.sock');
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(`${req.method ?? ''} ${req.url ?? ''}`);
+      const answer = respond(req.url ?? '');
+      res.writeHead(answer.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(answer.body));
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      await run(socketPath, requests);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  }
+
+  describe('approval preview size lines', () => {
+    const approvalArgs = (id: string): string[] => [
+      'outbox',
+      'approve',
+      id,
+      '--stepup-passphrase',
+      PASSPHRASE,
+      '--json',
+    ];
+
+    it('prints the whole text of many short lines, then its size', async () => {
+      const text = Array.from({ length: 1000 }, () => 'x').join('\n');
+      const { socketPath, ids } = await seedPreviewOutbox([text]);
+      const run = await execCli(socketPath, approvalArgs(ids[0] ?? ''));
+      const shown = ` ${Array.from({ length: 1000 }, () => 'x').join(' \u23CE ')}`;
+      expect(run.stderr).toContain(`Preview text:${shown}\n  Preview text size: 1999 characters, 1000 lines\n`);
+    });
+
+    it('counts a caption, an emoji as one character and every kind of line break', async () => {
+      await withFakeBroker(
+        () => ({
+          status: 200,
+          body: {
+            items: [
+              {
+                outboxId: 'obx_missing',
+                accountId: 'work',
+                aliasId: 'als_x',
+                action: 'send:media',
+                status: 'pending_approval',
+                payloadPreview: { caption: 'a\u{1F600}\r\nb\rc\u2028d\u2029e\nf' },
+              },
+            ],
+          },
+        }),
+        async (socketPath) => {
+          const run = await execCli(socketPath, [
+            'outbox',
+            'approve',
+            'obx_missing',
+            '--stepup-passphrase',
+            PASSPHRASE,
+            '--json',
+          ]);
+          expect(run.stderr).toContain('\n  Preview caption size: 13 characters, 6 lines\n');
+        },
+      );
+    });
+
+    it('says 1 line for a one-line text', async () => {
+      const { socketPath, ids } = await seedPreviewOutbox(['h']);
+      const run = await execCli(socketPath, approvalArgs(ids[0] ?? ''));
+      expect(run.stderr).toContain('  Preview text size: 1 character, 1 line\n');
+    });
+  });
+
+  describe('approval needs a preview', () => {
+    const approveArgs = ['outbox', 'approve', 'obx_missing', '--stepup-passphrase', PASSPHRASE, '--json'];
+
+    it('stops when the outbox list fails', async () => {
+      await withFakeBroker(
+        () => ({ status: 500, body: { code: 'ERR_INTERNAL', message: 'list failed' } }),
+        async (socketPath, requests) => {
+          const run = await execCli(socketPath, approveArgs);
+          expect(run.result.exitCode).not.toBe(0);
+          expect(requests.every((r) => r.startsWith('GET /owner/outbox'))).toBe(true);
+        },
+      );
+    });
+
+    it('stops when the broker answers with a different item that has a preview', async () => {
+      await withFakeBroker(
+        () => ({
+          status: 200,
+          body: {
+            items: [
+              {
+                outboxId: 'obx_other',
+                accountId: 'work',
+                aliasId: 'als_other',
+                action: 'send:text',
+                status: 'pending_approval',
+                payloadPreview: { text: 'CONTENT OF ANOTHER ITEM' },
+              },
+            ],
+          },
+        }),
+        async (socketPath, requests) => {
+          const run = await execCli(socketPath, approveArgs);
+          expect(run.result.exitCode).not.toBe(0);
+          expect(run.stderr).not.toContain('CONTENT OF ANOTHER ITEM');
+          expect(run.stdout).not.toContain('CONTENT OF ANOTHER ITEM');
+          expect(requests.every((r) => r.startsWith('GET /owner/outbox'))).toBe(true);
+        },
+      );
+    });
+
+    it.each([
+      ['is not listed', []],
+      ['is listed without a preview', [{ outboxId: 'obx_missing', status: 'pending_approval' }]],
+    ])('stops when the item %s', async (_name, items) => {
+      await withFakeBroker(
+        () => ({ status: 200, body: { items } }),
+        async (socketPath, requests) => {
+          const run = await execCli(socketPath, approveArgs);
+          expect(run.result.exitCode).not.toBe(0);
+          expect(JSON.stringify(run.json)).toContain('nothing was approved');
+          expect(requests.every((r) => r.startsWith('GET /owner/outbox'))).toBe(true);
+        },
+      );
+    });
   });
 
   it('supports two-phase Passkey CLI approval (--stepup-passkey + --stepup-challenge-id and --wait-passkey)', async () => {

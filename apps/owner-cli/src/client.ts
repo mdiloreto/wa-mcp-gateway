@@ -146,6 +146,13 @@ export interface OwnerOutboxPayloadPreview {
   readonly text?: string;
   readonly caption?: string;
   readonly fileName?: string;
+  readonly quotedMessageId?: string;
+  readonly targetMessageId?: string;
+  readonly mimeType?: string;
+  readonly mediaSha256?: string;
+  readonly hiddenCharactersRemoved?: boolean;
+  readonly charactersNormalized?: boolean;
+  readonly previewTruncated?: boolean;
   readonly selectedText?: string;
   readonly selectedOptionId?: string;
 }
@@ -843,12 +850,16 @@ export class OwnerSocketClient {
 
   public listOutbox(options?: {
     readonly accountId?: string;
+    readonly outboxId?: string;
     readonly status?: OutboxStatus;
     readonly limit?: number;
   }): Promise<{ readonly items: readonly OwnerOutboxItemView[] }> {
     const qs = new URLSearchParams();
     if (options?.accountId !== undefined) {
       qs.set('accountId', options.accountId);
+    }
+    if (options?.outboxId !== undefined) {
+      qs.set('outboxId', options.outboxId);
     }
     if (options?.status !== undefined) {
       qs.set('status', options.status);
