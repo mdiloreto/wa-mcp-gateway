@@ -493,6 +493,7 @@ export class OutboxRepository {
 
   public list(options?: {
     readonly accountId?: string;
+    readonly outboxId?: string;
     readonly status?: OutboxStatus;
     readonly limit?: number;
   }): OutboxRecord[] {
@@ -502,6 +503,10 @@ export class OutboxRepository {
     if (options?.accountId !== undefined) {
       clauses.push('account_id = ?');
       params.push(options.accountId);
+    }
+    if (options?.outboxId !== undefined) {
+      clauses.push('id = ?');
+      params.push(options.outboxId);
     }
     if (options?.status !== undefined) {
       clauses.push('status = ?');

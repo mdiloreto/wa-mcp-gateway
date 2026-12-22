@@ -1084,11 +1084,13 @@ export class OwnerSocketServer {
       // GET /owner/outbox
       if (method === 'GET' && pathname === '/owner/outbox') {
         const accountId = url.searchParams.get('accountId') ?? undefined;
+        const outboxId = url.searchParams.get('outboxId') ?? undefined;
         const statusRaw = url.searchParams.get('status') ?? undefined;
         const status = statusRaw !== undefined ? OutboxStatusSchema.parse(statusRaw) : undefined;
         const limit = parsePositiveIntQuery(url.searchParams.get('limit'), 'limit');
         const items = this.core.ownerListOutbox({
           ...(accountId !== undefined ? { accountId } : {}),
+          ...(outboxId !== undefined ? { outboxId } : {}),
           ...(status !== undefined ? { status } : {}),
           ...(limit !== undefined ? { limit } : {}),
         });

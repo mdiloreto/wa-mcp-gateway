@@ -773,6 +773,57 @@ describe('Broker Agent HTTP API v1', () => {
     expect(Buffer.from(dlBody.contentBase64, 'base64').equals(pngBytes)).toBe(true);
   });
 
+  it('runs the outbound secret tripwire on the menu reply option id, with or without a label', async () => {
+    const { harness: h, slot1, aliasId, sendOnlyToken, autoMandateId } = await setupAgentWorld();
+    const secret = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz1234';
+    // The transport shows the option id when there is no label, and always sends it in the
+    // reply's machine-readable fields, so both must pass the same scan as the label.
+    const blocked = [
+      { selectedOptionId: 'opt_yes', selectedText: `Yes ${secret}` },
+      { selectedOptionId: secret },
+      { selectedOptionId: secret, selectedText: 'Yes' },
+    ];
+    const clean = [{ selectedOptionId: 'opt_yes' }, { selectedOptionId: 'opt_yes', selectedText: 'Yes' }];
+
+    const results: { httpStatus: number; code?: string; outboxStatus?: string }[] = [];
+    for (const [i, reply] of [...blocked, ...clean].entries()) {
+      const res = await agentFetch(h.baseUrl, 'POST', AGENT_API_V1_PATHS.sendMenuReply, sendOnlyToken, {
+        accountId: 'acct-1',
+        aliasId,
+        targetMessageId: 'menu-msg-1',
+        ...reply,
+        idempotencyKey: `idem-menu-secret-${i}`,
+        mandateId: autoMandateId,
+      });
+      const body = res.body as { code?: string; status?: string };
+      results.push({ httpStatus: res.status, code: body.code, outboxStatus: body.status });
+    }
+    await waitFor(
+      () =>
+        h.broker.store.outbox
+          .list({ accountId: 'acct-1' })
+          .every((row) => row.status !== 'queued' && row.status !== 'claimed'),
+      'queued menu replies dispatched',
+    );
+
+    expect({
+      results,
+      menuOutboxRows: h.broker.store.outbox
+        .list({ accountId: 'acct-1' })
+        .filter((row) => row.action === 'send:menu').length,
+      dispatchedOptionIds: slot1.sentMenuReplies.map((m) => m.selectedOptionId),
+      tripwireAuditEvents: h.broker.store.audit.list({ eventType: 'secret_tripwire_blocked' }).length,
+    }).toEqual({
+      results: [
+        ...blocked.map(() => ({ httpStatus: 422, code: 'ERR_SECRET_TRIPWIRE' })),
+        ...clean.map(() => ({ httpStatus: 200, outboxStatus: 'queued' })),
+      ],
+      menuOutboxRows: clean.length,
+      dispatchedOptionIds: clean.map((reply) => reply.selectedOptionId),
+      tripwireAuditEvents: blocked.length,
+    });
+  });
+
   it('enforces V1.1 fail-closed readAliasIds, multi-account zero-read, oracle-free ERR_FORBIDDEN (alias/media/outbox), identityAliasIds group projection, cross-chat quote stripping, and per-alias cursorExpired', async () => {
     const { harness: h, slot1, aliasId: aliceAliasId, fullToken, pngBytes } = await setupAgentWorld();
 
