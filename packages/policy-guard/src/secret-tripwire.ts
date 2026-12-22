@@ -42,14 +42,18 @@ const PEM_PRIVATE_KEY_REGEX =
   /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----/;
 const BEARER_REGEX = /\bBearer\s+([A-Za-z0-9._~+/=-]{20,})\b/gi;
 const SECRET_ASSIGNMENT_REGEX =
-  /\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key|client_secret)(\s*[:=]\s*)(?:"([^"\r\n]{4,}|\*{3})"|'([^'\r\n]{4,}|\*{3})'|([^\s"'`,;]{4,}|\*{3}))/gi;
+  /\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|private_key|client_secret)(\s*[:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'`,;]{4,}))/gi;
 const EXPLICIT_SECRET_MASK_LITERALS = new Set([
   '[REDACTED]',
   '«redacted-secret»',
   '«redacted»',
 ]);
+const PAYMENT_CARD_CANDIDATE_REGEX = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g;
+// The lookahead lets overlapping candidates match; the digit guards keep them from slicing a longer number.
+const CARD_SHAPED_GROUPS_REGEX =
+  /(?<!\d)(?=(\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{4}|\d{4}[ -]\d{6}[ -]\d{5})(?!\d))/g;
 const ISO_DATE_REGEX = /^20\d\d-\d\d-\d\d$/;
-const DATE_PAIR_TRAILING_PUNCTUATION = '.,;!?';
+const DATE_RUN_TRAILING_PUNCTUATION = '.,;!?';
 // Post IDs are 19-digit snowflakes, longer than the 16 digits of the common card brands, so the
 // exemption requires that exact shape and leaves shorter numbers in the same URL scanned.
 const X_POST_LINK_REGEX =
@@ -131,7 +135,7 @@ function isValidUtcIsoDate(value: string): boolean {
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === iso;
 }
 
-function isDatePairBoundaryAllowed(text: string, start: number, end: number): boolean {
+function isDateRunBoundaryAllowed(text: string, start: number, end: number): boolean {
   if (start > 0 && !/\s/.test(text.charAt(start - 1))) {
     return false;
   }
@@ -139,48 +143,35 @@ function isDatePairBoundaryAllowed(text: string, start: number, end: number): bo
     return true;
   }
   const after = text.charAt(end);
-  if (!DATE_PAIR_TRAILING_PUNCTUATION.includes(after)) {
+  if (!DATE_RUN_TRAILING_PUNCTUATION.includes(after)) {
     return false;
   }
   return end + 1 === text.length || /\s/.test(text.charAt(end + 1));
 }
 
-function isStandaloneIsoDatePair(text: string, start: number, end: number): boolean {
-  if (!isDatePairBoundaryAllowed(text, start, end)) {
+function isStandaloneIsoDateRun(text: string, start: number, end: number): boolean {
+  if (!isDateRunBoundaryAllowed(text, start, end)) {
     return false;
   }
   const dates = text.slice(start, end).split(' ');
-  return dates.length === 2 && dates.every((date) => isValidUtcIsoDate(date));
+  return dates.length >= 2 && dates.every((date) => isValidUtcIsoDate(date));
+}
+
+function removeStandaloneIsoDateRuns(text: string): string {
+  return text.replace(/\d+(?:[ -]\d+)*/g, (run: string, offset: number) =>
+    isStandaloneIsoDateRun(text, offset, offset + run.length) ? '' : run,
+  );
 }
 
 function containsLuhnPaymentCard(rawText: string): boolean {
-  const text = rawText.replace(X_POST_LINK_REGEX, '$1');
-  for (const match of text.matchAll(/\d+(?:[ -]\d+)*/g)) {
-    const run = match[0];
-    const runStart = match.index;
-    const runEnd = runStart + run.length;
-    if (isStandaloneIsoDatePair(text, runStart, runEnd)) {
-      continue;
-    }
-    const groups = run.split(/[ -]/);
-    for (let end = 0; end < groups.length; end += 1) {
-      let digits = '';
-      for (let start = end; start >= 0; start -= 1) {
-        const group = groups[start];
-        if (group === undefined || group.length > 19) {
-          break;
-        }
-        digits = group + digits;
-        if (digits.length > 19) {
-          break;
-        }
-        if (digits.length >= 13 && isValidLuhnCardNumber(digits)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  const text = removeStandaloneIsoDateRuns(rawText.replace(X_POST_LINK_REGEX, '$1'));
+  const candidates = [
+    ...text.matchAll(PAYMENT_CARD_CANDIDATE_REGEX),
+    ...text.matchAll(CARD_SHAPED_GROUPS_REGEX),
+  ];
+  return candidates.some((match) =>
+    isValidLuhnCardNumber((match[1] ?? match[0]).replace(/[ -]/g, '')),
+  );
 }
 
 function containsJwt(text: string): boolean {
@@ -210,7 +201,7 @@ function containsHighEntropyBearer(text: string): boolean {
 }
 
 function isAllowedAssignmentMask(separator: string, value: string, isQuoted: boolean): boolean {
-  if (/^\*+$/.test(value) || EXPLICIT_SECRET_MASK_LITERALS.has(value)) {
+  if (EXPLICIT_SECRET_MASK_LITERALS.has(value)) {
     return true;
   }
   if (isQuoted || !/^\s*: +$/.test(separator) || !/[.!?]$/.test(value)) {
@@ -247,6 +238,10 @@ function containsSecretAssignment(text: string): boolean {
     const isQuoted = match[2] !== undefined || match[3] !== undefined;
     const assignedValue = match[2] ?? match[3] ?? match[4] ?? '';
     const matchEnd = match.index + match[0].length;
+    if (/^\*+$/.test(assignedValue)) {
+      match = SECRET_ASSIGNMENT_REGEX.exec(text);
+      continue;
+    }
     if (
       !isAllowedAssignmentMask(separator, assignedValue, isQuoted) ||
       !isDelimitedAfterAssignment(text, matchEnd)

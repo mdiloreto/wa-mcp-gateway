@@ -207,6 +207,10 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'password=***',
     'password=***; next',
     'password=***\t',
+    'password=*** synthetic-tail',
+    'password="***"!',
+    'password: **** ok',
+    'password=*** foo',
     'password: [REDACTED]   ',
     'API_KEY: [REDACTED]\t; rotación completa.',
     'API_KEY: [REDACTED];\nrotación completa.',
@@ -234,8 +238,6 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     ['API_KEY: "[REDACTED]"!', ['secret_assignment']],
     ['password=[REDACTED],synthetic-tail', ['secret_assignment']],
     ['password="[REDACTED]";synthetic-tail', ['secret_assignment']],
-    ['password=*** synthetic-tail', ['secret_assignment']],
-    ['password="***"!', ['secret_assignment']],
     ['secret=pwd =synthetic-tail', ['secret_assignment']],
     ['secret=pwd\n=synthetic-tail', ['secret_assignment']],
     ['password=***!', ['secret_assignment']],
@@ -280,6 +282,7 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     const payloads = [
       'Operación completada. Fechas: 2026-12-21 2026-12-25.',
       'Fechas: 2024-02-29 2026-01-08.',
+      'Fechas: 2024-01-15 2024-02-20 2024-03-01.',
     ];
     for (const payload of payloads) {
       expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
@@ -309,6 +312,10 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'Fechas: 2026-02-29 2026-01-06.',
     'Fechas: 2026-12-21 2026-12-25. Tarjeta: 4111111111111111.',
     '2 ' + '4' + '1'.repeat(15),
+    '4111 1111 1111 1111 123',
+    '12 4111-1111-1111-1111',
+    '7 3782 822463 10005',
+    'Fechas: 2024-01-15 2024-02-20 2024-03-01. 4111111111111111',
     'Operación completada. Fechas: 2026-12-21 2026-12-25. Referencia: 1797884400003.',
     'Fechas: 2026-12-21 2026-12-25x.',
     'x2026-12-21 2026-12-25.',
