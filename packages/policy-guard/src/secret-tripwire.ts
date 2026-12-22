@@ -50,6 +50,10 @@ const EXPLICIT_SECRET_MASK_LITERALS = new Set([
 ]);
 const ISO_DATE_REGEX = /^20\d\d-\d\d-\d\d$/;
 const DATE_PAIR_TRAILING_PUNCTUATION = '.,;!?';
+// Post IDs are 19-digit snowflakes, longer than the 16 digits of the common card brands, so the
+// exemption requires that exact shape and leaves shorter numbers in the same URL scanned.
+const X_POST_LINK_REGEX =
+  /(?<![^\s(])(https:\/\/x\.com\/[A-Za-z0-9_]{1,15}\/status\/)[12]\d{18}(?=[.,;:!?)]*(?:\s|$))/g;
 
 function shannonEntropy(input: string): number {
   if (input.length === 0) {
@@ -149,7 +153,8 @@ function isStandaloneIsoDatePair(text: string, start: number, end: number): bool
   return dates.length === 2 && dates.every((date) => isValidUtcIsoDate(date));
 }
 
-function containsLuhnPaymentCard(text: string): boolean {
+function containsLuhnPaymentCard(rawText: string): boolean {
+  const text = rawText.replace(X_POST_LINK_REGEX, '$1');
   for (const match of text.matchAll(/\d+(?:[ -]\d+)*/g)) {
     const run = match[0];
     const runStart = match.index;
