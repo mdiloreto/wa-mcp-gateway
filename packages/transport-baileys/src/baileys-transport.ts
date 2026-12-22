@@ -75,6 +75,7 @@ import { AtomicAuthStore } from './auth-store.js';
 import type { AtomicFsOps } from './fs-atomic.js';
 import {
   extractMediaDescriptor,
+  hasUsableMessageTimestamp,
   mapChatsToKnownChats,
   mapContactsToKnownChats,
   mapGroupsToKnownChats,
@@ -1497,6 +1498,20 @@ export class BaileysAccountTransport implements AccountTransport {
   }
 
   /**
+   * Runs one per-item mapping from a live event handler. One malformed item must not end the
+   * account's process or drop the rest of the batch, so a throw is logged without content and
+   * returns null.
+   */
+  private mapOrSkip<T>(map: () => T | null, failureMessage: string): T | null {
+    try {
+      return map();
+    } catch (error: unknown) {
+      this.logger.warn({ err: error instanceof Error ? error.message : 'unknown' }, failureMessage);
+      return null;
+    }
+  }
+
+  /**
    * Maps one WAMessage through the shared inbound pipeline and emits it.
    * Returns the mapped payload (or null when the message has no usable key/content).
    */
@@ -1574,7 +1589,7 @@ export class BaileysAccountTransport implements AccountTransport {
         }
         pending.received += 1;
         const timestampMs = Date.parse(row.timestamp);
-        if (msg.messageTimestamp == null || !Number.isFinite(timestampMs) || timestampMs < 0) {
+        if (!hasUsableMessageTimestamp(msg.messageTimestamp) || !Number.isFinite(timestampMs) || timestampMs < 0) {
           pending.incomplete = true;
         } else if (pending.oldest === undefined || timestampMs < pending.oldest.timestampMs) {
           pending.oldest = { messageId: row.messageId, fromMe: row.fromMe, timestampMs };
@@ -2482,7 +2497,10 @@ export class BaileysAccountTransport implements AccountTransport {
         ) {
           continue;
         }
-        const mapped = this.emitMappedInboundMessage(msg);
+        const mapped = this.mapOrSkip(
+          () => this.emitMappedInboundMessage(msg),
+          'Failed to map inbound message',
+        );
         if (mapped !== null) {
           const knownChat = mapInboundMessageToKnownChat(mapped, this.knownChatNameCache);
           if (knownChat !== null) {
@@ -2605,7 +2623,10 @@ export class BaileysAccountTransport implements AccountTransport {
         return;
       }
       for (const update of updates) {
-        const receipt = mapMessageUpdateToReceipt(update, this.now());
+        const receipt = this.mapOrSkip(
+          () => mapMessageUpdateToReceipt(update, this.now()),
+          'Failed to map message update',
+        );
         if (receipt !== null) {
           this.emitEvent({
             event: 'receipt',
@@ -2623,7 +2644,10 @@ export class BaileysAccountTransport implements AccountTransport {
         return;
       }
       for (const item of updates) {
-        const receipt = mapUserReceiptUpdateToReceipt(item, this.now());
+        const receipt = this.mapOrSkip(
+          () => mapUserReceiptUpdateToReceipt(item, this.now()),
+          'Failed to map message receipt',
+        );
         if (receipt !== null) {
           this.emitEvent({
             event: 'receipt',

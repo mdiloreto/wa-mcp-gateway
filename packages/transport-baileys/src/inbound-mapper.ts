@@ -117,6 +117,14 @@ function safeParseMenuJson(raw: string): Record<string, unknown> | null {
   return parsed as Record<string, unknown>;
 }
 
+// The sender controls these numbers. toISOString throws outside Date's range, and a year past 9999
+// serializes as "+010000-...", which no longer sorts as text next to four-digit years.
+const MAX_FOUR_DIGIT_YEAR_MS = 253_402_300_799_999;
+
+function msToIso(ms: number): string | undefined {
+  return ms >= 0 && ms <= MAX_FOUR_DIGIT_YEAR_MS ? new Date(ms).toISOString() : undefined;
+}
+
 function extractExpiresAtHint(obj: Record<string, unknown>): string | undefined {
   for (const key of ['expiresAtHint', 'expires_at_hint', 'expiresAt', 'expires_at'] as const) {
     const value = obj[key];
@@ -125,7 +133,7 @@ function extractExpiresAtHint(obj: Record<string, unknown>): string | undefined 
     }
     if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
       const ms = value > 1e12 ? value : value * 1000;
-      return new Date(ms).toISOString();
+      return msToIso(ms);
     }
   }
   return undefined;
@@ -361,7 +369,7 @@ function optionalSecondsToIso(seconds: number | undefined): string | undefined {
     return undefined;
   }
   const ms = seconds > 1e12 ? seconds : seconds * 1000;
-  return new Date(ms).toISOString();
+  return msToIso(ms);
 }
 
 export function mapChatsToKnownChats(
@@ -556,9 +564,14 @@ function secondsToIsoTimestamp(seconds: number | undefined, fallbackNowMs: numbe
   if (seconds !== undefined && seconds > 0) {
     // WhatsApp messageTimestamp is unix seconds; guard against already-ms values
     const ms = seconds > 1e12 ? seconds : seconds * 1000;
-    return new Date(ms).toISOString();
+    return msToIso(ms) ?? new Date(fallbackNowMs).toISOString();
   }
   return new Date(fallbackNowMs).toISOString();
+}
+
+/** False when the mapper replaces a message timestamp with the receive time, so it cannot anchor history. */
+export function hasUsableMessageTimestamp(value: unknown): boolean {
+  return optionalSecondsToIso(toNumericTimestamp(value)) !== undefined;
 }
 
 function extractQuotedText(quoted: WAMessageContent | null | undefined): string | undefined {
