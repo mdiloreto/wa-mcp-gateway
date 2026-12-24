@@ -33,7 +33,7 @@ Use this skill to inspect WhatsApp accounts and permissions, drive `wa-owner` se
 
 - If `wa_mandates_list` advertises `check`, call `wa_mandates_list({ accountId, check: { aliasId, action } })` with the intended `send:text`, `send:menu` or `send:media` action. Include `mandateId` inside `check` if you intend to specify one when sending. Omit all content.
 - Read `check.decision`: `queued` means the requested send can proceed under current policy; `pending_approval` means submit once and approve that outbox item; `denied` means stop and explain the restriction. A check never sends, reserves capacity, or verifies the payload. Follow the actual send result. Never retry with a different mandate to evade a limit.
-- Older clients can still list mandates with `{ accountId }`. An empty list alone does not establish a need for elevation. Where both the account and credential allow `known_chats`, existing chats (including eligible automatic aliases) may already be writable. The open path excludes history-only aliases; an explicit mandate or grant may cover them. Confirm identity independently of WhatsApp display names.
+- Older clients can still list mandates with `{ accountId }`. An empty list alone does not establish a need for elevation. Where both the account and credential allow `known_chats`, existing chats (including eligible automatic aliases) may already be writable. A send to a history-only alias waits for one owner approval. Confirm identity independently of WhatsApp display names.
 - If the recipient is missing, ask the owner to confirm their identity and number. Use the owner-approved batch below for a new contact and its first message. Never infer a phone number from inbound content.
 - If a send or read is denied unexpectedly, check Layer 1 blacklists (`wa-owner blacklist list --account <accountId> --json`)—explicit blacklists always win over whitelists, mandates, and elevation grants.
 
@@ -63,7 +63,7 @@ For a new contact or a text and attachment to one recipient, use the host's appr
 ### 5. Send, Approve If Pending & Confirm Delivery
 
 1. Call `wa_send_text` (or `wa_media_stage` + `wa_send_media`) with a deterministic `idempotencyKey`.
-2. If the response returns `status: "pending_approval"` (expected for tainted tokens under elevation grants, `send:media`, `all_except_blacklist`, `L2` tokens, or `approvalMode: "required"`):
+2. If the response returns `status: "pending_approval"` (expected for tainted tokens under elevation grants, a send to a history-only alias, `send:media`, `all_except_blacklist`, `L2` tokens, or `approvalMode: "required"`):
    - Show the user the target alias, `outboxId`, and message preview.
    - Run `wa-owner outbox approve <outboxId> --wait-passkey --json` (or `--stepup-code <code>` under `ACR-2`) to hand off confirmation.
 3. Poll `wa_outbox_status({ accountId, outboxId })` (or `wa-owner outbox list --account <accountId> --json` for send-only tokens) until status reaches `server_ack`, `delivered`, or `read`.

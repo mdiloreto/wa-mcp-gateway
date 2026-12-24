@@ -41,7 +41,7 @@ When the token's `readAliasIds` is non-null, the open path MUST apply only to al
 
 ### Requirement: Open and media approval govern the open path
 
-The account's `openApproval` MUST govern only the open path: `auto` queues, `required` creates `pending_approval`, and `elevation` denies. The L2 clamp to `pending_approval` MUST apply on the open path, and a media send on the open path MUST go to `pending_approval` when the account's `mediaApproval` is `required`.
+The account's `openApproval` MUST govern only the open path: `auto` queues, `required` creates `pending_approval`, and `elevation` denies, except that an open send to a history alias (`auto_sync_`, `auto_live_`) MUST always create `pending_approval` under `auto`. The L2 clamp to `pending_approval` MUST apply on the open path, and a media send on the open path MUST go to `pending_approval` when the account's `mediaApproval` is `required`.
 
 #### Scenario: Media on the open path waits for approval by default
 
@@ -263,7 +263,7 @@ At claim, the distinct recipient check MUST consider only previously claimed des
 
 ### Requirement: Open-path claim without owner approval
 
-At claim, an open-path row without `ownerApprovedAt` MUST pass only when the account `openApproval` is `auto`, and either the action is not `send:media` or `mediaApproval` is `auto`, and the open path still qualifies. This applies to open-path rows of every permission tier, including legacy tokens with `permissionTier === null`.
+At claim, an open-path row without `ownerApprovedAt` MUST pass only when the account `openApproval` is `auto`, and either the action is not `send:media` or `mediaApproval` is `auto`, and the open path still qualifies, and the alias is not a history alias (those need `ownerApprovedAt`). This applies to open-path rows of every permission tier, including legacy tokens with `permissionTier === null`.
 
 #### Scenario: Legacy token open-path row follows the same approval rule
 
