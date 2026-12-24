@@ -181,7 +181,7 @@ wa-owner account preset work open-supervised --confirm-open --stepup-code 123456
 wa-owner account preset work read-only --json
 ```
 
-The open path only operates inside the `mandate-scoped` policy profile. When an `account update` or `account preset` leaves `writeScope: 'known_chats'` on an account whose policy profiles do not include `mandate-scoped`, the CLI prints a warning naming the fix — run `wa-owner policy set --account <accountId> --profiles mandate-scoped` (see below) — because the axes alone authorize nothing on a `read-only` account. The `open` preset lets agents send to any known chat without per-message approval, so treat it as exposed to prompt injection; see [Security Model](security-model.md).
+The open path only operates inside the `mandate-scoped` policy profile. When an `account update` or `account preset` leaves `writeScope: 'known_chats'` on an account whose policy profiles do not include `mandate-scoped`, the CLI prints a warning naming the fix — run `wa-owner policy set --account <accountId> --profiles mandate-scoped` (see below) — because the axes alone authorize nothing on a `read-only` account. The `open` preset lets agents send to known chats without per-message approval (chats known only from synchronized history still wait for one), so treat it as exposed to prompt injection; see [Security Model](security-model.md).
 
 ### Explicit Multi-JID Blacklists (`blacklist add | list | remove`)
 

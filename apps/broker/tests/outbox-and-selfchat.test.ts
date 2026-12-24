@@ -1190,6 +1190,59 @@ describe('Open permission axes: open send path, shared account quota and claim r
     await waitUntil(() => slot.sentTexts.length === 1, 2_000);
   });
 
+  it.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])(
+    'asks for one owner approval before an open send reaches the history alias %s',
+    async (name) => {
+      const { h, slot, issueToken, sendText, seedOpenRow, outboxRows } = await setupOpenAccount();
+      const { core, store } = h.broker;
+      store.accounts.update('acct-1', {
+        pnJid: '15550001111@s.whatsapp.net',
+        lidJid: '99999@lid',
+        readMode: 'full',
+      });
+      // Only full sync may create this namespace; live activation renames the row.
+      const { id: aliasId } = store.aliases.create({
+        accountId: 'acct-1',
+        alias: 'auto_sync_abcdef012345',
+        jid: '15552225555@s.whatsapp.net',
+        type: 'dm',
+        displayName: 'auto_sync_abcdef012345',
+        allowlisted: false,
+        source: 'auto',
+      });
+      store.database.db.prepare('UPDATE aliases SET alias_name = ? WHERE alias_id = ?').run(name, aliasId);
+      const openTok = await issueToken('open-agent', 'known_chats');
+
+      const out = sendText(openTok, 'history-1', aliasId);
+      expect(out).toMatchObject({ status: 'pending_approval', approvalReason: 'default_policy' });
+      await core.dispatchQueuedOutbox();
+      expect(slot.sentTexts).toHaveLength(0);
+
+      const approved = core.ownerApproveOutbox({
+        outboxId: out.outboxId,
+        stepUp: await createStepUpCred(h.socketPath, 'outbox:approve', { outboxId: out.outboxId }),
+      });
+      expect(approved.status).toBe('queued');
+      await waitUntil(() => slot.sentTexts.length === 1, 2_000);
+
+      // A queued row the owner never approved must not leave the broker.
+      const unapproved = seedOpenRow(openTok, 'history-unapproved', 'queued', aliasId);
+      await core.dispatchQueuedOutbox();
+      expect(store.outbox.getById(unapproved.id)?.status).toBe('cancelled');
+      expect(slot.sentTexts).toHaveLength(1);
+
+      const before = outboxRows().length;
+      const defaultTok = await issueToken('default-agent');
+      expectGatewayError(() => sendText(defaultTok, 'history-ceiling', aliasId), 'ERR_POLICY_DENIED');
+      store.accounts.update('acct-1', { readMode: 'whitelist' });
+      expectGatewayError(() => sendText(openTok, 'history-hidden', aliasId), 'ERR_POLICY_DENIED');
+      store.accounts.update('acct-1', { readMode: 'full' });
+      store.blacklists.create({ accountId: 'acct-1', jids: ['15552225555@s.whatsapp.net'], scope: 'write' });
+      expectGatewayError(() => sendText(openTok, 'history-blocked', aliasId), 'ERR_POLICY_DENIED');
+      expect(outboxRows()).toHaveLength(before);
+    },
+  );
+
   it('denies sends with openApproval elevation and no grant, and with writeScope none even when a mandate matches', async () => {
     const { h, aliases, issueToken, sendText, outboxRows } = await setupOpenAccount({
       openApproval: 'elevation',

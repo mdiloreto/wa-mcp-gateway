@@ -27,6 +27,7 @@ import {
   assertTokenScopeForTool,
   authorizeAgentToolCall,
   computeInitialTokenTaint,
+  createOracleFreeWriteDeniedError,
   evaluateMediaDownloadPolicy,
   evaluateMediaStagePolicy,
   evaluatePersonalMandateGuardrails,
@@ -2008,24 +2009,78 @@ describe('Policy Guard open-permission-axes: effective scope and open send path'
     };
   }
 
-  it.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('blocks open and wildcard writes to %s', (name) => {
-    const account = makeOpenAccount({ readMode: name.startsWith('auto_live_') ? 'all_except_blacklist' : 'full' });
-    const alias = makeAlias({ alias: name, source: 'auto' });
-    const token = makeOpenToken();
-    const input = { token, accountId: account.id, account, alias, mandates: [], now: NOW };
-    for (const action of ['send:text', 'send:media'] as const) {
-      expect(() => evaluateSendPolicy({ ...input, action })).toThrow();
+  describe.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('open sends to history alias %s', (name) => {
+    const shownMode = name.startsWith('auto_live_') ? 'all_except_blacklist' : 'full';
+    const openInput = (accountOverrides?: Partial<PolicyAccountRecord>, aliasOverrides?: Partial<PolicyAliasRecord>) => {
+      const account = makeOpenAccount({ readMode: shownMode, mediaApproval: 'auto', ...accountOverrides });
+      return {
+        token: makeOpenToken(), accountId: account.id, account, mandates: [], now: NOW,
+        alias: makeAlias({ alias: name, source: 'auto', ...aliasOverrides }),
+      };
+    };
+
+    it('always waits for owner approval, even with openApproval and mediaApproval auto', () => {
+      expect(evaluateSendPolicy({ ...openInput(), action: 'send:text' })).toMatchObject({
+        allowed: true, initialStatus: 'pending_approval', approvalReason: 'default_policy', authPath: 'open',
+      });
+      expect(evaluateSendPolicy({ ...openInput(), action: 'send:media' })).toMatchObject({
+        initialStatus: 'pending_approval', approvalReason: 'media_send', authPath: 'open',
+      });
+      expect(evaluateSendPolicy({
+        ...openInput(undefined, { type: 'group', jid: '120363000111222333@g.us' }), action: 'send:text',
+      })).toMatchObject({ initialStatus: 'pending_approval', approvalReason: 'group_send', authPath: 'open' });
+    });
+
+    it('keeps the oracle-free denial when the alias is write-blacklisted or hidden by the read mode', () => {
+      const denied = createOracleFreeWriteDeniedError();
+      expect(() => evaluateSendPolicy({ ...openInput(), action: 'send:text', writeBlacklisted: true })).toThrow(denied);
+      expect(() => evaluateSendPolicy({ ...openInput({ readMode: 'whitelist' }), action: 'send:text' })).toThrow(denied);
+      expect(() => evaluateSendPolicy({ ...openInput({ readMode: undefined }), action: 'send:text' })).toThrow(denied);
+      if (name.startsWith('auto_sync_')) {
+        expect(() => evaluateSendPolicy({
+          ...openInput({ readMode: 'all_except_blacklist' }), action: 'send:text',
+        })).toThrow(denied);
+      }
+    });
+
+    it('stays denied when the open path itself does not apply', () => {
       expect(() => evaluateSendPolicy({
-        ...input, action,
-        elevationGrants: [makeOpenGrant({ targetMode: 'all_except_blacklist', aliasIds: [] })],
+        ...openInput(), token: makeOpenToken({ writeCeiling: 'mandate' }), action: 'send:text',
+      })).toThrow(expect.objectContaining({ code: 'ERR_POLICY_DENIED' }));
+      expect(() => evaluateSendPolicy({
+        ...openInput({ writeScope: 'none' }), action: 'send:text',
       })).toThrow();
-    }
+      expect(() => evaluateSendPolicy({
+        ...openInput({ openApproval: 'elevation' }), action: 'send:text',
+      })).toThrow(/openApproval is elevation/);
+      expect(() => evaluateSendPolicy({
+        ...openInput(), token: makeOpenToken({ readAliasIds: ['al_other'] }), action: 'send:text',
+      })).toThrow(expect.objectContaining({ code: 'ERR_POLICY_DENIED' }));
+    });
+
+    it('does not let a wildcard grant cover it, but honours a whitelist grant and a mandate', () => {
+      for (const action of ['send:text', 'send:media'] as const) {
+        // The non-covering grant falls through to the open path: still owner approval.
+        expect(evaluateSendPolicy({
+          ...openInput(), action,
+          elevationGrants: [makeOpenGrant({ targetMode: 'all_except_blacklist', aliasIds: [] })],
+        })).toMatchObject({ initialStatus: 'pending_approval', authPath: 'open' });
+      }
+      expect(evaluateSendPolicy({
+        ...openInput(), action: 'send:text', elevationGrants: [makeOpenGrant()],
+      })).toMatchObject({ authPath: 'elevation', initialStatus: 'pending_approval' });
+      expect(evaluateSendPolicy({
+        ...openInput(), action: 'send:text', mandates: [makeMandate()],
+      })).toMatchObject({ authPath: 'mandate' });
+    });
+  });
+
+  it('an ordinary auto alias still queues automatically on the open path', () => {
+    const account = makeOpenAccount({ readMode: 'full' });
     expect(evaluateSendPolicy({
-      ...input, action: 'send:text', elevationGrants: [makeOpenGrant()],
-    })).toMatchObject({ authPath: 'elevation', initialStatus: 'pending_approval' });
-    expect(evaluateSendPolicy({
-      ...input, action: 'send:text', mandates: [makeMandate()],
-    })).toMatchObject({ authPath: 'mandate' });
+      token: makeOpenToken(), accountId: account.id, account, mandates: [], now: NOW,
+      alias: makeAlias({ alias: 'auto_abcdef012345', source: 'auto' }), action: 'send:text',
+    })).toMatchObject({ initialStatus: 'queued', authPath: 'open' });
   });
 
   it('resolveEffectiveWriteScope is the narrower of account and ceiling with narrow defaults', () => {
@@ -2610,14 +2665,40 @@ describe('Policy Guard open-permission-axes: approve/claim re-evaluation', () =>
     }
   });
 
-  it.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('blocks queued open writes to %s', (name) => {
-    for (const phase of ['approve', 'claim'] as const) {
-      expect(reevaluateOutboxAuthorization({
-        openCandidates: noCandidates,
-        phase, outbox: openOutbox(), token: reevalToken(), account: reevalAccount(),
-        alias: makeAlias({ alias: name, source: 'auto' }), now: NOW,
-      })).toMatchObject({ allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' });
-    }
+  describe.each(['auto_sync_abcdef012345', 'auto_live_abcdef012345'])('queued open rows for history alias %s', (name) => {
+    const shownMode = name.startsWith('auto_live_') ? 'all_except_blacklist' : 'full';
+    const reeval = (
+      phase: 'approve' | 'claim',
+      outboxOverrides?: Parameters<typeof openOutbox>[0],
+      accountOverrides?: Partial<PolicyAccountRecord>,
+    ) => reevaluateOutboxAuthorization({
+      openCandidates: noCandidates,
+      phase, outbox: openOutbox(outboxOverrides), token: reevalToken(),
+      account: reevalAccount({ readMode: shownMode, ...accountOverrides }),
+      alias: makeAlias({ alias: name, source: 'auto' }), now: NOW,
+    });
+    const denied = { allowed: false, claimAction: 'cancel', errorCode: 'ERR_POLICY_DENIED' };
+
+    it('is denied at claim without owner approval even under openApproval auto', () => {
+      expect(reeval('claim')).toMatchObject(denied);
+    });
+
+    it('is allowed at approve, and at claim once the owner approved', () => {
+      expect(reeval('approve')).toEqual({ allowed: true });
+      expect(reeval('claim', { ownerApprovedAt: NOW })).toEqual({ allowed: true });
+    });
+
+    it('is denied again once the read mode hides the alias', () => {
+      for (const phase of ['approve', 'claim'] as const) {
+        expect(reeval(phase, { ownerApprovedAt: NOW }, { readMode: 'whitelist' })).toMatchObject(denied);
+      }
+    });
+
+    it('is denied when the row is not on the open path', () => {
+      for (const phase of ['approve', 'claim'] as const) {
+        expect(reeval(phase, { authPath: 'policy', ownerApprovedAt: NOW })).toMatchObject(denied);
+      }
+    });
   });
 
   it('auto open-path row passes claim without owner approval', () => {

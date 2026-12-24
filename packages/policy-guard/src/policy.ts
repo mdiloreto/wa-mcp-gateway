@@ -20,6 +20,7 @@ import {
   MandateRateLimitSchema,
   PERSONAL_DEFAULT_MANDATE_RATE_LIMIT,
   getJidKind,
+  isFullSyncAlias,
   isHistoryAlias,
   normalizeAccountMediaApproval,
   normalizeAccountOpenApproval,
@@ -159,6 +160,17 @@ export function isAccountAutoAliasEligible(
     return { enabled: false, disabledReason: 'missing_self_identity' };
   }
   return { enabled: true, disabledReason: null };
+}
+
+// Mirrors the broker's agent-read visibility: a history alias the account's
+// read mode hides must stay indistinguishable from a missing alias.
+function isHistoryAliasShownToAgents(
+  aliasName: string,
+  readMode: AccountReadMode | undefined,
+): boolean {
+  return isFullSyncAlias(aliasName)
+    ? readMode === 'full'
+    : readMode === 'full' || readMode === 'all_except_blacklist';
 }
 
 /**
@@ -1805,7 +1817,13 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
     }
   }
 
-  if (isHistoryAlias(input.alias.alias) && matchedMandate === null && matchedElevationGrant === null) {
+  const historyAlias = isHistoryAlias(input.alias.alias);
+  if (
+    historyAlias &&
+    matchedMandate === null &&
+    matchedElevationGrant === null &&
+    !(openPath && isHistoryAliasShownToAgents(input.alias.alias, input.account.readMode))
+  ) {
     throw createOracleFreeWriteDeniedError();
   }
 
@@ -1834,7 +1852,8 @@ export function evaluateSendPolicy(input: EvaluateSendPolicyInput): SendPolicyDe
             action: input.action,
             aliasType: input.alias.type,
             permissionTier: input.token.permissionTier,
-            openApproval,
+            // A history alias always waits for the owner, whatever openApproval says.
+            openApproval: historyAlias ? 'required' : openApproval,
             mediaApproval,
           })
         : resolveApprovalDecision({
@@ -2201,7 +2220,13 @@ export function reevaluateOutboxAuthorization(
   }
 
   const elevationGrantId = outbox.elevationGrantId ?? null;
-  if (isHistoryAlias(alias.alias) && outbox.mandateId === null && elevationGrantId === null) {
+  const historyAlias = isHistoryAlias(alias.alias);
+  if (
+    historyAlias &&
+    outbox.mandateId === null &&
+    elevationGrantId === null &&
+    !(isOpenPathRow && isHistoryAliasShownToAgents(alias.alias, account.readMode))
+  ) {
     return failReeval('ERR_POLICY_DENIED', 'History alias requires an explicit mandate or grant');
   }
   if (outbox.mandateId !== null && elevationGrantId !== null) {
@@ -2387,7 +2412,7 @@ export function reevaluateOutboxAuthorization(
       );
     }
     if (input.phase === 'claim' && !hasOwnerApproval) {
-      if (openApproval !== 'auto') {
+      if (openApproval !== 'auto' || historyAlias) {
         return failReeval(
           'ERR_POLICY_DENIED',
           'Open-path row requires owner approval under current openApproval',
