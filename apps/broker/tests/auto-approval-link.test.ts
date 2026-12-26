@@ -712,7 +712,7 @@ describe('automatic approval link', () => {
     expect(rig.broker.store.stepUp.findLiveAutoApproveChallenge(a.outboxId)).not.toBeNull();
   });
 
-  it('approves media and menu rows when their own links are signed', async () => {
+  it('sends media and menu rows once when their own links are signed', async () => {
     const rig = await setup();
     const staged = rig.broker.core.agentStageMedia(token(rig), {
       accountId: 'acct-from',
@@ -738,8 +738,11 @@ describe('automatic approval link', () => {
       const live = rig.broker.store.stepUp.findLiveAutoApproveChallenge(out.outboxId);
       expect(live).not.toBeNull();
       expect((await sign_(rig, live?.id ?? '')).status).toBe(200);
-      expect(rig.broker.store.outbox.getById(out.outboxId)?.status).not.toBe('pending_approval');
     }
+    await waitUntil(() => rig.sender.sentMedias.length > 0 && rig.sender.sentMenuReplies.length > 0);
+    await settle();
+    expect(rig.sender.sentMedias.map((m) => m.metadata.outboxId)).toEqual([media.outboxId]);
+    expect(rig.sender.sentMenuReplies.map((m) => m.outboxId)).toEqual([menu.outboxId]);
     expect(rig.broker.store.audit.list({ eventType: 'outbox_auto_approval_failed' })).toHaveLength(0);
   });
 
