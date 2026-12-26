@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # Immutable pinned multi-arch Node.js 26 slim base image (node:26-bookworm-slim: linux/amd64, linux/arm64)
-FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS base
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS base
 
 ENV NODE_ENV=production \
     NPM_CONFIG_UPDATE_NOTIFIER=false \
@@ -16,7 +16,7 @@ WORKDIR /app
 # ---------------------------------------------------------------------------
 # Workspace manifests stage (runs on $BUILDPLATFORM; all deps/outputs are pure JS)
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS manifests
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS manifests
 
 ENV NODE_ENV=production \
     NPM_CONFIG_UPDATE_NOTIFIER=false \
