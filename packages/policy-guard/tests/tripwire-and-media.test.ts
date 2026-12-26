@@ -216,6 +216,9 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     'API_KEY: [REDACTED];\nrotación completa.',
     'password="[REDACTED]" , next',
     'password="[REDACTED]",',
+    'El filtro leía API_KEY: [REDACTED] como una asignación real. Es beta pública.',
+    'It read `API_KEY=[REDACTED]` as a real assignment, twice.',
+    'password: «redacted» en los registros\nlisto',
   ])('allows explicit masks (%#)', (payload) => {
     expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
     expect(() => {
@@ -246,6 +249,14 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     ['API_KEY: "[REDACTED]."', ['secret_assignment']],
     ['API_KEY: [REDACTED]; password=synthetic-second-value', ['secret_assignment'], 'synthetic-second-value'],
     ['API_KEY: [REDACTED]\n-----BEGIN PRIVATE KEY-----', ['pem_private_key']],
+    ['password: [REDACTED] como hunter2 en producción', ['secret_assignment']],
+    ['password: [REDACTED] as CorrectHorse battery staple', ['secret_assignment']],
+    ['password: [REDACTED] correct horse battery', ['secret_assignment']],
+    ['password: [REDACTED] como synthetic', ['secret_assignment']],
+    ['password=[REDACTED] as a real assignment', ['secret_assignment']],
+    ['password: prefix[REDACTED] as a real assignment', ['secret_assignment']],
+    ['`password: [REDACTED]`synthetic-tail', ['secret_assignment']],
+    ['password: [REDACTED] como una clave real, password=synthetic-value', ['secret_assignment'], 'synthetic-value'],
   ];
   it.each(blockedCases)('blocks invalid masks and real secrets (%#)', (payload, ruleIds, leaked) => {
     const result = scanOutboundText(payload);
@@ -276,6 +287,25 @@ describe('Outbound Secret / PII Tripwire Scanner', () => {
     );
     expect(err.details?.ruleIds).toEqual(['secret_assignment']);
     expect(JSON.stringify(err.toEnvelope())).not.toContain(value);
+  });
+
+  it.each([
+    'Link: https://www.example.com/systems/2026/12/24/memory-giant-sk-hynix-earmarks-10b-for-ai-expansion/5318424',
+    '(https://example.com/sk-hynix-earmarks-10b-for-ai-expansion?ref=x)',
+  ])('allows a word slug that starts with sk- in a link path (%#)', (payload) => {
+    expect(scanOutboundText(payload)).toEqual({ blocked: false, ruleIds: [] });
+  });
+
+  it.each([
+    'sk-hynix-earmarks-10b-for-ai-expansion',
+    'https://example.com/?key=sk-hynix-earmarks-10b-for-ai-expansion',
+    'https://example.com/#sk-hynix-earmarks-10b-for-ai-expansion',
+    'https://example.com/sk-proj-hynix-earmarks-for-expansion',
+    'https://example.com/sk-hynix-AbCdEf1234567890GhIjKlMn',
+    'https://example.com/sk-0a1b2c3d4e5f60718293a4b5c6d7e8f9',
+    'https://example.com/sk-hynix-earmarks-10b-for-ai-expansion sk-AbCdEf1234567890GhIjKlMnOpQrStUv',
+  ])('still blocks sk- keys in and around links (%#)', (payload) => {
+    expect(scanOutboundText(payload)).toEqual({ blocked: true, ruleIds: ['openai_api_key'] });
   });
 
   it('allows a list of four-digit numbers with a Luhn match in the middle', () => {
