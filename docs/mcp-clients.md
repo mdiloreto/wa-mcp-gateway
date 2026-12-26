@@ -225,6 +225,8 @@ Pass an optional payload-free `check` to preview a send decision for the caller 
 | `wa_media_download` | `media:download` | Policy- and `readAliasIds`-gated (oracle-free `ERR_FORBIDDEN`); content verified, up to `16 MiB` for inbound Ogg audio (including WhatsApp Opus notes) and `4 MiB` otherwise, durably taints token. |
 | `wa_outbox_cancel` | `outbox:cancel` | Atomically cancels only `pending_approval` or `queued` outbox items. |
 
+When the broker opts the caller's principal in to automatic approval links, a send that lands in `pending_approval` returns `ownerNotice: "requested"`: the owner is being sent an approval link by WhatsApp, so do not run `wa-owner`; poll `wa_outbox_status` if the token can read. If the item stays pending, repeat the call with the same `idempotencyKey`: a new link is sent only when the previous one no longer works. The field is absent for other callers, and the response never contains the link.
+
 ---
 
 ## 7. Bundled Agent Skill (`skills/wa-mcp-gateway`)

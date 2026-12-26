@@ -2681,7 +2681,114 @@ export class BrokerCore {
     challengeId: string,
     assertion: WebAuthnAssertion,
   ): StepUpAssertResponse {
-    return this.stepUp.assertChallenge(challengeId, assertion);
+    const asserted = this.stepUp.assertChallenge(challengeId, assertion);
+    const outboxId = this.store.stepUp.getChallengeById(challengeId)?.autoApproveOutboxId ?? null;
+    if (outboxId !== null) {
+      this.approveOutboxForAutoLink(challengeId, outboxId);
+    }
+    return asserted;
+  }
+
+  // The assertion already succeeded, so a failed approval never fails the response. The shared
+  // approval path re-binds the signed challenge to the row's current payload and consumes it.
+  private approveOutboxForAutoLink(challengeId: string, outboxId: string): void {
+    const row = this.store.outbox.getById(outboxId);
+    try {
+      const view = this.ownerApproveOutbox({ outboxId, stepUp: { challengeId } });
+      if (view.status !== 'cancelled') {
+        return;
+      }
+      this.auditAutoApprovalFailed(row, challengeId, view.errorCode ?? 'ERR_POLICY_DENIED');
+    } catch (err) {
+      this.auditAutoApprovalFailed(row, challengeId, isGatewayError(err) ? err.code : 'ERR_INTERNAL');
+    }
+  }
+
+  private auditAutoApprovalFailed(
+    row: OutboxRecord | null,
+    challengeId: string,
+    errorCode: string,
+  ): void {
+    this.store.audit.append({
+      severity: 'warn',
+      eventType: 'outbox_auto_approval_failed',
+      actorType: 'broker',
+      actorId: 'broker',
+      ...(row !== null ? { accountId: row.accountId, aliasId: row.aliasId, outboxId: row.id } : {}),
+      metadata: { challengeId, errorCode },
+    });
+  }
+
+  /**
+   * For opted-in principals, sends the owner a passkey link for a send that is waiting on approval.
+   * Never returns the link or challenge id: the agent only learns that the owner was asked.
+   * Delivery runs in the background and must never fail or delay the agent's send.
+   */
+  private withOwnerApprovalLink<T extends { readonly outboxId: string }>(
+    response: T,
+    principalId: string,
+    options?: { readonly deferDispatch?: boolean },
+  ): T | (T & { readonly ownerNotice: 'requested' }) {
+    const notifier = this.approvalNotifier;
+    if (options?.deferDispatch === true || notifier?.isAutoApprovalPrincipal(principalId) !== true) {
+      return response;
+    }
+    const row = this.store.outbox.getById(response.outboxId);
+    if (row?.status !== 'pending_approval' || !this.store.stepUp.hasActivePasskeyFactor()) {
+      return response;
+    }
+    const requested = { ...response, ownerNotice: 'requested' as const };
+    if (this.store.stepUp.findLiveAutoApproveChallenge(row.id) !== null) {
+      return requested;
+    }
+
+    let challenge: StepUpChallengeResponse;
+    try {
+      // All or nothing: a challenge nobody was told about must not outlive a failed setup.
+      challenge = this.store.database.transaction(() => {
+        const created = this.stepUp.createAutoApprovalChallenge({ outboxId: row.id, principalId });
+        this.store.audit.append({
+          severity: 'info',
+          eventType: 'outbox_auto_approval_requested',
+          actorType: 'broker',
+          actorId: 'broker',
+          accountId: row.accountId,
+          aliasId: row.aliasId,
+          outboxId: row.id,
+          metadata: { challengeId: created.challengeId },
+        });
+        return created;
+      });
+    } catch (err) {
+      this.logger.warn(
+        { code: isGatewayError(err) ? err.code : 'unknown', outboxId: row.id },
+        'Automatic approval link not created',
+      );
+      return response;
+    }
+
+    const invalidate = (): void => {
+      this.store.stepUp.invalidateChallenge(challenge.challengeId);
+    };
+    void notifier
+      .notify(challenge)
+      .then((delivered) => {
+        if (!delivered) {
+          invalidate();
+        }
+      })
+      .catch((err: unknown) => {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown' },
+          'Automatic approval link delivery failed',
+        );
+        try {
+          invalidate();
+        } catch {
+          // The store may already be closed during shutdown.
+        }
+      });
+    return requested;
   }
 
   public ownerCreatePasskeyPopChallenge(input: {
@@ -6392,10 +6499,14 @@ export class BrokerCore {
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return this.enrichSendResponseWithMessageId(
-        idemCheck.record.response,
-        idemCheck.record.outboxId,
-        true,
+      return this.withOwnerApprovalLink(
+        this.enrichSendResponseWithMessageId(
+          idemCheck.record.response,
+          idemCheck.record.outboxId,
+          true,
+        ),
+        principalId,
+        options,
       );
     }
 
@@ -6526,10 +6637,14 @@ export class BrokerCore {
       }
     }
 
-    return this.enrichSendResponseWithMessageId(
-      executed.response,
-      executed.record.outboxId,
-      executed.replayed,
+    return this.withOwnerApprovalLink(
+      this.enrichSendResponseWithMessageId(
+        executed.response,
+        executed.record.outboxId,
+        executed.replayed,
+      ),
+      principalId,
+      options,
     );
   }
 
@@ -6556,10 +6671,14 @@ export class BrokerCore {
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return this.enrichSendResponseWithMessageId(
-        idemCheck.record.response,
-        idemCheck.record.outboxId,
-        true,
+      return this.withOwnerApprovalLink(
+        this.enrichSendResponseWithMessageId(
+          idemCheck.record.response,
+          idemCheck.record.outboxId,
+          true,
+        ),
+        principalId,
+        options,
       );
     }
 
@@ -6676,10 +6795,14 @@ export class BrokerCore {
       }
     }
 
-    return this.enrichSendResponseWithMessageId(
-      executed.response,
-      executed.record.outboxId,
-      executed.replayed,
+    return this.withOwnerApprovalLink(
+      this.enrichSendResponseWithMessageId(
+        executed.response,
+        executed.record.outboxId,
+        executed.replayed,
+      ),
+      principalId,
+      options,
     );
   }
 
@@ -6702,10 +6825,13 @@ export class BrokerCore {
       payload: input,
     });
     if (idemCheck.status === 'replay' && idemCheck.record !== undefined) {
-      return this.enrichSendResponseWithMessageId(
-        idemCheck.record.response,
-        idemCheck.record.outboxId,
-        true,
+      return this.withOwnerApprovalLink(
+        this.enrichSendResponseWithMessageId(
+          idemCheck.record.response,
+          idemCheck.record.outboxId,
+          true,
+        ),
+        principalId,
       );
     }
 
@@ -6817,10 +6943,13 @@ export class BrokerCore {
       }
     }
 
-    return this.enrichSendResponseWithMessageId(
-      executed.response,
-      executed.record.outboxId,
-      executed.replayed,
+    return this.withOwnerApprovalLink(
+      this.enrichSendResponseWithMessageId(
+        executed.response,
+        executed.record.outboxId,
+        executed.replayed,
+      ),
+      principalId,
     );
   }
 

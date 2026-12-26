@@ -84,6 +84,7 @@ services:
       BROKER_APPROVAL_URL_BASE: "${BROKER_APPROVAL_URL_BASE:-}"
       BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID: "${BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID:-}"
       BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID: "${BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID:-}"
+      BROKER_APPROVAL_NOTICE_AUTO_PRINCIPALS: "${BROKER_APPROVAL_NOTICE_AUTO_PRINCIPALS:-}"
       BROKER_SLOTS_JSON: '[{"slotId":"slot-1","host":"0.0.0.0","port":9101,"secretFile":"/run/secrets/slot_1_secret"},{"slotId":"slot-2","host":"0.0.0.0","port":9102,"secretFile":"/run/secrets/slot_2_secret"},{"slotId":"slot-3","host":"0.0.0.0","port":9103,"secretFile":"/run/secrets/slot_3_secret"}]'
     secrets:
       - slot_1_secret

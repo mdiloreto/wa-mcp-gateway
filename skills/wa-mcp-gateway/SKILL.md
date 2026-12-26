@@ -65,7 +65,8 @@ For a new contact or a text and attachment to one recipient, use the host's appr
 1. Call `wa_send_text` (or `wa_media_stage` + `wa_send_media`) with a deterministic `idempotencyKey`.
 2. If the response returns `status: "pending_approval"` (expected for tainted tokens under elevation grants, a send to a history-only alias, `send:media`, `all_except_blacklist`, `L2` tokens, or `approvalMode: "required"`):
    - Show the user the target alias, `outboxId`, and message preview.
-   - Run `wa-owner outbox approve <outboxId> --wait-passkey --json` (or `--stepup-code <code>` under `ACR-2`) to hand off confirmation.
+   - If the response has `ownerNotice: "requested"`, the gateway is sending the owner an approval link: do not run `wa-owner`, just poll `wa_outbox_status` if the token can read. If the item stays pending, repeat the call with the same `idempotencyKey`: a new link is sent only when the previous one no longer works.
+   - Otherwise, run `wa-owner outbox approve <outboxId> --wait-passkey --json` (or `--stepup-code <code>` under `ACR-2`) to hand off confirmation.
 3. Poll `wa_outbox_status({ accountId, outboxId })` (or `wa-owner outbox list --account <accountId> --json` for send-only tokens) until status reaches `server_ack`, `delivered`, or `read`.
 
 ### Instant Ungated Kill-Switches

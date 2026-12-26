@@ -821,6 +821,16 @@ export const MIGRATIONS: readonly SqliteMigration[] = Object.freeze([
       INSERT INTO stepup_oob_lock (id) VALUES (1);
     `,
   },
+  {
+    version: 9,
+    name: 'v9_stepup_auto_approve_outbox',
+    // Additive and nullable: the previous broker keeps working on a migrated database.
+    upSql: `
+      ALTER TABLE stepup_challenges ADD COLUMN auto_approve_outbox_id TEXT NULL;
+      CREATE INDEX idx_stepup_challenges_auto_approve_outbox
+        ON stepup_challenges (auto_approve_outbox_id) WHERE auto_approve_outbox_id IS NOT NULL;
+    `,
+  },
 ]);
 
 export function applyMigrations(

@@ -428,7 +428,7 @@ describe('V1 -> V2 migration fixture suite (v2_agent_mesh_readiness)', () => {
     const store = openDurableStore({ dbPath, blobsDir });
     try {
       const applied = store.database.getAppliedMigrations();
-      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
       expect(applied[1]?.name).toBe('v2_agent_mesh_readiness');
       expect(applied[2]?.name).toBe('v3_public_desktop_readiness');
       expect(applied[3]?.name).toBe('v4_permission_hierarchy_and_passkey_stepup');
