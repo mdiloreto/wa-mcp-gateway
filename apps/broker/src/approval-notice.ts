@@ -8,6 +8,8 @@ export interface ApprovalNoticeConfig {
   readonly urlBase: string;
   readonly fromAccountId: string;
   readonly toAccountId: string;
+  /** Principals whose pending approvals get a link without the owner running anything. */
+  readonly autoApprovalPrincipals?: readonly string[];
 }
 
 export interface ApprovalNoticeOptions extends ApprovalNoticeConfig {
@@ -51,6 +53,7 @@ export class ApprovalNotifier {
   private readonly slotRpc: AccountDownAlerterSlotRpc;
   private readonly logger: Logger;
   private readonly config: ApprovalNoticeConfig;
+  private readonly autoApprovalPrincipals: ReadonlySet<string>;
 
   public constructor(options: ApprovalNoticeOptions) {
     this.store = options.store;
@@ -61,6 +64,11 @@ export class ApprovalNotifier {
       fromAccountId: options.fromAccountId,
       toAccountId: options.toAccountId,
     };
+    this.autoApprovalPrincipals = new Set(options.autoApprovalPrincipals ?? []);
+  }
+
+  public isAutoApprovalPrincipal(principalId: string): boolean {
+    return this.autoApprovalPrincipals.has(principalId);
   }
 
   /** Returns true only when the slot confirmed the message was written. */

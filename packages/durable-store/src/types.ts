@@ -284,6 +284,8 @@ export interface StepUpChallengeRecord {
   readonly consumedAt: string | null;
   readonly invalidatedAt: string | null;
   readonly createdAt: string;
+  /** Set only on broker-created links: signing this challenge approves that outbox row. */
+  readonly autoApproveOutboxId: string | null;
 }
 
 export interface StepUpPopChallengeRecord {

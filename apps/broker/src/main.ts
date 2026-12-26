@@ -83,7 +83,14 @@ function loadApprovalNoticeFromEnv(
   const urlBase = env.BROKER_APPROVAL_URL_BASE?.trim() ?? '';
   const fromAccountId = env.BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID?.trim() ?? '';
   const toAccountId = env.BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID?.trim() ?? '';
+  const autoApprovalPrincipals = parseCommaListEnv(env.BROKER_APPROVAL_NOTICE_AUTO_PRINCIPALS) ?? [];
   if (urlBase === '' && fromAccountId === '' && toAccountId === '') {
+    if (autoApprovalPrincipals.length > 0) {
+      throw new GatewayError(
+        'ERR_VALIDATION',
+        'BROKER_APPROVAL_NOTICE_AUTO_PRINCIPALS requires BROKER_APPROVAL_URL_BASE, BROKER_APPROVAL_NOTICE_FROM_ACCOUNT_ID and BROKER_APPROVAL_NOTICE_TO_ACCOUNT_ID',
+      );
+    }
     return undefined;
   }
   if (urlBase === '' || fromAccountId === '' || toAccountId === '') {
@@ -96,6 +103,7 @@ function loadApprovalNoticeFromEnv(
     urlBase: parseApprovalUrlBase(urlBase, 'BROKER_APPROVAL_URL_BASE'),
     fromAccountId,
     toAccountId,
+    ...(autoApprovalPrincipals.length > 0 ? { autoApprovalPrincipals } : {}),
   };
 }
 

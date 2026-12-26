@@ -69,6 +69,10 @@ const OOB_CHALLENGE_RATE_LIMIT_MAX = 5;
 const OOB_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 export const DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_MAX = 15;
 export const DEFAULT_FACTOR_CHALLENGE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+// Broker-created approval links have their own budget so an agent can never use up the
+// owner's per-factor challenge limit and lock the owner out of approving by hand.
+export const AUTO_APPROVAL_RATE_LIMIT_MAX = 10;
+export const AUTO_APPROVAL_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_SUMMARY_LENGTH = 512;
 const MAX_BATCH_SUMMARY_LENGTH = 1024;
 const MAX_OOB_SUMMARY_LENGTH = 1600;
@@ -867,6 +871,7 @@ export class BrokerStepUpService {
   private readonly totpLastAcceptedStep = new Map<string, number>();
   private readonly oobChallengeTimestamps: number[] = [];
   private readonly factorChallengeTimestamps = new Map<string, number[]>();
+  private readonly autoApprovalTimestamps = new Map<string, number[]>();
   private startupFallbackAudited = false;
   private startupFallbackSelfChatNotified = false;
   private startupLocksResetExecuted = false;
@@ -1500,6 +1505,67 @@ export class BrokerStepUpService {
       maxAttempts: challenge.maxAttempts,
       params: displayParams,
       summary,
+      verifiedAt: challenge.verifiedAt,
+      verifiedAcr: challenge.verifiedAcr,
+    };
+  }
+
+  /**
+   * Synchronous passkey `outbox:approve` challenge bound to one outbox row, for a link the broker
+   * sends by itself. Synchronous so the caller learns at once whether a link exists and a
+   * concurrent request cannot slip between its live-challenge check and this insert.
+   */
+  public createAutoApprovalChallenge(input: {
+    readonly outboxId: string;
+    readonly principalId: string;
+    readonly now?: Date;
+  }): StepUpChallengeResponse {
+    this.assertEnrolled();
+    const factor = this.store.stepUp.listActiveFactors().find((f) => f.factorType === 'passkey');
+    if (factor === undefined) {
+      throw new GatewayError('ERR_STEP_UP_NOT_ENROLLED', 'No active passkey factor enrolled');
+    }
+    const nowDate = input.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    this.assertFactorNotLocked(factor, nowMs, {
+      operation: 'outbox:approve',
+      stage: 'create_challenge',
+    });
+    this.consumeAutoApprovalRateLimit(input.principalId, nowMs);
+
+    const params = this.resolveCanonicalOperationParams('outbox:approve', {
+      outboxId: input.outboxId,
+    });
+    const opHash = computeStepUpOpHash('outbox:approve', params);
+    const challengeNonce = randomBytes(16).toString('hex');
+    const challenge = this.store.stepUp.createChallenge({
+      factorId: factor.id,
+      operation: 'outbox:approve',
+      opHash,
+      codeHash: null,
+      challengeNonce,
+      paramsJson: canonicalJson(params),
+      maxAttempts: this.maxAttempts,
+      ttlMs: this.passkeyChallengeTtlMs,
+      autoApproveOutboxId: input.outboxId,
+      now: nowDate,
+    });
+    const displayParams = sanitizeChallengeParamsForDisplay('outbox:approve', params);
+    const meta = parsePasskeyMetadata(factor.metadata);
+    return {
+      challengeId: challenge.id,
+      factorId: factor.id,
+      factorType: factor.factorType,
+      mode: 'factor',
+      operation: 'outbox:approve',
+      opHash,
+      expiresAt: challenge.expiresAt,
+      maxAttempts: challenge.maxAttempts,
+      webAuthnChallenge: computeWebAuthnStepUpChallenge(challenge.id, challengeNonce, opHash),
+      rpId: meta.rpId,
+      credentialId: meta.credentialId,
+      params: displayParams,
+      summary: buildChallengeSummary('outbox:approve', displayParams),
       verifiedAt: challenge.verifiedAt,
       verifiedAcr: challenge.verifiedAcr,
     };
@@ -2836,6 +2902,22 @@ export class BrokerStepUpService {
       );
     }
     timestamps.push(nowMs);
+  }
+
+  private consumeAutoApprovalRateLimit(principalId: string, nowMs: number): void {
+    const cutoff = nowMs - AUTO_APPROVAL_RATE_LIMIT_WINDOW_MS;
+    const timestamps = (this.autoApprovalTimestamps.get(principalId) ?? []).filter(
+      (t) => t > cutoff,
+    );
+    if (timestamps.length >= AUTO_APPROVAL_RATE_LIMIT_MAX) {
+      this.autoApprovalTimestamps.set(principalId, timestamps);
+      throw new GatewayError('ERR_RATE_LIMITED', 'Automatic approval link rate limit exceeded', {
+        limit: AUTO_APPROVAL_RATE_LIMIT_MAX,
+        windowMs: AUTO_APPROVAL_RATE_LIMIT_WINDOW_MS,
+      });
+    }
+    timestamps.push(nowMs);
+    this.autoApprovalTimestamps.set(principalId, timestamps);
   }
 
   private recordChallengeAttemptWithAudit(input: {

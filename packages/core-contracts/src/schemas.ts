@@ -992,6 +992,7 @@ export const WaSendTextOutputSchema = z.strictObject({
   status: OutboxStatusSchema,
   messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
+  ownerNotice: z.literal('requested').optional(),
   replayed: z.boolean(),
 });
 
@@ -1008,6 +1009,7 @@ export const WaSendMediaOutputSchema = z.strictObject({
   status: OutboxStatusSchema,
   messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
+  ownerNotice: z.literal('requested').optional(),
   replayed: z.boolean(),
 });
 
@@ -1025,6 +1027,7 @@ export const WaMenuReplyOutputSchema = z.strictObject({
   status: OutboxStatusSchema,
   messageId: z.string().min(1).optional(),
   approvalReason: OutboxApprovalReasonSchema.optional(),
+  ownerNotice: z.literal('requested').optional(),
   replayed: z.boolean(),
 });
 

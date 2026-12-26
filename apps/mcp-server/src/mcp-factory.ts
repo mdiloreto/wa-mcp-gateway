@@ -83,19 +83,19 @@ const TOOL_METADATA: Readonly<Record<McpToolName, ToolMetadata>> = Object.freeze
   wa_send_text: {
     title: 'Send Text Message',
     description:
-      'Submit an idempotent text message to an allowlisted alias via the broker outbox (requires idempotencyKey).',
+      'Submit an idempotent text message to an allowlisted alias via the broker outbox (requires idempotencyKey). If the result has ownerNotice: requested, the owner is being sent an approval link, so do not run wa-owner; poll wa_outbox_status if the token can read, and if the item stays pending, repeat the call with the same idempotencyKey: a new link is sent only when the previous one no longer works.',
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
   },
   wa_send_media: {
     title: 'Send Staged Media',
     description:
-      'Submit an idempotent media message referencing a previously staged opaque mediaRef (requires idempotencyKey).',
+      'Submit an idempotent media message referencing a previously staged opaque mediaRef (requires idempotencyKey). If the result has ownerNotice: requested, the owner is being sent an approval link, so do not run wa-owner; poll wa_outbox_status if the token can read, and if the item stays pending, repeat the call with the same idempotencyKey: a new link is sent only when the previous one no longer works.',
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
   },
   wa_menu_reply: {
     title: 'Reply to Interactive Menu',
     description:
-      'Submit an idempotent best-effort reply to an interactive menu message (requires idempotencyKey).',
+      'Submit an idempotent best-effort reply to an interactive menu message (requires idempotencyKey). If the result has ownerNotice: requested, the owner is being sent an approval link, so do not run wa-owner; poll wa_outbox_status if the token can read, and if the item stays pending, repeat the call with the same idempotencyKey: a new link is sent only when the previous one no longer works.',
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
   },
   wa_media_stage: {

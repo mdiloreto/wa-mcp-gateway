@@ -72,6 +72,7 @@ interface ChallengeRow {
   readonly consumed_at: string | null;
   readonly invalidated_at: string | null;
   readonly created_at: string;
+  readonly auto_approve_outbox_id: string | null;
 }
 
 interface PopChallengeRow {
@@ -137,6 +138,7 @@ function mapChallengeRow(row: ChallengeRow): StepUpChallengeRecord {
     consumedAt: row.consumed_at,
     invalidatedAt: row.invalidated_at,
     createdAt: row.created_at,
+    autoApproveOutboxId: row.auto_approve_outbox_id,
   };
 }
 
@@ -579,6 +581,7 @@ export class StepUpRepository {
     readonly paramsJson?: string | null;
     readonly maxAttempts?: number;
     readonly ttlMs?: number;
+    readonly autoApproveOutboxId?: string;
     readonly now?: Date;
   }): StepUpChallengeRecord {
     const nowDate = input.now ?? new Date();
@@ -608,8 +611,9 @@ export class StepUpRepository {
           `INSERT INTO stepup_challenges (
             id, factor_id, operation, op_hash, code_hash, challenge_nonce, params_json,
             verified_at, verified_acr, verified_expires_at,
-            attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, ?)`,
+            attempts, max_attempts, expires_at, consumed_at, invalidated_at, created_at,
+            auto_approve_outbox_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -622,6 +626,7 @@ export class StepUpRepository {
           maxAttempts,
           expiresAt,
           createdAt,
+          input.autoApproveOutboxId ?? null,
         );
 
       const created = this.getChallengeById(id);
@@ -637,6 +642,32 @@ export class StepUpRepository {
       .prepare('SELECT * FROM stepup_challenges WHERE id = ?')
       .get(challengeId) as ChallengeRow | undefined;
     return row === undefined ? null : mapChallengeRow(row);
+  }
+
+  /** A broker-created link for this row that can still be signed. */
+  public findLiveAutoApproveChallenge(
+    outboxId: string,
+    now: Date = new Date(),
+  ): StepUpChallengeRecord | null {
+    const row = this.database.db
+      .prepare(
+        `SELECT c.* FROM stepup_challenges c
+         JOIN stepup_factors f ON f.id = c.factor_id AND f.active = 1
+         WHERE c.auto_approve_outbox_id = ?
+           AND c.consumed_at IS NULL AND c.invalidated_at IS NULL AND c.verified_at IS NULL
+           AND c.expires_at > ?
+         ORDER BY c.created_at DESC LIMIT 1`,
+      )
+      .get(outboxId, now.toISOString()) as ChallengeRow | undefined;
+    return row === undefined ? null : mapChallengeRow(row);
+  }
+
+  public invalidateChallenge(challengeId: string, now: Date = new Date()): void {
+    this.database.db
+      .prepare(
+        'UPDATE stepup_challenges SET invalidated_at = ? WHERE id = ? AND invalidated_at IS NULL AND consumed_at IS NULL',
+      )
+      .run(now.toISOString(), challengeId);
   }
 
   /**
