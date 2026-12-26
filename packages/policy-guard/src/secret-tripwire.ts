@@ -32,6 +32,10 @@ export interface OutboundSecretFields {
 
 const ANTHROPIC_KEY_REGEX = /\bsk-ant-[A-Za-z0-9_-]{16,}\b/;
 const OPENAI_KEY_REGEX = /\bsk-(?!ant-)(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{20,}\b/;
+// Lowercase words in a link path can fit the key pattern, such as sk-hynix-earmarks-10b. Known key prefixes,
+// long parts and more than two parts with digits stay scanned, and so do queries and fragments.
+const LINK_SLUG_REGEX =
+  /\bsk(?<=(?<![^\s(])https?:\/\/[a-z0-9.-]+\/[^\s?#]*)(?!-(?:proj|svcacct|admin|live|test|or|lf)-)(?!(?:[a-z-]*-[a-z]*\d[a-z\d]*){3})(?:-(?:[a-z]{1,15}|[a-z]{3}\d|\d{1,4}[a-z]{0,2}))+(?![\w-])/g;
 const GITHUB_TOKEN_REGEX =
   /\b(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/;
 const AWS_ACCESS_KEY_REGEX = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/;
@@ -48,6 +52,10 @@ const EXPLICIT_SECRET_MASK_LITERALS = new Set([
   '«redacted-secret»',
   '«redacted»',
 ]);
+// Prose after a mask must open with one of these words and stay plain words up to the end of the clause.
+// Words that can introduce a value, such as "is" or "por", are left out.
+const PROSE_AFTER_MASK_REGEX =
+  /^[^\S\r\n]+(?:como|as|en|in|cuando|when|porque|because|pero|but|que|that|sin|without)(?:[^\S\r\n]+\p{L}\p{Ll}{0,19}){2,}(?:[.,;:!?)]+(?:\s|$)|[^\S\r\n]*(?:$|[\r\n]))/u;
 const PAYMENT_CARD_CANDIDATE_REGEX = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g;
 // The lookahead lets overlapping candidates match; the digit guards keep them from slicing a longer number.
 // Four groups of four only count at the start of a series, or lists of years and amounts would match.
@@ -226,10 +234,14 @@ function containsSecretAssignment(text: string): boolean {
     const isQuoted = match[2] !== undefined || match[3] !== undefined;
     const assignedValue = match[2] ?? match[3] ?? match[4] ?? '';
     const matchEnd = match.index + match[0].length;
+    const isCodeSpan = text[match.index - 1] === '`' && text[matchEnd] === '`';
+    const end = isCodeSpan ? matchEnd + 1 : matchEnd;
+    const canPrecedeProse = isCodeSpan || (!isQuoted && /^\s*: +$/.test(separator));
     const isMasked =
       /^\*+$/.test(assignedValue) ||
       (isAllowedAssignmentMask(separator, assignedValue, isQuoted) &&
-        isDelimitedAfterAssignment(text, matchEnd));
+        (isDelimitedAfterAssignment(text, end) ||
+          (canPrecedeProse && PROSE_AFTER_MASK_REGEX.test(text.slice(end)))));
     if (!isMasked) {
       return true;
     }
@@ -255,7 +267,7 @@ export function scanOutboundText(text: string): SecretScanResult {
   if (ANTHROPIC_KEY_REGEX.test(text)) {
     matched.push('anthropic_api_key');
   }
-  if (OPENAI_KEY_REGEX.test(text)) {
+  if (OPENAI_KEY_REGEX.test(text.replace(LINK_SLUG_REGEX, ' '))) {
     matched.push('openai_api_key');
   }
   if (GITHUB_TOKEN_REGEX.test(text)) {
